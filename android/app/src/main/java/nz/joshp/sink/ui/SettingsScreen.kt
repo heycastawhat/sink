@@ -72,7 +72,7 @@ fun SettingsScreen(
     vm: NotesViewModel,
     serverUrl: String,
     onBack: (() -> Unit)? = null,
-    /** Asks GitHub for a newer APK; returns a message to show, or null when it's showing the update itself. */
+    /** Asks for a newer APK (Updates.kt); returns a message to show, or null when it's showing the update itself. */
     onCheckForUpdates: suspend () -> String? = { null },
 ) {
     val context = LocalContext.current
@@ -168,7 +168,7 @@ fun SettingsScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text("Version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleSmall)
-                        Text("New versions come from GitHub releases.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("New versions come from Sink's published releases.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 OutlinedButton(

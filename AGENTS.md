@@ -145,8 +145,10 @@ small script against that data dir to call the API or set the `sink_session` coo
   embeds; an editable share writes only that note's body (frontmatter kept), with the usual hash check, and may add no embeds except images pasted in through the link (`share_uploads`: checked by their bytes, 10 MB, rate-limited); assistants' `mcp` tokens can't manage tokens, empty the trash, share, or export. Notes with `private: true` are hidden from
   `mcp` and `extension` tokens in the Vault itself (`limited()` in `notes.ts`): any new read path must go through it or
   filter on `notes.private`.
-- The repo is public: keep personal details (hosts, domains, NAS paths) out of tracked files. Deployment-specific
-  config lives in the git-ignored `docker-compose.override.yml`; private notes in `HANDOFF.local.md`.
+- The repo is public: keep personal details out of tracked files: internal hosts (the CI runner, the NAS, anything
+  on the LAN), private domains, NAS paths. Public endpoints the app itself ships are fine (e.g. Shed's public release
+  URL in `Updates.kt`), since every APK carries them anyway. Deployment-specific config lives in the git-ignored
+  `docker-compose.override.yml`; private notes in `HANDOFF.local.md`.
 - Android: application id `nz.joshp.sink`. Release builds are signed in CI from repo secrets.
 - Commits: one topic each, imperative subject, a body that says why.
 

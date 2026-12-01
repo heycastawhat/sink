@@ -89,7 +89,7 @@ class Settings(private val context: Context) {
         context.dataStore.edit { it[Keys.dynamicColor] = on }
     }
 
-    /** When the app last asked GitHub for a newer release, so it asks at most once a day. */
+    /** When the app last asked for a newer release, so it asks at most once a day. */
     suspend fun updateCheckedAt(): Long = context.dataStore.data.first()[Keys.updateCheckedAt] ?: 0
 
     suspend fun setUpdateCheckedAt(at: Long) {

@@ -431,7 +431,7 @@ class MainActivity : ComponentActivity() {
             e.destination.route.let { it == "settings" || it?.startsWith("note?") == true || it?.startsWith("pdf?") == true }
         }
 
-        // A newer APK on GitHub: asked about once a day, or from Settings.
+        // A newer APK (on GitHub or Shed, Updates.kt): asked about once a day, or from Settings.
         var update by remember { mutableStateOf<Update?>(null) }
         LaunchedEffect(Unit) {
             if (BuildConfig.DEBUG || System.currentTimeMillis() - settings.updateCheckedAt() < Updates.DAY_MS) return@LaunchedEffect
