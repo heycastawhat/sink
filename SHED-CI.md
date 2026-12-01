@@ -30,7 +30,14 @@ How they differ from the GitHub workflows, and why:
   They're written into `GRADLE_USER_HOME` (which wins over `android/gradle.properties`, still `-Xmx4g` for laptops),
   so the app's build files are unchanged.
 - **Caches without a cache server**: Gradle's home (dependencies, wrapper, build cache) and Bun's install cache live on a
-  Docker volume the runner mounts at `/cache`. Without the volume the build still works from a cold cache, with a warning.
+  Docker volume that `android.yml`'s job mounts at `/cache` (`container: volumes:`, not the runner's global `options`,
+  so other jobs don't get it by default). Without the volume the build still works from a cold cache, with a warning.
+- **A release never uses the shared cache.** Any job that can mount the volume can leave an init script in
+  `gradle/init.d`, swap the unpacked Gradle distribution, or plant a dependency or build-cache entry, which the next
+  build would run. So a build that releases uses a cold `GRADLE_USER_HOME` and Bun cache in the job's temp dir, and it's
+  the only build that gets the signing key and passwords; test builds use the warm cache and the debug key. Releases
+  take longer (a cold Gradle build), which is the price. The wrapper also checks the Gradle download against
+  `distributionSha256Sum` in `android/gradle/wrapper/gradle-wrapper.properties`.
 - **Releases through Shed's API** (`curl` + `jq`, token from a secret) instead of `softprops/action-gh-release`: a draft
   release, then the APK as an asset, then publish, which makes the tag. A release never appears without its APK (the
   app's update check needs it), and a failure deletes the draft. Notes come from Shed's `generate-notes` endpoint.
@@ -106,8 +113,10 @@ workflow, so it also covers other repos' jobs on the same runner.
        - "ubuntu-latest:docker://node:20-bookworm"
        - "sink-ci:docker://<shed>/<owner>/sink-ci:2026-12-02"
    container:
-     # ~6GB with no swap beyond it, a quarter of the default CPU weight, and the cache volume.
-     options: "--memory=6g --memory-swap=6g --cpu-shares=256 -v sink-ci-cache:/cache"
+     # ~6GB with no swap beyond it and a quarter of the default CPU weight, for every job.
+     options: "--memory=6g --memory-swap=6g --cpu-shares=256"
+     # Lets a job mount the cache volume (android.yml asks for it with `container: volumes:`). The list is
+     # runner-wide: any workflow on this runner may ask for it too, which is why releases don't use it.
      valid_volumes:
        - sink-ci-cache
      force_pull: false
@@ -119,8 +128,11 @@ workflow, so it also covers other repos' jobs on the same runner.
 3. The cache volume grows with Gradle's caches; Gradle prunes entries unused for 30 days. To start clean:
    `docker volume rm sink-ci-cache` while no job is running.
 
-Every job on this runner gets `/cache`, including pull-request jobs. The release build trusts what's there, so only
-let repos and people you trust run jobs on it (true today: it's a one-person forge).
+Only `android.yml`'s job mounts `/cache`, but any workflow on this runner could ask for it (`valid_volumes` is
+runner-wide), so treat its contents as untrusted: test builds and `ci.yml` results could be tampered with through it,
+releases can't. A test build with the warm cache still has the step environment every job gets, including
+`ACTIONS_RUNTIME_TOKEN` (the artifact upload token; on a server that doesn't send a separate one it's the job's own
+repository token), so keep the runner to repos and people you trust (true today: it's a one-person forge).
 
 ## Testing on a non-main branch
 

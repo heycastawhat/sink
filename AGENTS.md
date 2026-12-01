@@ -154,6 +154,8 @@ small script against that data dir to call the API or set the `sink_session` coo
 
 - Don't boot an Android emulator or run Gradle locally on the maintainer's laptop (battery); use the `android.yml`
   workflow (`workflow_dispatch` on `main` builds a test APK artifact; a `v*` tag publishes a release).
+- The Gradle wrapper pins its download's checksum (`distributionSha256Sum`): when bumping Gradle, update it with the
+  version (`./gradlew wrapper --gradle-version X --gradle-distribution-sha256-sum <the .sha256 on services.gradle.org>`).
 - `serveStatic({ path })` reads relative to the working directory: always pass `root` + a relative `path`.
 - `secureHeaders` runs outermost and overwrites headers set later; per-path header policy has to be chosen there.
 - The web page caches: pages are served `no-cache`; if a deploy looks stale, it's the browser (hard reload).

@@ -27,6 +27,11 @@ jobs:
   apk:
     runs-on: sink-ci
     timeout-minutes: 60
+    # No image: the `sink-ci` label's. Only this job mounts the cache volume (it must be in the runner's
+    # `valid_volumes`), and only builds that don't release read it: see "Caches and Gradle limits".
+    container:
+      volumes:
+        - sink-ci-cache:/cache
     env:
       SHED_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
     steps:
@@ -91,19 +96,33 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "name=$v" >> "$GITHUB_OUTPUT"
           echo "code=$((GITHUB_RUN_NUMBER + offset))" >> "$GITHUB_OUTPUT"
-      # There's no cache server, so caches live on a volume the runner mounts at /cache (SHED-CI.md); without it the
-      # build still works, from a cold cache. Gradle's settings here suit a runner capped at ~6GB: one ~3GB Gradle
-      # JVM with the Kotlin compiler inside it, two workers, and test JVMs held to 1GB.
+      # There's no cache server, so caches live on a volume mounted at /cache (SHED-CI.md). Anything else that can
+      # mount that volume can write to it (an init script, a swapped Gradle distribution, a cached dependency or build
+      # output), so a build that releases never touches it: it gets a cold Gradle and Bun home of its own in the job's
+      # temp dir, and is the only build that sees the signing key. Test builds use the warm cache and the debug key.
+      # Gradle's settings here suit a runner capped at ~6GB: one ~3GB Gradle JVM with the Kotlin compiler inside it,
+      # two workers, and test JVMs held to 1GB.
       - name: Caches and Gradle limits
         if: steps.version.outputs.skip != 'true'
+        env:
+          RELEASE: ${{ steps.version.outputs.release }}
         run: |
           set -euo pipefail
-          if mountpoint -q /cache 2> /dev/null && [ -w /cache ]; then
+          cache=""
+          if [ "$RELEASE" = true ]; then
+            echo "::notice::Releasing: cold Gradle and Bun caches, nothing from /cache"
+          elif mountpoint -q /cache 2> /dev/null && mkdir -p /cache/gradle /cache/bun 2> /dev/null \
+              && [ -w /cache/gradle ] && [ -w /cache/bun ]; then
             cache=/cache
           else
-            echo "::warning::No /cache volume on this runner: Gradle and Bun start from empty caches"
-            cache="$RUNNER_TEMP/cache"
+            echo "::warning::No writable /cache volume on this runner: Gradle and Bun start from empty caches"
           fi
+          if [ -z "$cache" ]; then
+            cache="$RUNNER_TEMP/cache"
+            rm -rf "$cache"
+          fi
+          # Ours is the only init script; drop any other that found its way into a shared cache.
+          rm -rf "$cache/gradle/init.d"
           mkdir -p "$cache/gradle/init.d" "$cache/bun"
           # GRADLE_USER_HOME's gradle.properties wins over android/gradle.properties (-Xmx4g, for laptops).
           cat > "$cache/gradle/gradle.properties" << 'EOF'
@@ -132,11 +151,18 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
+      # Only a release is signed with the release key (and so only a release build, with its cold caches, gets the
+      # key and its passwords). Test builds are signed with the debug key (android/app/build.gradle.kts).
       - name: Signing key
-        if: steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.skip != 'true' && steps.version.outputs.release == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.SINK_KEYSTORE_BASE64 }}
         run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::SINK_KEYSTORE_BASE64 isn't set, so there's no key to sign the release with (SHED-CI.md)"
+            exit 1
+          fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "SINK_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
       # The image has JDK 21 and the Android SDK (ANDROID_HOME), so there's no setup-java or setup-gradle.
@@ -144,9 +170,9 @@ jobs:
         if: steps.version.outputs.skip != 'true'
         working-directory: android
         env:
-          SINK_KEYSTORE_PASSWORD: ${{ secrets.SINK_KEYSTORE_PASSWORD }}
-          SINK_KEY_ALIAS: ${{ secrets.SINK_KEY_ALIAS }}
-          SINK_KEY_PASSWORD: ${{ secrets.SINK_KEY_PASSWORD }}
+          SINK_KEYSTORE_PASSWORD: ${{ steps.version.outputs.release == 'true' && secrets.SINK_KEYSTORE_PASSWORD || '' }}
+          SINK_KEY_ALIAS: ${{ steps.version.outputs.release == 'true' && secrets.SINK_KEY_ALIAS || '' }}
+          SINK_KEY_PASSWORD: ${{ steps.version.outputs.release == 'true' && secrets.SINK_KEY_PASSWORD || '' }}
           SINK_VERSION_CODE: ${{ steps.version.outputs.code }}
           SINK_VERSION_NAME: ${{ steps.version.outputs.name }}
         run: |
