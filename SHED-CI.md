@@ -44,7 +44,8 @@ How they differ from the GitHub workflows, and why:
   release, then the APK as an asset, then publish, which makes the tag. A release never appears without its APK (the
   app's update check needs it), and a failure deletes the draft. Notes come from Shed's `generate-notes` endpoint.
 - **The tag a release makes starts the workflow again** on Shed (GitHub doesn't do this for `GITHUB_TOKEN` pushes). That
-  run sees the version is already released and stops before building. A leftover draft fails the run with a message.
+  run sees the version is already released and stops before building. If it finds a draft instead, it waits a few
+  minutes for it to be published or deleted, then fails with a message.
 - **versionCode = run number + `SINK_VERSION_CODE_OFFSET`**: Shed's run numbers start again at 1, below the versionCodes
   GitHub's runs have shipped (its Android run #150 as of 2026-12-02), and Android won't update to a lower one.
 
@@ -103,8 +104,8 @@ workflow, so it also covers other repos' jobs on the same runner.
 
    If the package is private, `docker login <shed>` on the runner host first. Or build it on the runner host itself
    and refer to it by its local name with `force_pull: false`. Bump the date tag when the image changes, rather than
-   reusing a tag. Bump `ANDROID_BUILD_TOOLS` / `ANDROID_PLATFORM` when the Gradle log shows AGP downloading SDK parts
-   (they'd be fetched again on every run).
+   reusing a tag. Bump `ANDROID_BUILD_TOOLS` / `ANDROID_PLATFORM` when a build fails because AGP wants an SDK part the
+   image lacks (the SDK is read-only to jobs, so AGP can't fetch it).
 
 2. In the runner's `config.yaml`:
 
@@ -126,8 +127,8 @@ workflow, so it also covers other repos' jobs on the same runner.
    ```
 
    Restart the runner so it declares the new label (Shed updates a runner's labels when it reconnects). Give `sink-ci`
-   to this one runner only (see "No `concurrency:`" above). Add
-   `--cpus=2` to `options` if the host still feels busy during a build.
+   to this one runner only (see "No `concurrency:`" above). Add `--cpus=2` to `options` if the host still feels busy
+   during a build.
 
 3. The cache volume grows with Gradle's caches; Gradle prunes entries unused for 30 days. To start clean:
    `docker volume rm sink-ci-cache` while no job is running.
@@ -137,10 +138,10 @@ workflow, so it also covers other repos' jobs on the same runner.
    falls back to a cold cache with a warning): remove it as above and the next job makes it again, owned by `ci`.
 
 Only `android.yml`'s job mounts `/cache`, but any workflow on this runner could ask for it (`valid_volumes` is
-runner-wide), so treat its contents as untrusted: test builds and `ci.yml` results could be tampered with through it,
-releases can't. A test build with the warm cache still has the step environment every job gets, including
-`ACTIONS_RUNTIME_TOKEN` (the artifact upload token; on a server that doesn't send a separate one it's the job's own
-repository token), so keep the runner to repos and people you trust (true today: it's a one-person forge).
+runner-wide), so treat its contents as untrusted: test builds could be tampered with through it, releases can't. A
+test build with the warm cache still has the step environment every job gets, including `ACTIONS_RUNTIME_TOKEN` (the
+artifact upload token; on a server that doesn't send a separate one it's the job's own repository token), so keep the
+runner to repos and people you trust (true today: it's a one-person forge).
 
 ## Testing on a non-main branch
 
@@ -159,8 +160,8 @@ Nothing here can release while `SINK_SHED_RELEASES` is unset, so testing on Sink
 
    Check: `ci.yml` passes; `android.yml` passes, its log shows the cache on `/cache` (no "No /cache volume" warning),
    and its `sink-apk` artifact downloads. (It's signed with the debug key, so it won't install over the release app;
-   try it on a spare device if you want to.) A second Android run should be clearly faster (warm
-   cache) and the job's peak memory under 6GB (`docker stats` on the runner host).
+   try it on a spare device if you want to.) A second Android run should be clearly faster (warm cache) and the job's
+   peak memory under 6GB (`docker stats` on the runner host).
 4. To test publishing without touching Sink's releases, use a **private scratch repo** on Shed (e.g.
    `<owner>/sink-ci-test`). Its signing secrets are **a throwaway test keystore**, never the production one: make it
    with `keytool -genkeypair -keystore test.jks -alias test -keyalg RSA -validity 365`, keep it out of every repo, and
@@ -230,12 +231,24 @@ Shed made, then re-enable GitHub Actions. Phones on the transition build follow 
 
 ## Not verified without a real runner
 
-These were checked only by reading Shed's source and running the workflow shell scripts locally (against a mock of
-Shed's release API), not on the runner:
+Checked locally only:
 
-- The image builds (cmdline-tools checksum, SDK package names, build-tools version AGP 9.4 wants).
-- `actions/checkout` at that commit resolves through Shed's actions mirror, and the Forgejo `upload-artifact@v4` fork
-  works against Shed's artifact service.
-- The runner accepts `--memory`, `--cpu-shares` and the volume in `container.options`, and the build fits in 6GB.
-- The Gradle settings take effect (configuration cache, init script) and the APK signs and installs over GitHub's.
-- `${{ vars.* }}` and `secrets.A || secrets.B` evaluate on the runner as on GitHub.
+- The image builds with podman on arm64 (every checksum, the SDK package names, platform-tools recognised by
+  sdkmanager, the `ci` user, a read-only SDK, a fresh cache volume writable by `ci`). Not built on x86_64.
+- The workflow's shell steps (version and versionCode, the cold release cache, init-script cleanup, signing key,
+  certificate check, draft/APK/publish, the tag run stopping, the draft wait, failures) ran as `ci` inside that image
+  against a mock of Shed's release API, with Sink's real GitHub release APK re-signed by a throwaway key.
+- The app's update check (`UpdatesTest`) compiled and ran with a standalone Kotlin compiler, not Gradle.
+
+Not verified until a real run:
+
+- The build-tools version AGP 9.4 wants, and that AGP never needs to write into the (now read-only) SDK.
+- Shed's runner: `container: volumes:` without an image (the runner's source says it uses the label's image), the
+  workspace handed to the non-root user, `actions/checkout` and the pinned `upload-artifact` commit resolving through
+  the actions mirror, and the artifact upload against Shed's artifact service.
+- `--memory` and `--cpu-shares` in `container.options`, the build fitting in 6GB, and a cold release build fitting in
+  the job's 60 minutes.
+- The Gradle settings taking effect, and an APK built there signing, passing the certificate check and installing.
+- `${{ vars.* }}`, `secrets.A || secrets.B` and `cond && secrets.X || ''` evaluating on Shed as on GitHub.
+- Shed's real release API: `generate-notes`, publishing a draft making the tag with the run's own token, and that tag
+  starting a run (all mocked here).
