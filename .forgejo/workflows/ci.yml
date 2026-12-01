@@ -3,10 +3,13 @@ name: CI
 # The Forgejo/Shed copy of .github/workflows/ci.yml (GitHub ignores this directory; a Forgejo-style forge that finds
 # .forgejo/workflows ignores .github/workflows). Same checks, on the `sink-ci` runner label, whose image
 # (.forgejo/runner-image) already has Bun, so there's no setup-bun step. See SHED-CI.md.
+#
+# No `pull_request:` trigger (GitHub's ci.yml has one): Shed currently gives pull-request runs the repo's secrets and
+# a write token, and runs the workflow from the pull request's own head. Push-only until Shed withholds secrets and
+# hands pull requests a read-only token (SHED-CI.md, "Pull requests and secrets").
 on:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
 
 defaults:

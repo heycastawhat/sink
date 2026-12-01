@@ -11,7 +11,7 @@ before Sink moves there. **GitHub is still the source of truth and GitHub Action
 
 | File | What |
 |------|------|
-| `.forgejo/workflows/ci.yml` | `.github/workflows/ci.yml` for Shed: server typecheck + tests, web tests + build, extension build, Obsidian plugin. Push to main, pull requests, and manual runs. |
+| `.forgejo/workflows/ci.yml` | `.github/workflows/ci.yml` for Shed: server typecheck + tests, web tests + build, extension build, Obsidian plugin. Push to main and manual runs; not pull requests yet (below). |
 | `.forgejo/workflows/android.yml` | `.github/workflows/android.yml` for Shed: same versioning and triggers, unit tests + signed release APK, published through Shed's release API. Releases only once `SINK_SHED_RELEASES` is `true`. |
 | `.forgejo/runner-image/Dockerfile` | The job image both workflows run in: JDK 21 (Temurin), Android cmdline-tools + platform-tools + `platforms;android-37` + build-tools, Node 22, Bun 1.3.14, git ≥ 2.37, curl, jq. |
 | `SHED-CI.md` | This file. |
@@ -42,12 +42,26 @@ How they differ from the GitHub workflows, and why:
 Not ported (yet): `docker.yml` (GHCR image; would need Shed's container registry and multi-arch buildx) and `e2e.yml`
 (Playwright needs Chromium and its system libraries, which the image doesn't have).
 
+## Pull requests and secrets
+
+Today Shed hands a `pull_request` run every repository and org secret and a token that can write to the repository,
+and runs the workflow file from the pull request's own head. So anyone who can open a pull request can run their own
+workflow with Sink's secrets. Until Shed changes that (a separate fix on Shed's side):
+
+- `.forgejo/workflows/ci.yml` has no `pull_request:` trigger (push to main and manual runs only). That alone doesn't
+  help, because the pull request brings its own workflow file, which is why:
+- **Don't add the signing secrets (`SINK_KEYSTORE_*`, `SINK_KEY_*`) to Sink on Shed, nor to any org it's in, until Shed
+  withholds secrets from pull-request runs and gives them a read-only token.** Until then, test with a throwaway
+  keystore (below), never the production one.
+- Turn the `pull_request:` trigger back on in the same change that relies on Shed's fix.
+
 ## Secrets and variables to create in Shed
 
 Repository settings for Sink on Shed (or `PUT /api/v1/repos/<owner>/sink/actions/secrets/<NAME>` with `{"data": …}`,
 and `/actions/variables/<NAME>` with `{"value": …}`).
 
-Secrets (the same values as the GitHub repository secrets):
+Secrets. The signing ones get the same values as the GitHub repository secrets **only at cutover, and only once
+Shed's pull-request fix above is in**; before that they hold a throwaway test keystore (see testing):
 
 | Secret | |
 |--------|---|
@@ -112,7 +126,8 @@ let repos and people you trust run jobs on it (true today: it's a one-person for
 
 Nothing here can release while `SINK_SHED_RELEASES` is unset, so testing on Sink's Shed repo is safe.
 
-1. Set up the runner, the four signing secrets and `SINK_VERSION_CODE_OFFSET` (above).
+1. Set up the runner and `SINK_VERSION_CODE_OFFSET` (above). No signing secrets on Sink's Shed repo yet (see
+   "Pull requests and secrets").
 2. Get the `shed-ci` branch onto Shed (the GitHub sync brings it over).
 3. Run each workflow by hand on that branch, from the repo's Actions page or:
 
@@ -123,10 +138,13 @@ Nothing here can release while `SINK_SHED_RELEASES` is unset, so testing on Sink
    ```
 
    Check: `ci.yml` passes; `android.yml` passes, its log shows the cache on `/cache` (no "No /cache volume" warning),
-   and its `sink-apk` artifact downloads and installs over the current app (proves the keystore). A second Android run
-   should be clearly faster (warm cache) and the job's peak memory under 6GB (`docker stats` on the runner host).
+   and its `sink-apk` artifact downloads. (It's signed with the debug key, so it won't install over the release app;
+   try it on a spare device if you want to.) A second Android run should be clearly faster (warm
+   cache) and the job's peak memory under 6GB (`docker stats` on the runner host).
 4. To test publishing without touching Sink's releases: push the branch to a **private scratch repo** on Shed
-   (e.g. `<owner>/sink-ci-test`) with the same secrets, `SINK_VERSION_CODE_OFFSET=1000` and `SINK_SHED_RELEASES=true`,
+   (e.g. `<owner>/sink-ci-test`) with **a throwaway test keystore** as its signing secrets (never the production one;
+   make it with `keytool -genkeypair -keystore test.jks -alias test -keyalg RSA -validity 365`, and keep it out of
+   every repo), `SINK_VERSION_CODE_OFFSET=1000` and `SINK_SHED_RELEASES=true`,
    then push a tag such as `v0.0.1` there. Check that the release appears with `sink-0.0.1.apk`, that the tag it made
    started a second run that stopped at "already released", then delete the scratch repo.
 
