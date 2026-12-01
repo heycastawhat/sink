@@ -186,28 +186,43 @@ every Android change GitHub already builds.
 
 ## Cutover
 
-Once the tests above pass:
+Two rules: **only one forge releases at a time** (two would pick the same version numbers, and once the sync pushes,
+Shed never pulls GitHub's tags back), and **phones never depend on Shed before it has proven itself** (the app asks
+both and takes the newer release, `Updates.kt`). A short window with no releaser is fine.
 
-1. Note GitHub's last Android run number; make sure `SINK_VERSION_CODE_OFFSET` is above it.
-2. Ship an app release **from GitHub** whose update check asks Shed instead of GitHub, so phones follow the move:
-   - `android/app/src/main/java/nz/joshp/sink/data/Updates.kt`: `https://api.github.com/repos/$REPO/releases/latest`
-     → `https://<shed>/api/v1/repos/<owner>/sink/releases/latest` (Shed returns the same `tag_name`, `html_url`,
-     `draft`, `prerelease` and `assets[].browser_download_url` fields; drop the GitHub `Accept` header), and
-     update the "GitHub" wording there, in `Settings.kt`, `MainActivity.kt` and `SettingsScreen.kt`
-     ("New versions come from GitHub releases.").
-   - Sink's repo is public and `AGENTS.md` keeps host names out of tracked files: decide whether Shed's URL may go
-     in the code, or comes from a build setting (e.g. an env var read in `build.gradle.kts`, set from a Shed variable).
-3. Make Sink's repo and releases on Shed public, so phones (and Obtainium) can read them signed out.
-4. Copy the latest GitHub release (tag and APK) to Shed, so Shed's "latest" is never older than what phones have.
-5. Switch Sink's sync on Shed to **push** (`docs/SYNC.md` in Shed), so Shed is the source of truth and GitHub a copy.
-6. Set `SINK_SHED_RELEASES=true`.
-7. Disable GitHub Actions for Sink (or delete `.github/workflows/`), so pushes mirrored from Shed don't build and
-   release twice. GitHub's existing releases stay for phones that haven't updated yet.
-8. Push a change under `android/` to main on Shed and check: one release, with its APK, versionCode above the last
-   GitHub one; the tag's own run stops at "already released"; a phone on the step-2 build sees the update.
-9. Update `README.md`'s download link and Obtainium instructions (they point at GitHub releases), and `AGENTS.md`'s
-   notes on the workflows (`gh workflow run android.yml`).
-10. Later: port `docker.yml` and `e2e.yml`, or drop them.
+Before starting: the tests above pass, and Shed withholds secrets from pull-request runs and gives them a read-only
+token ("Pull requests and secrets"). Only then add Sink's real signing secrets to Shed.
+
+1. Note GitHub's last Android run number; set `SINK_VERSION_CODE_OFFSET` above it. Set `SINK_SIGNING_CERT_SHA256` to
+   the certificate of a current GitHub release's APK (see the variables table) and add the production signing secrets.
+2. Make Sink's repo and releases on Shed public, so phones (and Obtainium) can read them signed out. Check:
+   `curl https://<shed>/api/v1/repos/<owner>/sink/releases/latest` works without a token (404 is fine until step 3).
+3. Copy the latest GitHub release (tag and APK) to Shed, and check that URL now answers with it and its APK downloads
+   signed out.
+4. **The transition build.** In `android/app/src/main/java/nz/joshp/sink/data/Updates.kt`, set `SHED_LATEST` to the
+   URL from step 2 (a public endpoint the app ships, so it may be in tracked code; see `AGENTS.md`), and release it
+   **from GitHub** as usual. It asks GitHub and Shed and takes the newer, so it keeps following GitHub until Shed
+   releases. Wait until your phones have it.
+5. **Stop GitHub releasing:** disable GitHub Actions for Sink (repo settings → Actions), so nothing on GitHub releases
+   again, including pushes mirrored from Shed later. GitHub's existing releases stay for phones on older builds. From
+   here until step 9, nothing releases: don't push app changes.
+6. Copy every GitHub release made since step 3 to Shed (at least the transition build), so Shed's latest is never
+   older than what phones have.
+7. Run the pull sync one last time and check Shed has all of GitHub's tags (`git ls-remote --tags` on both); the next
+   version is computed from them. Then switch Sink's sync on Shed to **push** (`docs/SYNC.md` in Shed), so Shed is the
+   source of truth and GitHub a copy.
+8. Set `SINK_SHED_RELEASES=true`.
+9. Push a change under `android/` to main on Shed and check: one release, with its APK, the next version after
+   GitHub's last and a versionCode above GitHub's last; the certificate check passed; the tag's own run stops at
+   "already released"; a phone on the transition build sees the update; GitHub got the new commit and tag but ran
+   nothing.
+10. Update `README.md`'s download link and Obtainium instructions (they point at GitHub releases), and `AGENTS.md`'s
+    notes on the workflows (`gh workflow run android.yml`).
+11. Later: port `docker.yml` and `e2e.yml`, or drop them. GitHub can stay in the app's update check (its releases
+    have stopped, so it's never the newer one) until a build that drops it is worth making.
+
+The way back, until step 9 passes: unset `SINK_SHED_RELEASES`, switch the sync back to pull once GitHub has every tag
+Shed made, then re-enable GitHub Actions. Phones on the transition build follow whichever forge has the newer release.
 
 ## Not verified without a real runner
 
