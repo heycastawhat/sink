@@ -21,10 +21,12 @@ How they differ from the GitHub workflows, and why:
 - **Runner label `sink-ci`**, not `ubuntu-latest`: the job needs the image above, and Shed's default image
   (`node:20-bookworm`) has no JDK or SDK. No `setup-bun`, `setup-java` or `setup-gradle`: the image has them.
 - **`actions/checkout`** comes from the forge's default actions mirror (data.forgejo.org), pinned to v4.2.2's commit.
-  **Artifacts** use `https://code.forgejo.org/forgejo/upload-artifact@v4`, because `actions/upload-artifact@v4+` refuses
-  hosts other than github.com.
-- **No `concurrency:`** (Shed doesn't implement it). The runner's capacity of 1 runs jobs one at a time instead, which
-  also keeps two releases from picking the same version.
+  **Artifacts** use Forgejo's `upload-artifact` fork (its `v4` tag, pinned by commit), because
+  `actions/upload-artifact@v4+` refuses hosts other than github.com. Every action is pinned to a full commit SHA.
+- **No `concurrency:`** (Shed doesn't implement it). Exactly **one** runner may have the `sink-ci` label, with capacity
+  1, so jobs run one at a time and two releases can't pick the same version. If a second one ever gets the label, the
+  workflow fails loudly rather than releasing twice: a push to main that finds its version already released stops with
+  an error (run it again for the next version), and a tag run that finds a draft waits up to five minutes for it.
 - **Gradle under a ~6GB cap**: `org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m`, `org.gradle.workers.max=2`, no
   daemon, the Kotlin compiler inside Gradle's JVM (not a second JVM), test JVMs at 1GB one at a time, and `nice -n 10`.
   They're written into `GRADLE_USER_HOME` (which wins over `android/gradle.properties`, still `-Xmx4g` for laptops),
@@ -122,7 +124,8 @@ workflow, so it also covers other repos' jobs on the same runner.
      force_pull: false
    ```
 
-   Restart the runner so it declares the new label (Shed updates a runner's labels when it reconnects). Add
+   Restart the runner so it declares the new label (Shed updates a runner's labels when it reconnects). Give `sink-ci`
+   to this one runner only (see "No `concurrency:`" above). Add
    `--cpus=2` to `options` if the host still feels busy during a build.
 
 3. The cache volume grows with Gradle's caches; Gradle prunes entries unused for 30 days. To start clean:

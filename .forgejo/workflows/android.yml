@@ -15,9 +15,11 @@ on:
     paths: ["android/**", "web/**", ".forgejo/workflows/android.yml"]
   workflow_dispatch:
 
-# No `concurrency:` (Shed doesn't implement it). Releases still go one at a time because the runner that has the
-# `sink-ci` label runs one job at a time (capacity 1), and each run reads the tags only after the one before it has
-# finished; two runs that did pick the same version would collide on Shed's "release already exists" check instead.
+# No `concurrency:` (Shed doesn't implement it). Releases go one at a time because exactly one runner has the `sink-ci`
+# label and it runs one job at a time (capacity 1), so each run reads the tags only after the one before it finished.
+# If that ever stops being true, two runs can't both release one version: a push run that finds its version released
+# fails (run it again for the next version), a tag run waits out another run's draft, and Shed refuses a second
+# release for the same tag.
 
 defaults:
   run:
@@ -78,13 +80,27 @@ jobs:
             fi
             # Unlike GitHub, the tag Shed makes for a release starts this workflow again (a tag push). That run, or
             # a hand-made tag that's already released, stops here instead of building the same version twice.
+            # A draft is a release being published right now (the tag can start its run a moment before the release
+            # stops being a draft, and with more than one `sink-ci` runner another run can be mid-release), or one a
+            # failed run couldn't delete: wait a few minutes for it to be published or deleted, then give up.
             found="$RUNNER_TEMP/release.json"
-            code=$(curl -sS -o "$found" -w '%{http_code}' -H "Authorization: token $TOKEN" "$SHED_API/releases/tags/v$v")
+            tries=${DRAFT_TRIES:-20}
+            for i in $(seq 1 "$tries"); do
+              code=$(curl -sS -o "$found" -w '%{http_code}' -H "Authorization: token $TOKEN" "$SHED_API/releases/tags/v$v")
+              [ "$code" = 200 ] && [ "$(jq -r .draft "$found")" != false ] || break
+              if [ "$i" = "$tries" ]; then
+                echo "::error::There's still a draft release for v$v; if no other run is releasing it, delete it on Shed, then run this again"
+                exit 1
+              fi
+              echo "v$v is a draft release; waiting for it to be published or deleted"
+              sleep "${DRAFT_WAIT:-15}"
+            done
             case "$code" in
               200)
-                # A draft is one a failed run couldn't delete; skipping would quietly never release this version.
-                if [ "$(jq -r .draft "$found")" != false ]; then
-                  echo "::error::There's a draft release for v$v; delete it on Shed, then run this again"
+                if [ "$GITHUB_REF_TYPE" != tag ]; then
+                  # A push to main picked the next version after the latest tag, so someone else released it since
+                  # this run checked out. Skipping would leave this commit unreleased with no sign of it.
+                  echo "::error::v$v was released by another run while this one started; run this workflow again to release this commit as the next version"
                   exit 1
                 fi
                 echo "::notice::v$v is already released; nothing to do"
@@ -206,8 +222,8 @@ jobs:
           call -X PATCH -H 'Content-Type: application/json' "$SHED_API/releases/$id" -d '{"draft": false}' | jq -r '"Released " + .tag_name + ": " + .html_url'
           published=true
       # actions/upload-artifact@v4 refuses hosts other than github.com; Forgejo's fork speaks the same protocol, which
-      # Shed implements.
-      - uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+      # Shed implements. Pinned to the commit its v4 tag points at (v4.3.1 with Forgejo's GHES check removed).
+      - uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         if: steps.version.outputs.skip != 'true' && steps.version.outputs.release != 'true'
         with:
           name: sink-apk
