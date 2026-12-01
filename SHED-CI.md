@@ -13,7 +13,7 @@ before Sink moves there. **GitHub is still the source of truth and GitHub Action
 |------|------|
 | `.forgejo/workflows/ci.yml` | `.github/workflows/ci.yml` for Shed: server typecheck + tests, web tests + build, extension build, Obsidian plugin. Push to main and manual runs; not pull requests yet (below). |
 | `.forgejo/workflows/android.yml` | `.github/workflows/android.yml` for Shed: same versioning and triggers, unit tests + signed release APK, published through Shed's release API. Releases only once `SINK_SHED_RELEASES` is `true`. |
-| `.forgejo/runner-image/Dockerfile` | The job image both workflows run in: JDK 21 (Temurin), Android cmdline-tools + platform-tools + `platforms;android-37` + build-tools, Node 22, Bun 1.3.14, git ≥ 2.37, curl, jq. |
+| `.forgejo/runner-image/Dockerfile` | The job image both workflows run in: JDK 21 (Temurin), Android cmdline-tools + platform-tools + `platforms;android-37.0` + build-tools (SDK read-only), Node 22, Bun 1.3.14, git ≥ 2.37, curl, jq; base images pinned by digest; jobs run as the non-root user `ci`. |
 | `SHED-CI.md` | This file. |
 
 How they differ from the GitHub workflows, and why:
@@ -131,6 +131,10 @@ workflow, so it also covers other repos' jobs on the same runner.
 
 3. The cache volume grows with Gradle's caches; Gradle prunes entries unused for 30 days. To start clean:
    `docker volume rm sink-ci-cache` while no job is running.
+
+   The image runs jobs as the non-root user `ci` (uid 1001), and the runner hands the job's workspace to that user. A
+   `sink-ci-cache` volume made by an older image that ran as root is owned by root, so the job can't write to it (it
+   falls back to a cold cache with a warning): remove it as above and the next job makes it again, owned by `ci`.
 
 Only `android.yml`'s job mounts `/cache`, but any workflow on this runner could ask for it (`valid_volumes` is
 runner-wide), so treat its contents as untrusted: test builds and `ci.yml` results could be tampered with through it,
