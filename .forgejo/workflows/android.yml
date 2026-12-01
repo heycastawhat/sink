@@ -47,6 +47,7 @@ jobs:
         env:
           RELEASES: ${{ vars.SINK_SHED_RELEASES }}
           OFFSET: ${{ vars.SINK_VERSION_CODE_OFFSET }}
+          CERT: ${{ vars.SINK_SIGNING_CERT_SHA256 }}
           TOKEN: ${{ secrets.SHED_RELEASE_TOKEN || secrets.FORGEJO_TOKEN }}
         run: |
           set -euo pipefail
@@ -76,6 +77,10 @@ jobs:
           if [ "$release" = true ]; then
             if [ -z "$OFFSET" ]; then
               echo "::error::Set the repository variable SINK_VERSION_CODE_OFFSET before releasing (SHED-CI.md)"
+              exit 1
+            fi
+            if [ -z "$CERT" ]; then
+              echo "::error::Set the repository variable SINK_SIGNING_CERT_SHA256 before releasing (SHED-CI.md)"
               exit 1
             fi
             # Unlike GitHub, the tag Shed makes for a release starts this workflow again (a tag push). That run, or
@@ -199,6 +204,23 @@ jobs:
       - name: Remove the signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
+      # Phones only update to an APK signed with the key they already have: check the certificate against
+      # SINK_SIGNING_CERT_SHA256 (a scratch repo's throwaway key, or Sink's real one) before anything is published.
+      - name: Check the signing certificate
+        if: steps.version.outputs.skip != 'true' && steps.version.outputs.release == 'true'
+        env:
+          WANT: ${{ vars.SINK_SIGNING_CERT_SHA256 }}
+          V: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          got=$("$apksigner" verify --print-certs "$RUNNER_TEMP/sink-$V.apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          norm() { tr -d ': \n' | tr 'A-F' 'a-f'; }
+          if [ -z "$got" ] || [ "$(printf %s "$got" | norm)" != "$(printf %s "$WANT" | norm)" ]; then
+            echo "::error::sink-$V.apk is signed by ${got:-nothing}, not SINK_SIGNING_CERT_SHA256; not releasing it"
+            exit 1
+          fi
+          echo "Signed by $got"
       # A draft first (it has no tag yet), then the APK, then publish, which makes the tag: a release never shows
       # without its APK, which the app's update check needs. A failure part way deletes the draft.
       - name: Release on Shed

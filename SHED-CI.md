@@ -86,6 +86,7 @@ Variables:
 |----------|---|
 | `SINK_SHED_RELEASES` | `true` turns releases on. Leave unset until cutover: until then a run that would release only builds a test APK. |
 | `SINK_VERSION_CODE_OFFSET` | A whole number added to the run number for versionCode. Must be above GitHub's last Android run number at cutover; `1000` is comfortably above today's 150. A release refuses to run without it. |
+| `SINK_SIGNING_CERT_SHA256` | The SHA-256 of the certificate releases must be signed with (colons and case don't matter). A release refuses to run without it and won't publish an APK signed by anything else. For Sink, take it from a current GitHub release's APK: `apksigner verify --print-certs sink-<version>.apk` (the "Signer #1 certificate SHA-256 digest" line). In a scratch repo, the throwaway keystore's: `keytool -list -v -keystore test.jks`. Not a secret. |
 
 ## Runner set-up
 
