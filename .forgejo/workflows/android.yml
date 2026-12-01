@@ -117,6 +117,7 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "name=$v" >> "$GITHUB_OUTPUT"
           echo "code=$((GITHUB_RUN_NUMBER + offset))" >> "$GITHUB_OUTPUT"
+          echo "Version $v, versionCode $((GITHUB_RUN_NUMBER + offset)), release=$release"
       # There's no cache server, so caches live on a volume mounted at /cache (SHED-CI.md). Anything else that can
       # mount that volume can write to it (an init script, a swapped Gradle distribution, a cached dependency or build
       # output), so a build that releases never touches it: it gets a cold Gradle and Bun home of its own in the job's

@@ -157,12 +157,29 @@ Nothing here can release while `SINK_SHED_RELEASES` is unset, so testing on Sink
    and its `sink-apk` artifact downloads. (It's signed with the debug key, so it won't install over the release app;
    try it on a spare device if you want to.) A second Android run should be clearly faster (warm
    cache) and the job's peak memory under 6GB (`docker stats` on the runner host).
-4. To test publishing without touching Sink's releases: push the branch to a **private scratch repo** on Shed
-   (e.g. `<owner>/sink-ci-test`) with **a throwaway test keystore** as its signing secrets (never the production one;
-   make it with `keytool -genkeypair -keystore test.jks -alias test -keyalg RSA -validity 365`, and keep it out of
-   every repo), `SINK_VERSION_CODE_OFFSET=1000` and `SINK_SHED_RELEASES=true`,
-   then push a tag such as `v0.0.1` there. Check that the release appears with `sink-0.0.1.apk`, that the tag it made
-   started a second run that stopped at "already released", then delete the scratch repo.
+4. To test publishing without touching Sink's releases, use a **private scratch repo** on Shed (e.g.
+   `<owner>/sink-ci-test`). Its signing secrets are **a throwaway test keystore**, never the production one: make it
+   with `keytool -genkeypair -keystore test.jks -alias test -keyalg RSA -validity 365`, keep it out of every repo, and
+   set `SINK_SIGNING_CERT_SHA256` to its certificate's SHA-256 (`keytool -list -v -keystore test.jks`). Also
+   `SINK_VERSION_CODE_OFFSET=1000`, and no `SHED_RELEASE_TOKEN`, so the run's own token is what's tested.
+
+   1. With `SINK_SHED_RELEASES` still unset, `git push <scratch> shed-ci:main` (no tags). That run only builds a test
+      APK (the "Releases on Shed are off" notice).
+   2. Set `SINK_SHED_RELEASES=true` and push a tag on that commit: `git push <scratch> shed-ci:refs/tags/v0.0.1`.
+      Check: a release `v0.0.1` with `sink-0.0.1.apk`; the log says "Releasing: cold Gradle and Bun caches" and
+      "Signed by" the throwaway certificate. (The tag already existed, so this run made no tag and nothing reran.)
+   3. **The push-to-main path** (what every release after cutover takes): commit a harmless change under `android/`
+      (e.g. a blank line at the end of `android/gradle.properties`) and push it to the scratch repo's main. Check:
+      - the Version step logs `Version 0.0.2, versionCode <run number + 1000>, release=true` (next patch after v0.0.1);
+      - a release `v0.0.2` with `sink-0.0.2.apk`, and the tag `v0.0.2` on that commit, made when the run's own token
+        published the release (proves a protected-tag rule doesn't stop it; otherwise see `SHED_RELEASE_TOKEN`);
+      - its notes came from `generate-notes` for a new tag (they list the change since v0.0.1, not empty);
+      - the run the new tag started stopped at "v0.0.2 is already released; nothing to do" without building;
+      - the APK's versionCode matches the log (`aapt2 dump badging sink-0.0.2.apk | grep versionCode`), and it
+        installs over `sink-0.0.1.apk` (same throwaway key, higher versionCode).
+   4. A wrong key is refused: set `SINK_SIGNING_CERT_SHA256` to any other value, push another change under
+      `android/`, and check the run fails at "Check the signing certificate" with no `v0.0.3` release or draft left.
+   5. Delete the scratch repo and the throwaway keystore.
 
 Don't turn on CI for pulled commits (the sync's `run_ci`) while GitHub is the source of truth: Shed would then build
 every Android change GitHub already builds.
