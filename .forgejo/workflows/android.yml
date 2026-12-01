@@ -1,0 +1,188 @@
+name: Android release
+
+# The Forgejo/Shed copy of .github/workflows/android.yml (GitHub ignores this directory). A signed APK on a Shed
+# release, once Shed is where Sink lives:
+# - a push to main that touches the app releases the next patch version (v0.8.0 -> v0.8.1) on its own;
+# - tag v1.2.3 by hand for a bigger step;
+# - a manual run (workflow_dispatch) only builds a test APK artifact.
+# Until the repository variable SINK_SHED_RELEASES is `true`, nothing is released: a run that would release builds
+# the test APK artifact instead, so this file is safe on Shed while GitHub still publishes Sink's releases.
+# Runs on the `sink-ci` runner label (.forgejo/runner-image); secrets, variables and runner set-up are in SHED-CI.md.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: ["android/**", "web/**", ".forgejo/workflows/android.yml"]
+  workflow_dispatch:
+
+# No `concurrency:` (Shed doesn't implement it). Releases still go one at a time because the runner that has the
+# `sink-ci` label runs one job at a time (capacity 1), and each run reads the tags only after the one before it has
+# finished; two runs that did pick the same version would collide on Shed's "release already exists" check instead.
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  apk:
+    runs-on: sink-ci
+    timeout-minutes: 60
+    env:
+      SHED_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+    steps:
+      # From the forge's default actions mirror (data.forgejo.org on Shed), pinned like the GitHub workflows.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      # The version: the tag's, the latest tag's next patch for a push to main, else a dev build.
+      - name: Version
+        id: version
+        env:
+          RELEASES: ${{ vars.SINK_SHED_RELEASES }}
+          OFFSET: ${{ vars.SINK_VERSION_CODE_OFFSET }}
+          TOKEN: ${{ secrets.SHED_RELEASE_TOKEN || secrets.FORGEJO_TOKEN }}
+        run: |
+          set -euo pipefail
+          release=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            v="${GITHUB_REF_NAME#v}"
+            release=true
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            last=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -V | tail -1)
+            IFS=. read -r major minor patch <<< "${last:-0.0.0}"
+            v="$major.$minor.$((patch + 1))"
+            release=true
+          else
+            v="0.0.0-dev.$GITHUB_RUN_NUMBER"
+          fi
+          if [ "$release" = true ] && [ "$RELEASES" != true ]; then
+            echo "::notice::Releases on Shed are off (SINK_SHED_RELEASES isn't true), so v$v is only built as a test APK"
+            release=false
+          fi
+          # Shed's run numbers started again at 1, below the versionCodes GitHub's runs already shipped, and Android
+          # won't update to a lower versionCode: SINK_VERSION_CODE_OFFSET lifts them past GitHub's.
+          case "$OFFSET" in
+            '') offset=0 ;;
+            *[!0-9]*) echo "::error::SINK_VERSION_CODE_OFFSET must be a whole number"; exit 1 ;;
+            *) offset=$OFFSET ;;
+          esac
+          if [ "$release" = true ]; then
+            if [ -z "$OFFSET" ]; then
+              echo "::error::Set the repository variable SINK_VERSION_CODE_OFFSET before releasing (SHED-CI.md)"
+              exit 1
+            fi
+            # Unlike GitHub, the tag Shed makes for a release starts this workflow again (a tag push). That run, or
+            # a hand-made tag that's already released, stops here instead of building the same version twice.
+            found="$RUNNER_TEMP/release.json"
+            code=$(curl -sS -o "$found" -w '%{http_code}' -H "Authorization: token $TOKEN" "$SHED_API/releases/tags/v$v")
+            case "$code" in
+              200)
+                # A draft is one a failed run couldn't delete; skipping would quietly never release this version.
+                if [ "$(jq -r .draft "$found")" != false ]; then
+                  echo "::error::There's a draft release for v$v; delete it on Shed, then run this again"
+                  exit 1
+                fi
+                echo "::notice::v$v is already released; nothing to do"
+                echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+              404) ;;
+              *) echo "::error::Checking for an existing v$v release got HTTP $code"; exit 1 ;;
+            esac
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "name=$v" >> "$GITHUB_OUTPUT"
+          echo "code=$((GITHUB_RUN_NUMBER + offset))" >> "$GITHUB_OUTPUT"
+      # There's no cache server, so caches live on a volume the runner mounts at /cache (SHED-CI.md); without it the
+      # build still works, from a cold cache. Gradle's settings here suit a runner capped at ~6GB: one ~3GB Gradle
+      # JVM with the Kotlin compiler inside it, two workers, and test JVMs held to 1GB.
+      - name: Caches and Gradle limits
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          if mountpoint -q /cache 2> /dev/null && [ -w /cache ]; then
+            cache=/cache
+          else
+            echo "::warning::No /cache volume on this runner: Gradle and Bun start from empty caches"
+            cache="$RUNNER_TEMP/cache"
+          fi
+          mkdir -p "$cache/gradle/init.d" "$cache/bun"
+          # GRADLE_USER_HOME's gradle.properties wins over android/gradle.properties (-Xmx4g, for laptops).
+          cat > "$cache/gradle/gradle.properties" << 'EOF'
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -Dfile.encoding=UTF-8
+          org.gradle.workers.max=2
+          org.gradle.daemon=false
+          org.gradle.caching=true
+          kotlin.compiler.execution.strategy=in-process
+          EOF
+          cat > "$cache/gradle/init.d/sink-ci.gradle" << 'EOF'
+          // Written by .forgejo/workflows/android.yml: Robolectric test JVMs, one at a time, within the runner's memory cap.
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  maxHeapSize = '1g'
+                  maxParallelForks = 1
+              }
+          }
+          EOF
+          echo "GRADLE_USER_HOME=$cache/gradle" >> "$GITHUB_ENV"
+          echo "BUN_INSTALL_CACHE_DIR=$cache/bun" >> "$GITHUB_ENV"
+          du -sh "$cache/gradle" "$cache/bun" 2> /dev/null || true
+      # The note editor page is bundled into the APK.
+      - name: Build web
+        if: steps.version.outputs.skip != 'true'
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Signing key
+        if: steps.version.outputs.skip != 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SINK_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "SINK_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+      # The image has JDK 21 and the Android SDK (ANDROID_HOME), so there's no setup-java or setup-gradle.
+      - name: Build APK
+        if: steps.version.outputs.skip != 'true'
+        working-directory: android
+        env:
+          SINK_KEYSTORE_PASSWORD: ${{ secrets.SINK_KEYSTORE_PASSWORD }}
+          SINK_KEY_ALIAS: ${{ secrets.SINK_KEY_ALIAS }}
+          SINK_KEY_PASSWORD: ${{ secrets.SINK_KEY_PASSWORD }}
+          SINK_VERSION_CODE: ${{ steps.version.outputs.code }}
+          SINK_VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          # AGP 9 only makes unit test tasks for the debug build type. nice: the runner's host has other work to do.
+          nice -n 10 ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          # Named by version: a branch name (claude/x) would put a slash in the file name.
+          mv app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/sink-$SINK_VERSION_NAME.apk"
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+      # A draft first (it has no tag yet), then the APK, then publish, which makes the tag: a release never shows
+      # without its APK, which the app's update check needs. A failure part way deletes the draft.
+      - name: Release on Shed
+        if: steps.version.outputs.skip != 'true' && steps.version.outputs.release == 'true'
+        env:
+          TOKEN: ${{ secrets.SHED_RELEASE_TOKEN || secrets.FORGEJO_TOKEN }}
+          V: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          tag="v$V"
+          apk="$RUNNER_TEMP/sink-$V.apk"
+          call() { curl -sS --fail-with-body -H "Authorization: token $TOKEN" -H 'Accept: application/json' "$@"; }
+          # Notes like GitHub's generate_release_notes. Shed has this endpoint; plain Forgejo doesn't, so it's optional.
+          notes=$(call -X POST -H 'Content-Type: application/json' "$SHED_API/releases/generate-notes" \
+            -d "$(jq -n --arg t "$tag" --arg c "$GITHUB_SHA" '{tag_name: $t, target_commitish: $c}')" | jq -r '.body // ""') || notes=""
+          id=$(call -X POST -H 'Content-Type: application/json' "$SHED_API/releases" \
+            -d "$(jq -n --arg t "$tag" --arg c "$GITHUB_SHA" --arg b "$notes" '{tag_name: $t, target_commitish: $c, name: $t, body: $b, draft: true}')" | jq -er .id)
+          published=false
+          trap '[ "$published" = true ] || { echo "::error::Releasing $tag failed; deleting its draft"; call -X DELETE "$SHED_API/releases/$id" > /dev/null || true; }' EXIT
+          call -X POST -F "attachment=@$apk;type=application/vnd.android.package-archive" "$SHED_API/releases/$id/assets?name=sink-$V.apk" > /dev/null
+          call -X PATCH -H 'Content-Type: application/json' "$SHED_API/releases/$id" -d '{"draft": false}' | jq -r '"Released " + .tag_name + ": " + .html_url'
+          published=true
+      # actions/upload-artifact@v4 refuses hosts other than github.com; Forgejo's fork speaks the same protocol, which
+      # Shed implements.
+      - uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        if: steps.version.outputs.skip != 'true' && steps.version.outputs.release != 'true'
+        with:
+          name: sink-apk
+          path: ${{ runner.temp }}/sink-*.apk

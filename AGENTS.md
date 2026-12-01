@@ -23,6 +23,7 @@ database loses nothing a rescan can't rebuild.
 | `e2e/` | Playwright browser tests (`playwright-core` under `bun test`) against a real server with a scratch vault; `.github/workflows/e2e.yml`. See `e2e/README.md`. |
 | `docs/plugins.md`, `examples/plugins/` | Plugin API and an example plugin. |
 | `.github/workflows/` | `ci.yml` (server tests + web build), `docker.yml` (GHCR image), `android.yml` (APK; releases on `v*` tags). |
+| `.forgejo/` | Shed (Forgejo-style) copies of `ci.yml` and `android.yml`, and their runner image. GitHub ignores them; see `SHED-CI.md`. |
 
 ### Server (`server/src/`)
 

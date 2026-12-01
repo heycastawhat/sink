@@ -1,0 +1,171 @@
+# Sink CI on Shed
+
+Sink's CI and Android release, set up to run on Shed (a Forgejo-compatible forge with a `forgejo-runner`) as the step
+before Sink moves there. **GitHub is still the source of truth and GitHub Actions are unchanged:** GitHub only reads
+`.github/workflows/`, and nothing in it changed. A Forgejo-style forge reads the first of `.forgejo/workflows`,
+`.gitea/workflows` or `.github/workflows` that has files, so once this lands, Shed runs only the `.forgejo` copies.
+
+`<shed>` below is Shed's host name and `<owner>` the account Sink lives under there (both kept out of this public repo).
+
+## What's added
+
+| File | What |
+|------|------|
+| `.forgejo/workflows/ci.yml` | `.github/workflows/ci.yml` for Shed: server typecheck + tests, web tests + build, extension build, Obsidian plugin. Push to main, pull requests, and manual runs. |
+| `.forgejo/workflows/android.yml` | `.github/workflows/android.yml` for Shed: same versioning and triggers, unit tests + signed release APK, published through Shed's release API. Releases only once `SINK_SHED_RELEASES` is `true`. |
+| `.forgejo/runner-image/Dockerfile` | The job image both workflows run in: JDK 21 (Temurin), Android cmdline-tools + platform-tools + `platforms;android-37` + build-tools, Node 22, Bun 1.3.14, git ≥ 2.37, curl, jq. |
+| `SHED-CI.md` | This file. |
+
+How they differ from the GitHub workflows, and why:
+
+- **Runner label `sink-ci`**, not `ubuntu-latest`: the job needs the image above, and Shed's default image
+  (`node:20-bookworm`) has no JDK or SDK. No `setup-bun`, `setup-java` or `setup-gradle`: the image has them.
+- **`actions/checkout`** comes from the forge's default actions mirror (data.forgejo.org), pinned to v4.2.2's commit.
+  **Artifacts** use `https://code.forgejo.org/forgejo/upload-artifact@v4`, because `actions/upload-artifact@v4+` refuses
+  hosts other than github.com.
+- **No `concurrency:`** (Shed doesn't implement it). The runner's capacity of 1 runs jobs one at a time instead, which
+  also keeps two releases from picking the same version.
+- **Gradle under a ~6GB cap**: `org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m`, `org.gradle.workers.max=2`, no
+  daemon, the Kotlin compiler inside Gradle's JVM (not a second JVM), test JVMs at 1GB one at a time, and `nice -n 10`.
+  They're written into `GRADLE_USER_HOME` (which wins over `android/gradle.properties`, still `-Xmx4g` for laptops),
+  so the app's build files are unchanged.
+- **Caches without a cache server**: Gradle's home (dependencies, wrapper, build cache) and Bun's install cache live on a
+  Docker volume the runner mounts at `/cache`. Without the volume the build still works from a cold cache, with a warning.
+- **Releases through Shed's API** (`curl` + `jq`, token from a secret) instead of `softprops/action-gh-release`: a draft
+  release, then the APK as an asset, then publish, which makes the tag. A release never appears without its APK (the
+  app's update check needs it), and a failure deletes the draft. Notes come from Shed's `generate-notes` endpoint.
+- **The tag a release makes starts the workflow again** on Shed (GitHub doesn't do this for `GITHUB_TOKEN` pushes). That
+  run sees the version is already released and stops before building. A leftover draft fails the run with a message.
+- **versionCode = run number + `SINK_VERSION_CODE_OFFSET`**: Shed's run numbers start again at 1, below the versionCodes
+  GitHub's runs have shipped (its Android run #150 as of 2026-12-02), and Android won't update to a lower one.
+
+Not ported (yet): `docker.yml` (GHCR image; would need Shed's container registry and multi-arch buildx) and `e2e.yml`
+(Playwright needs Chromium and its system libraries, which the image doesn't have).
+
+## Secrets and variables to create in Shed
+
+Repository settings for Sink on Shed (or `PUT /api/v1/repos/<owner>/sink/actions/secrets/<NAME>` with `{"data": …}`,
+and `/actions/variables/<NAME>` with `{"value": …}`).
+
+Secrets (the same values as the GitHub repository secrets):
+
+| Secret | |
+|--------|---|
+| `SINK_KEYSTORE_BASE64` | The release keystore, base64. The **same** keystore as GitHub's, or phones can't update. |
+| `SINK_KEYSTORE_PASSWORD` | |
+| `SINK_KEY_ALIAS` | |
+| `SINK_KEY_PASSWORD` | |
+| `SHED_RELEASE_TOKEN` | Optional. Without it the release uses the run's own token (`FORGEJO_TOKEN`, write access to this repo while the job runs), which is enough. Only needed if a protected-tag rule refuses that token. |
+
+Variables:
+
+| Variable | |
+|----------|---|
+| `SINK_SHED_RELEASES` | `true` turns releases on. Leave unset until cutover: until then a run that would release only builds a test APK. |
+| `SINK_VERSION_CODE_OFFSET` | A whole number added to the run number for versionCode. Must be above GitHub's last Android run number at cutover; `1000` is comfortably above today's 150. A release refuses to run without it. |
+
+## Runner set-up
+
+Builds must run one at a time, capped at about 6GB, at low priority. All of this is runner configuration, not
+workflow, so it also covers other repos' jobs on the same runner.
+
+1. Build the image (on an x86_64 machine; Google ships aapt2 for x86_64 Linux only) and push it somewhere the runner
+   host's Docker can pull from, e.g. Shed's container registry:
+
+   ```sh
+   docker build -t <shed>/<owner>/sink-ci:2026-12-02 .forgejo/runner-image
+   docker push <shed>/<owner>/sink-ci:2026-12-02
+   ```
+
+   If the package is private, `docker login <shed>` on the runner host first. Or build it on the runner host itself
+   and refer to it by its local name with `force_pull: false`. Bump the date tag when the image changes, rather than
+   reusing a tag. Bump `ANDROID_BUILD_TOOLS` / `ANDROID_PLATFORM` when the Gradle log shows AGP downloading SDK parts
+   (they'd be fetched again on every run).
+
+2. In the runner's `config.yaml`:
+
+   ```yaml
+   runner:
+     capacity: 1                     # one job at a time, across all repos
+     labels:                         # keep the existing ones, add sink-ci
+       - "docker:docker://node:20-bookworm"
+       - "ubuntu-latest:docker://node:20-bookworm"
+       - "sink-ci:docker://<shed>/<owner>/sink-ci:2026-12-02"
+   container:
+     # ~6GB with no swap beyond it, a quarter of the default CPU weight, and the cache volume.
+     options: "--memory=6g --memory-swap=6g --cpu-shares=256 -v sink-ci-cache:/cache"
+     valid_volumes:
+       - sink-ci-cache
+     force_pull: false
+   ```
+
+   Restart the runner so it declares the new label (Shed updates a runner's labels when it reconnects). Add
+   `--cpus=2` to `options` if the host still feels busy during a build.
+
+3. The cache volume grows with Gradle's caches; Gradle prunes entries unused for 30 days. To start clean:
+   `docker volume rm sink-ci-cache` while no job is running.
+
+Every job on this runner gets `/cache`, including pull-request jobs. The release build trusts what's there, so only
+let repos and people you trust run jobs on it (true today: it's a one-person forge).
+
+## Testing on a non-main branch
+
+Nothing here can release while `SINK_SHED_RELEASES` is unset, so testing on Sink's Shed repo is safe.
+
+1. Set up the runner, the four signing secrets and `SINK_VERSION_CODE_OFFSET` (above).
+2. Get the `shed-ci` branch onto Shed (the GitHub sync brings it over).
+3. Run each workflow by hand on that branch, from the repo's Actions page or:
+
+   ```sh
+   curl -X POST -H "Authorization: token $SHED_TOKEN" -H 'Content-Type: application/json' \
+     https://<shed>/api/v1/repos/<owner>/sink/actions/workflows/ci.yml/dispatches -d '{"ref": "shed-ci"}'
+   # and the same for android.yml
+   ```
+
+   Check: `ci.yml` passes; `android.yml` passes, its log shows the cache on `/cache` (no "No /cache volume" warning),
+   and its `sink-apk` artifact downloads and installs over the current app (proves the keystore). A second Android run
+   should be clearly faster (warm cache) and the job's peak memory under 6GB (`docker stats` on the runner host).
+4. To test publishing without touching Sink's releases: push the branch to a **private scratch repo** on Shed
+   (e.g. `<owner>/sink-ci-test`) with the same secrets, `SINK_VERSION_CODE_OFFSET=1000` and `SINK_SHED_RELEASES=true`,
+   then push a tag such as `v0.0.1` there. Check that the release appears with `sink-0.0.1.apk`, that the tag it made
+   started a second run that stopped at "already released", then delete the scratch repo.
+
+Don't turn on CI for pulled commits (the sync's `run_ci`) while GitHub is the source of truth: Shed would then build
+every Android change GitHub already builds.
+
+## Cutover
+
+Once the tests above pass:
+
+1. Note GitHub's last Android run number; make sure `SINK_VERSION_CODE_OFFSET` is above it.
+2. Ship an app release **from GitHub** whose update check asks Shed instead of GitHub, so phones follow the move:
+   - `android/app/src/main/java/nz/joshp/sink/data/Updates.kt`: `https://api.github.com/repos/$REPO/releases/latest`
+     → `https://<shed>/api/v1/repos/<owner>/sink/releases/latest` (Shed returns the same `tag_name`, `html_url`,
+     `draft`, `prerelease` and `assets[].browser_download_url` fields; drop the GitHub `Accept` header), and
+     update the "GitHub" wording there, in `Settings.kt`, `MainActivity.kt` and `SettingsScreen.kt`
+     ("New versions come from GitHub releases.").
+   - Sink's repo is public and `AGENTS.md` keeps host names out of tracked files: decide whether Shed's URL may go
+     in the code, or comes from a build setting (e.g. an env var read in `build.gradle.kts`, set from a Shed variable).
+3. Make Sink's repo and releases on Shed public, so phones (and Obtainium) can read them signed out.
+4. Copy the latest GitHub release (tag and APK) to Shed, so Shed's "latest" is never older than what phones have.
+5. Switch Sink's sync on Shed to **push** (`docs/SYNC.md` in Shed), so Shed is the source of truth and GitHub a copy.
+6. Set `SINK_SHED_RELEASES=true`.
+7. Disable GitHub Actions for Sink (or delete `.github/workflows/`), so pushes mirrored from Shed don't build and
+   release twice. GitHub's existing releases stay for phones that haven't updated yet.
+8. Push a change under `android/` to main on Shed and check: one release, with its APK, versionCode above the last
+   GitHub one; the tag's own run stops at "already released"; a phone on the step-2 build sees the update.
+9. Update `README.md`'s download link and Obtainium instructions (they point at GitHub releases), and `AGENTS.md`'s
+   notes on the workflows (`gh workflow run android.yml`).
+10. Later: port `docker.yml` and `e2e.yml`, or drop them.
+
+## Not verified without a real runner
+
+These were checked only by reading Shed's source and running the workflow shell scripts locally (against a mock of
+Shed's release API), not on the runner:
+
+- The image builds (cmdline-tools checksum, SDK package names, build-tools version AGP 9.4 wants).
+- `actions/checkout` at that commit resolves through Shed's actions mirror, and the Forgejo `upload-artifact@v4` fork
+  works against Shed's artifact service.
+- The runner accepts `--memory`, `--cpu-shares` and the volume in `container.options`, and the build fits in 6GB.
+- The Gradle settings take effect (configuration cache, init script) and the APK signs and installs over GitHub's.
+- `${{ vars.* }}` and `secrets.A || secrets.B` evaluate on the runner as on GitHub.

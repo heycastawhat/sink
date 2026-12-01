@@ -1,0 +1,50 @@
+name: CI
+
+# The Forgejo/Shed copy of .github/workflows/ci.yml (GitHub ignores this directory; a Forgejo-style forge that finds
+# .forgejo/workflows ignores .github/workflows). Same checks, on the `sink-ci` runner label, whose image
+# (.forgejo/runner-image) already has Bun, so there's no setup-bun step. See SHED-CI.md.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: sink-ci
+    timeout-minutes: 30
+    steps:
+      # From the forge's default actions mirror (data.forgejo.org on Shed), pinned like the GitHub workflows.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # The image pins Bun; say which one ran, since setup-bun isn't here to enforce it.
+      - name: Tools
+        run: |
+          bun --version
+          node --version
+          git --version
+      - name: Server tests
+        working-directory: server
+        run: |
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+          bun test
+      - name: Web tests and build
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun test
+          bun run build
+      - name: Browser extension
+        working-directory: extension
+        run: bun run build
+      - name: Obsidian plugin
+        working-directory: obsidian
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          bun run build
