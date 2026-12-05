@@ -1,5 +1,6 @@
 package nz.joshp.sink.ui.theme
 
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialExpressiveTheme
@@ -24,8 +25,8 @@ fun SinkTheme(
     }
     val context = LocalContext.current
     val colors = when {
-        dynamicColor && dark -> dynamicDarkColorScheme(context)
-        dynamicColor -> dynamicLightColorScheme(context)
+        dynamicColor && Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(context)
+        dynamicColor && Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(context)
         dark -> DarkScheme
         else -> LightScheme
     }
