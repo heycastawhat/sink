@@ -8,7 +8,7 @@ import '@m3e/web/search';
 import '@m3e/web/snackbar';
 import '../../web/src/fonts.css';
 import { createEditor } from '../../web/src/editor.js';
-import { decodeLink } from '../../web/src/util.js';
+import { decodeLink, normalizeLineEndings } from '../../web/src/util.js';
 import { demoApi } from './demo.js';
 import { grab } from './grab.js';
 import './panel.css';
@@ -24,6 +24,7 @@ let note = { path: null, hash: null, saved: '' };
 let editor = null;
 let timer = null;
 let saving = null;
+let navigation = 0;
 
 // ---------- server ----------
 
@@ -35,15 +36,21 @@ class ApiError extends Error {
 }
 
 async function api(path, { method = 'GET', body } = {}) {
-  if (cfg.demo) return demoApi(path, { method, body });
+  if (cfg.demo) {
+    const data = await demoApi(path, { method, body });
+    if (!cfg.demo) throw new ApiError(401, { error: 'Signed out' });
+    return data;
+  }
+  const token = cfg.token;
   const res = await fetch(`${cfg.server}/api${path}`, {
     method,
     headers: { authorization: `Bearer ${cfg.token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
+  if (token !== cfg.token) throw new ApiError(401, { error: 'Signed out' });
   if (res.status === 401) {
-    await signOut();
+    await signOut(true);
     throw new ApiError(401, { error: 'Signed out' });
   }
   if (!res.ok) throw new ApiError(res.status, data);
@@ -92,12 +99,32 @@ async function signIn(origin) {
   await chrome.storage.local.set({ cfg });
 }
 
-async function signOut() {
+async function signOut(expired = false) {
+  if (!expired && (!(await flush()) || !(cfg.token || cfg.demo))) return;
+  // A revoked token can't save. Offer the draft for manual recovery without sending it to the next account.
+  if (expired && editor && editor.getText() !== note.saved) {
+    $('draft').value = editor.getText();
+    $('recovery').hidden = false;
+  }
+  ++navigation;
+  clearTimeout(timer);
+  timer = null;
+  editor?.destroy();
+  editor = null;
+  note = { path: null, hash: null, saved: '' };
+  notes = [];
+  ++findGen;
+  $('find').value = '';
+  $('todo').value = '';
+  $('results').replaceChildren();
+  $('results').hidden = true;
+  for (const url of images.values()) url.then((value) => URL.revokeObjectURL(value), () => {});
+  images.clear();
   // Revoke the token too, so it doesn't linger in Settings → Devices.
-  if (cfg.token && !cfg.demo) await fetch(`${cfg.server}/api/auth/logout`, { method: 'POST', headers: { authorization: `Bearer ${cfg.token}` } }).catch(() => {});
+  if (!expired && cfg.token && !cfg.demo) fetch(`${cfg.server}/api/auth/logout`, { method: 'POST', headers: { authorization: `Bearer ${cfg.token}` } }).catch(() => {});
   cfg = { ...cfg, token: '', demo: false };
-  await chrome.storage.local.set({ cfg });
   show();
+  await chrome.storage.local.set({ cfg, last: null });
 }
 
 // ---------- notes ----------
@@ -168,14 +195,13 @@ async function openLink(target, { external } = {}) {
 }
 
 async function openNote(path) {
-  await flush();
-  await load(path);
-}
-
-async function load(path) {
+  const id = ++navigation;
+  if (!(await flush()) || id !== navigation) return;
   try {
     const n = await api(`/notes/file?path=${encodeURIComponent(path)}`);
-    note = { path: n.path, hash: n.hash, saved: n.content };
+    // A slow read must not replace newer navigation or edits made while it was loading.
+    if (id !== navigation || !(await flush()) || id !== navigation) return;
+    note = { path: n.path, hash: n.hash, saved: normalizeLineEndings(n.content) };
     mount(n.content, n.path);
     setStatus('');
     await chrome.storage.local.set({ last: n.path });
@@ -185,12 +211,13 @@ async function load(path) {
 }
 
 async function newNote() {
-  await flush();
+  const id = ++navigation;
+  if (!(await flush()) || id !== navigation) return;
   note = { path: null, hash: null, saved: '' };
   mount('', null);
   setStatus('');
   await chrome.storage.local.set({ last: null });
-  editor.focus(true);
+  if (id === navigation) editor.focus(true);
 }
 
 function save() {
@@ -201,11 +228,18 @@ function save() {
   return (saving = run);
 }
 
-const flush = () => (timer || saving ? save() : Promise.resolve());
+// A failed save schedules a retry. Keep its editor mounted until the retry succeeds.
+async function flush() {
+  if (timer || saving) await save();
+  if (!editor) return true;
+  const text = editor.getText();
+  return text === note.saved || (!note.path && blank(text));
+}
 
 async function doSave() {
   timer = null;
   if (!editor) return;
+  const source = editor;
   const text = editor.getText();
   if (text === note.saved) return setStatus(note.path ? 'Saved' : '');
   if (!note.path && blank(text)) return setStatus('');
@@ -214,25 +248,33 @@ async function doSave() {
     if (!note.path) {
       const heading = /^#\s+(.+)$/m.exec(text)?.[1];
       const title = heading ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60);
-      const created = await api('/notes', { method: 'POST', body: { folder: cfg.folder, title, content: text } });
+      const created = await api('/notes', { method: 'POST', body: { folder: cfg.folder, title: title.slice(0, 200), content: text } });
+      if (source !== editor) return;
       note = { path: created.path, hash: created.hash, saved: text };
       $('note-name').textContent = fileName(created.path);
       notes.push(created);
       await chrome.storage.local.set({ last: created.path });
     } else {
       const saved = await api(`/notes/file?path=${encodeURIComponent(note.path)}`, { method: 'PUT', body: { content: text, base_hash: note.hash } });
+      if (source !== editor) return;
       note = { ...note, hash: saved.hash, saved: text };
     }
+    if (source !== editor) return;
     setStatus(editor.getText() === note.saved ? 'Saved' : 'Editing…');
   } catch (err) {
-    // Changed elsewhere since it was opened: never overwrite. Keep this text as its own note and show theirs.
+    if (source !== editor) return;
+    // Keep editing the copy so typing during the request is saved there too.
     if (err.status === 409 && note.path) {
-      // load(), not openNote(): openNote flushes, which would queue behind this very save and never finish.
       // If the copy can't be made, fall through and retry: the retry meets the same conflict and tries again.
-      const copy = await api('/notes', { method: 'POST', body: { folder: folderOf(note.path), title: `${fileName(note.path)} (conflict)`, content: text } }).catch(() => null);
+      const copy = await api('/notes', { method: 'POST', body: { folder: folderOf(note.path), title: `${fileName(note.path).slice(0, 189)} (conflict)`, content: text } }).catch(() => null);
+      if (source !== editor) return;
       if (copy) {
+        note = { path: copy.path, hash: copy.hash, saved: text };
+        notes.push(copy);
+        $('note-name').textContent = fileName(copy.path);
+        setStatus(editor.getText() === text ? 'Saved' : 'Editing…');
         toast(`This note changed elsewhere. Your version is in "${fileName(copy.path)}".`);
-        return load(note.path);
+        return chrome.storage.local.set({ last: copy.path });
       }
     }
     setStatus(navigator.onLine ? "Can't save, retrying" : 'Offline, will save', 'error');
@@ -367,6 +409,8 @@ async function show() {
     $('server').value = cfg.server;
     return $('server').focus();
   }
+  $('draft').value = '';
+  $('recovery').hidden = true;
   $('signed-in').textContent = cfg.demo ? 'the demo. Its notes stay in this browser.' : cfg.server;
   $('sign-out-label').textContent = cfg.demo ? 'Leave the demo' : 'Sign out';
   $('folder').value = cfg.folder;
@@ -456,7 +500,7 @@ $('allow-all').addEventListener('click', async () => {
   const granted = await chrome.permissions.request({ origins: ['https://*/*', 'http://*/*'] });
   toast(granted ? 'The panel can clip any page now.' : 'Not allowed: use the right-click menu to clip.');
 });
-$('sign-out').addEventListener('click', signOut);
+$('sign-out').addEventListener('click', () => signOut());
 
 $('clip').addEventListener('click', async () => {
   const page = await currentPage();
