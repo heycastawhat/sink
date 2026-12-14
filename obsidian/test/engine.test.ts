@@ -127,6 +127,23 @@ describe("syncing a vault with a real Sink server", () => {
     expect(await d.sync({ scan: true })).toMatchObject({ deleted: 0 });
   });
 
+  test("a server edit between listing and deleting a file wins over the local deletion", async () => {
+    const d = device(s, {
+      http: bridge(s, async (req) => {
+        if (req.method === "DELETE") await s.edit(new URL(req.url).searchParams.get("path")!, "last-minute edit");
+      }),
+    });
+    for (const path of ["Race.md", "image.png"]) {
+      d.local.edit(path, "v1");
+      await d.sync();
+      await d.local.trash(path);
+      expect(await d.sync()).toMatchObject({ deleted: 0, pulled: 1, errors: [] });
+      expect(s.read(path)).toBe("last-minute edit");
+      expect(d.local.read(path)).toBe("last-minute edit");
+      expect(await d.sync()).toMatchObject({ deleted: 0, pulled: 0, pushed: 0 });
+    }
+  });
+
   test("a note deleted on the server but edited here since comes back to the server", async () => {
     const d = device(s);
     d.local.edit("Keep.md", "v1");

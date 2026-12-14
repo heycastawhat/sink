@@ -108,9 +108,9 @@ export class SinkApi {
   }
 
   /** To Sink's trash. Already gone is fine. */
-  async trash(path: string) {
+  async trash(path: string, base: string) {
     try {
-      await this.call("DELETE", "/notes/file", { query: { path } });
+      await this.call("DELETE", "/notes/file", { query: { path, base_hash: base } });
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 404)) throw err;
     }

@@ -91,7 +91,7 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
     }
   };
 
-  app.get("/notes", (c) => {
+  app.get("/notes", async (c) => {
     const parsed = listQuery.safeParse(c.req.query());
     if (!parsed.success) return c.json({ error: "invalid query" }, 400);
     const { q, limit } = parsed.data;
@@ -228,9 +228,9 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
   // Notes and folders alike go to .trash/.
   app.delete("/notes/file", (c) =>
     run(c, async () => {
-      const q = pathQuery.safeParse(c.req.query());
+      const q = fileQuery.safeParse(c.req.query());
       if (!q.success) return c.json({ error: "invalid query" }, 400);
-      return c.json({ ok: true, ...(await vault.trash(q.data.path)) });
+      return c.json({ ok: true, ...(await vault.trash(q.data.path, q.data.base_hash)) });
     }),
   );
 

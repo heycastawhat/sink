@@ -189,7 +189,7 @@ export class SyncEngine {
         ...here(p.pull).map((x) => job(x.path, () => this.pull(x.path, x.local, remote.get(x.path)!))),
         ...here(p.push).map((x) => job(x.path, () => this.push(x.path, x.base, local.get(x.path)!, stats.get(x.path)!))),
         ...here(p.conflict).map((x) => job(x.path, () => this.conflict(x.path, x.local, x.remote))),
-        ...here(p.deleteRemote).map((x) => job(x.path, () => this.deleteRemote(x.path))),
+        ...here(p.deleteRemote).map((x) => job(x.path, () => this.deleteRemote(x.path, x.hash))),
         ...here(p.deleteLocal).map((x) => job(x.path, () => this.deleteLocal(x.path, x.hash))),
       ]);
     }
@@ -275,8 +275,14 @@ export class SyncEngine {
     this.track(path, theirHash, await this.local.stat(path));
   }
 
-  private async deleteRemote(path: string) {
-    await this.api.trash(path);
+  private async deleteRemote(path: string, hash: string) {
+    try {
+      await this.api.trash(path, hash);
+    } catch (err) {
+      // An edit after the listing wins over the deletion. Keep the base so the next round pulls it.
+      if (err instanceof Conflict) return this.skip();
+      throw err;
+    }
     delete this.state.files[path];
     this.result.deleted++;
   }

@@ -411,9 +411,10 @@ export class Vault {
   private extracting: Promise<void> | null = null;
   private extractAgain = false;
 
-  /** `private`: whether the note is private, for listeners that pass events on to limited tokens. */
+  /** The stream filters events for limited tokens even when the change came from a full account. */
   emit(event: VaultEvent) {
-    this.events.emit("event", { ...event, private: event.private ?? this.isPrivate(event.path) });
+    const secret = event.private ?? (event.type === "file.changed" ? this.isPrivateFile(event.path) : this.isPrivate(event.path));
+    this.events.emit("event", { ...event, private: secret });
   }
 
   private isPrivate(path: string) {
@@ -434,14 +435,17 @@ export class Vault {
    * An attachment only private notes embed (`![[name]]` or by path), hidden like them. One that a note the caller can
    * see embeds too stays visible.
    */
-  private fileHidden(path: string) {
-    if (!limited()) return false;
+  private isPrivateFile(path: string) {
     const refs = [basename(path).toLowerCase(), path.toLowerCase()];
     const embeds = this.db
       .query<{ private: number }, [string, string]>("SELECT DISTINCT n.private FROM links l JOIN notes n ON n.path = l.src WHERE l.target IN (?, ?)")
       .all(...(refs as [string, string]))
       .map((r) => r.private);
     return embeds.includes(1) && !embeds.includes(0);
+  }
+
+  private fileHidden(path: string) {
+    return limited() && this.isPrivateFile(path);
   }
 
   constructor(
@@ -1170,7 +1174,6 @@ export class Vault {
     for (let d = dirname(to); d !== "."; d = dirname(d)) this.folders.add(d);
     this.refile(from, to);
     for (const old of moved) this.emit({ type: "note.moved", path: isNote ? to : to + old.slice(from.length), from: old, source: "sink" });
-    if (isDocument(from) || isDocument(to)) this.emit({ type: "file.changed", path: to, source: "sink" });
     // Links to what moved follow it, as in Obsidian. A failure here leaves a link stale, never the move undone.
     // Private notes that link here are kept up to date too, whoever moved it: the caller never sees them.
     for (const old of moved) {
@@ -1230,19 +1233,34 @@ export class Vault {
     }
   }
 
-  /** Moves a note or folder into `.trash/`, keeping its path there (Obsidian's "move to .trash" behaviour). */
-  async trash(path: string): Promise<{ trashed_to: string }> {
+  /** A sync deletion shares the save lock so a newer write can't slip between the hash check and rename. */
+  async trash(path: string, baseHash?: string): Promise<{ trashed_to: string }> {
     path = cleanPath(path, "file");
+    return this.locked(path, () => this.trashNow(path, baseHash));
+  }
+
+  private async trashNow(path: string, baseHash?: string): Promise<{ trashed_to: string }> {
     this.hide(path);
     let isNote = false;
     let dest = `${TRASH}/${path}`;
     try {
       const src = await this.abs(path);
       await this.abs(TRASH);
-      isNote = (await stat(src)).isFile() && path.toLowerCase().endsWith(".md");
+      const file = (await stat(src)).isFile();
+      isNote = file && path.toLowerCase().endsWith(".md");
+      if (baseHash !== undefined) {
+        if (!file) throw new VaultError(409, "no longer a file");
+        // Read from disk: another app may have changed the file since the last scan.
+        const hash = isNote ? (await this.read(path)).hash : sha256(await this.readFile(path));
+        if (hash !== baseHash) {
+          this.hashes.delete(path);
+          throw new VaultError(409, "file changed since it was read");
+        }
+      }
+      // A numbered copy must still be recognised as a PDF or a board when listing and restoring it.
+      const ext = !file ? "" : isBoard(path) ? path.slice(-".excalidraw.md".length) : extname(path);
       for (let n = 1; await exists(join(this.dir, dest)); n++) {
-        const ext = extname(path);
-        dest = `${TRASH}/${isNote ? path.slice(0, -ext.length) : path} ${n}${isNote ? ext : ""}`;
+        dest = `${TRASH}/${path.slice(0, path.length - ext.length)} ${n}${ext}`;
       }
       // Inside the vault even if something in .trash is a symlink (a sync tool or another app could have put one there).
       await this.abs(dirname(dest));
@@ -1263,7 +1281,6 @@ export class Vault {
     this.repath(path, dest, !isNote);
     this.refile(path);
     for (const p of gone) this.emit({ type: "note.deleted", path: p, source: "sink" });
-    if (isDocument(path)) this.emit({ type: "file.changed", path, source: "sink" });
     if (isNote) this.unindex(path);
     else {
       this.db.query("DELETE FROM notes WHERE substr(path, 1, ?) = ?").run(chars(path) + 1, path + "/");
@@ -1279,8 +1296,8 @@ export class Vault {
   }
 
   /** A path inside the trash from a client, with or without the `.trash/` prefix. */
-  private trashPath(raw: string, kind: "note" | "file" = "note"): string {
-    return cleanPath(raw.trim().replace(/^\/*\.trash\//, ""), kind);
+  private trashPath(raw: string): string {
+    return cleanPath(raw.trim().replace(/^\/*\.trash\//, ""), "file");
   }
 
   /** Every note in `.trash/`, newest deletion first. Notes Obsidian trashed are listed too (dated by ctime). */
@@ -1296,8 +1313,11 @@ export class Vault {
         if (e.name.startsWith(".")) continue;
         const path = rel ? `${rel}/${e.name}` : e.name;
         if (e.isDirectory()) await walk(path);
-        const pdf = /\.pdf$/i.test(e.name);
-        if (!e.isFile() || !(pdf || e.name.toLowerCase().endsWith(".md"))) continue;
+        if (!e.isFile() || !/\.(md|pdf(?: \d+)?)$/i.test(e.name)) continue;
+        const from = trashOrigin(rows, path);
+        const original = from?.original ?? path;
+        const pdf = /\.pdf$/i.test(original);
+        if (!pdf && !/\.md$/i.test(path)) continue;
         try {
           cleanPath(path, "file");
         } catch {
@@ -1306,14 +1326,13 @@ export class Vault {
         const abs = join(this.dir, TRASH, path);
         const st = await stat(abs);
         const content = pdf || st.size > MAX_NOTE_BYTES ? "" : await readFile(abs, "utf8");
-        const { title, body, private: secret } = pdf ? { title: basename(path, extname(path)), body: "", private: false } : parseNote(path, content);
+        const { title, body, private: secret } = pdf ? { title: basename(original, extname(original)), body: "", private: false } : parseNote(original, content);
         if (secret && limited()) continue;
-        const from = trashOrigin(rows, path);
         out.push({
           path,
-          original: from?.original ?? path,
+          original,
           title,
-          excerpt: isBoard(path) ? "" : cardText(body, title).slice(0, 200),
+          excerpt: isBoard(original) ? "" : cardText(body, title).slice(0, 200),
           deleted_at: from?.at ?? Math.floor(st.ctimeMs),
           size: st.size,
           ...(from && from.row !== path && { folder: from.row }),
@@ -1338,6 +1357,7 @@ export class Vault {
     const original = cleanPath(from?.original ?? rel, "folder");
     let dest = original;
     const restored: string[] = [];
+    const files: string[] = [];
     try {
       const src = await this.abs(`${TRASH}/${rel}`);
       if (!(await stat(src)).isDirectory()) throw new VaultError(400, "not a folder");
@@ -1350,7 +1370,7 @@ export class Vault {
       const walk = async (folder: string) => {
         this.folders.add(folder);
         for (const e of await readdir(await this.abs(folder), { withFileTypes: true })) {
-          if (e.name.startsWith(".")) continue;
+          if (e.name.startsWith(".") || SKIP_DIRS.has(e.name)) continue;
           const path = `${folder}/${e.name}`;
           if (e.isDirectory()) await walk(path);
           else if (e.isFile() && e.name.toLowerCase().endsWith(".md")) {
@@ -1359,7 +1379,7 @@ export class Vault {
             if (st.size > MAX_NOTE_BYTES) continue;
             this.index(path, await readFile(abs, "utf8"), st.size, Math.floor(st.mtimeMs));
             restored.push(path);
-          }
+          } else if (e.isFile()) files.push(path);
         }
       };
       await walk(dest);
@@ -1367,20 +1387,24 @@ export class Vault {
     } catch (err) {
       fsError(err, "folder");
     }
+    for (const path of files) this.addFile(path);
+    if (files.length) void this.indexAttachments().catch(() => {});
+    for (const path of files) if (isDocument(path)) this.emit({ type: "file.changed", path, source: "sink" });
     for (const path of restored) this.emit({ type: "note.created", path, source: "sink" });
     return { path: dest, notes: restored.length };
   }
 
   /** Puts a trashed note or folder back where it was (numbered if that name is taken now). */
   async restore(trashPath: string): Promise<NoteMeta | DocMeta | { path: string; notes: number }> {
-    const rel = this.trashPath(trashPath, "file");
+    const rel = this.trashPath(trashPath);
     try {
       const src = await this.abs(`${TRASH}/${rel}`);
       if ((await stat(src)).isDirectory()) return this.restoreFolder(rel);
-      const pdf = /\.pdf$/i.test(rel);
+      // Earlier versions put the number after the extension (`Plan.pdf 1`). Use the recorded name.
+      const from = trashOrigin(this.trashRows(), rel);
+      const pdf = /\.pdf$/i.test(from?.original ?? rel);
       if (!pdf) cleanPath(rel, "note");
       if (!pdf && limited() && parseNote(rel, await readFile(src, "utf8")).private) throw new VaultError(404, "note not found");
-      const from = trashOrigin(this.trashRows(), rel);
       const original = cleanPath(from?.original ?? rel, pdf ? "file" : "note");
       const ext = pdf ? extname(original) : original.toLowerCase().endsWith(".excalidraw.md") ? ".excalidraw.md" : ".md";
       const stem = original.slice(0, -ext.length);
@@ -1410,7 +1434,9 @@ export class Vault {
 
   /** Deletes one trashed note or PDF for good. */
   async deleteForever(trashPath: string): Promise<void> {
-    const rel = this.trashPath(trashPath, /\.pdf$/i.test(trashPath.trim()) ? "file" : "note");
+    const rel = this.trashPath(trashPath);
+    const from = trashOrigin(this.trashRows(), rel);
+    if (!/\.pdf$/i.test(from?.original ?? rel)) cleanPath(rel, "note");
     try {
       const abs = await this.abs(`${TRASH}/${rel}`);
       await stat(abs);
@@ -1419,7 +1445,7 @@ export class Vault {
       fsError(err, "note");
     }
     this.forget(`${TRASH}/${rel}`);
-    await this.tidyTrash(dirname(rel), trashOrigin(this.trashRows(), rel)?.row);
+    await this.tidyTrash(dirname(rel), from?.row);
   }
 
   /** Empties `.trash/` completely, including anything Obsidian put there. */
@@ -1499,14 +1525,20 @@ export class Vault {
   /** Keeps the embed lookup in step with a file or folder that moved to `to`, or (with no `to`) went to the trash. */
   private refile(from: string, to?: string) {
     const files = new Map<string, string[]>();
+    // The next scan sees the new paths as already indexed. Notify other devices here, even for
+    // folders containing only PDFs, where there won't be any note events to refresh the grid.
+    const documents = new Set<string>();
+    if (isDocument(from) || (to && isDocument(to))) documents.add(to ?? from);
     for (const p of [...this.files.values()].flat()) {
       const next = p === from || p.startsWith(from + "/") ? (to === undefined ? null : to + p.slice(from.length)) : p;
+      if (next !== p && (isDocument(p) || (next && isDocument(next)))) documents.add(next ?? p);
       if (next === null) continue;
       const key = basename(next).toLowerCase();
       files.set(key, [...(files.get(key) ?? []), next]);
     }
     this.files = files;
     this.docStats.clear();
+    for (const path of documents) this.emit({ type: "file.changed", path, source: "sink" });
   }
 
   async createFolder(path: string): Promise<string> {

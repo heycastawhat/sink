@@ -1535,6 +1535,24 @@ describe("notes", () => {
     expect(((await (await get(token, "/api/notes?q=obsidian")).json()) as any).items).toHaveLength(0);
   });
 
+  test("a sync deletion only trashes the exact file version the client saw", async () => {
+    const token = await login();
+    for (const path of ["Plan.md", "photo.png"]) {
+      writeFileSync(file(path), "original");
+      await setup.vault.scan();
+      await setup.vault.attachments();
+      // An edit outside Sink hasn't reached the index yet.
+      writeFileSync(file(path), "edited");
+      expect((await send(token, "DELETE", q(path) + "&base_hash=" + sha256("original"))).status).toBe(409);
+      expect(readFileSync(file(path), "utf8")).toBe("edited");
+      expect((await send(token, "DELETE", q(path) + "&base_hash=" + sha256("edited"))).status).toBe(200);
+      expect(readFileSync(file(".trash/" + path), "utf8")).toBe("edited");
+    }
+    mkdirSync(file("Folder"));
+    expect((await send(token, "DELETE", q("Folder") + "&base_hash=" + sha256(""))).status).toBe(409);
+    expect(existsSync(file("Folder"))).toBe(true);
+  });
+
   test("move and trash notes and folders", async () => {
     const token = await login();
     await send(token, "POST", "/api/notes", { folder: "Work/Projects", title: "Sink", content: "# Sink\nnotes pivot" });
@@ -1721,6 +1739,77 @@ describe("notes", () => {
     await send(token, "DELETE", q("Bills/Power.pdf"));
     expect((await send(token, "DELETE", "/api/notes/trash?path=Bills/Power.pdf")).status).toBe(200);
     expect(existsSync(file(".trash/Bills/Power.pdf"))).toBe(false);
+  });
+
+  test("trash keeps repeated PDFs and boards visible and restores the right version", async () => {
+    const token = await login();
+    for (const ext of [".pdf", ".excalidraw.md"]) {
+      const path = "Plan" + ext;
+      for (const version of ["one", "two"]) {
+        writeFileSync(file(path), version);
+        expect((await send(token, "DELETE", q(path))).status).toBe(200);
+      }
+      const items = await setup.vault.listTrash();
+      const numbered = "Plan 1" + ext;
+      expect(items.find((item) => item.path === numbered)).toMatchObject({ original: path, excerpt: "" });
+      expect((await send(token, "POST", "/api/notes/trash/restore", { path: numbered })).status).toBe(200);
+      expect(readFileSync(file(path), "utf8")).toBe("two");
+      expect(readFileSync(file(".trash/" + path), "utf8")).toBe("one");
+    }
+  });
+
+  test("PDF copies numbered by older servers can be restored or permanently deleted", async () => {
+    const token = await login();
+    mkdirSync(file(".trash"));
+    for (const n of [1, 2]) {
+      const path = `Paper.pdf ${n}`;
+      writeFileSync(file(".trash/" + path), "version " + n);
+      setup.db.query("INSERT INTO trash (path, original, at) VALUES (?, ?, ?)").run(path, "Paper.pdf", Date.now());
+    }
+    expect((await setup.vault.listTrash()).map((item) => item.title)).toEqual(["Paper", "Paper"]);
+    expect((await send(token, "POST", "/api/notes/trash/restore", { path: "Paper.pdf 1" })).status).toBe(200);
+    expect(readFileSync(file("Paper.pdf"), "utf8")).toBe("version 1");
+    expect((await send(token, "DELETE", "/api/notes/trash?path=Paper.pdf%202")).status).toBe(200);
+    expect(await setup.vault.listTrash()).toEqual([]);
+  });
+
+  test("moving, trashing and restoring a folder without notes announces its PDFs", async () => {
+    const token = await login();
+    mkdirSync(file("Box/Docs"), { recursive: true });
+    writeFileSync(file("Box/Docs/Plan.pdf"), "plan");
+    writeFileSync(file("Box/Docs/photo.png"), png);
+    writeFileSync(file("Box/Docs/Menu.pdf"), "menu");
+    writeFileSync(file("Private.md"), "---\nprivate: true\n---\n![[Plan.pdf]]");
+    await setup.vault.scan();
+    const events: { path: string; private?: boolean }[] = [];
+    setup.vault.events.on("event", (e) => {
+      if (e.type === "file.changed") events.push({ path: e.path, private: e.private });
+    });
+    const checkEvents = () => {
+      expect(events.splice(0).sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+        { path: "Inbox/Docs/Menu.pdf", private: false },
+        { path: "Inbox/Docs/Plan.pdf", private: true },
+      ]);
+    };
+    expect((await send(token, "POST", "/api/notes/move", { from: "Box", to: "Inbox" })).status).toBe(200);
+    checkEvents();
+    expect((await send(token, "DELETE", q("Inbox"))).status).toBe(200);
+    checkEvents();
+    expect((await send(token, "POST", "/api/notes/trash/restore", { path: "Inbox" })).status).toBe(200);
+    checkEvents();
+  });
+
+  test("restoring a folder brings its PDFs and embedded files back without another scan", async () => {
+    const token = await login();
+    mkdirSync(file("Work"));
+    writeFileSync(file("Work/Plan.pdf"), "contract");
+    writeFileSync(file("Work/photo.png"), png);
+    await setup.vault.scan();
+    await send(token, "DELETE", q("Work"));
+    expect(setup.vault.resolveFile("photo.png")).toBeNull();
+    expect((await send(token, "POST", "/api/notes/trash/restore", { path: "Work" })).status).toBe(200);
+    expect(setup.vault.resolveFile("photo.png")).toBe("Work/photo.png");
+    expect(await setup.vault.documents()).toMatchObject([{ path: "Work/Plan.pdf" }]);
   });
 
   test("folders: create, rename, delete and restore a whole folder", async () => {

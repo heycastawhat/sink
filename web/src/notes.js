@@ -2094,7 +2094,8 @@ function wireScreen() {
   });
   // The empty page below the text is part of the note: clicking it puts the cursor at the end, like Keep.
   document.querySelector('#note-screen .note-scroll').addEventListener('mousedown', (e) => {
-    if (!screen.editor || isBoardPath(screen.path) || e.target.closest('.cm-content')) return;
+    if (!screen.editor || isBoardPath(screen.path) || e.button !== 0 || e.defaultPrevented) return;
+    if (e.target !== e.currentTarget && e.target !== $('note-editor')) return;
     e.preventDefault();
     screen.editor.focus(true);
   });
@@ -2385,7 +2386,7 @@ function renderTrash() {
     .map((t) => {
       const folder = folderOf(t.original);
       return `<article class="trash-row" data-trash="${esc(t.path)}">
-  <span class="trash-icon">${ic(isBoardPath(t.path) ? 'draw' : isPdf(t.path) ? 'picture_as_pdf' : 'description')}</span>
+  <span class="trash-icon">${ic(isBoardPath(t.original) ? 'draw' : isPdf(t.original) ? 'picture_as_pdf' : 'description')}</span>
   <div class="grow">
     <div class="trash-title">${esc(t.title)}</div>
     ${t.excerpt ? `<div class="muted small trash-excerpt">${esc(t.excerpt.split('\n').slice(0, 2).join(' · '))}</div>` : ''}
