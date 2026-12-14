@@ -91,6 +91,7 @@ export class ObsidianLocal implements Local {
 
   async trash(path: string) {
     // Older Obsidian versions returned void. A cancelled deletion must stay tracked for the next sync.
-    if ((await this.app.fileManager.trashFile(this.file(path))) === false) throw new Error("file was not trashed");
+    const trashed: unknown = await this.app.fileManager.trashFile(this.file(path));
+    if (trashed === false) throw new Error("file was not trashed");
   }
 }
