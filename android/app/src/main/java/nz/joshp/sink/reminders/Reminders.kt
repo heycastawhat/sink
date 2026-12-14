@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.content.ContextCompat
 
 /** Notification setup shared by todo reminders. */
@@ -24,6 +25,7 @@ object Reminders {
         for (id in OLD_CHANNELS) nm.deleteNotificationChannel(id)
     }
 
-    fun canNotify(context: Context) =
+    // POST_NOTIFICATIONS only exists from Android 13; earlier versions always report it denied.
+    fun canNotify(context: Context) = Build.VERSION.SDK_INT < 33 ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 }
