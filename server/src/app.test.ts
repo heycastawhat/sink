@@ -1625,6 +1625,22 @@ describe("notes", () => {
     expect(existsSync(file(".trash/From Obsidian.md"))).toBe(false);
   });
 
+  test("PDF search applies the limit after folder and attachment filtering", async () => {
+    const token = await login();
+    setup.vault.extractor = async (abs: string) => Bun.file(abs).text();
+    for (const folder of ["attachments", "Away", "Home"]) mkdirSync(file(folder));
+    for (let i = 0; i < 5; i++) {
+      writeFileSync(file(`attachments/${i}.pdf`), "lease lease lease");
+      writeFileSync(file(`Away/${i}.pdf`), "lease lease");
+    }
+    writeFileSync(file("Home/Flat.pdf"), "lease for the flat");
+    await setup.vault.scan();
+    await setup.vault.indexAttachments();
+    const results = async (q: string) => ((await (await get(token, "/api/notes?limit=1&q=" + encodeURIComponent(q))).json()) as any).files;
+    expect(await results("lease in:Home")).toEqual([expect.objectContaining({ path: "Home/Flat.pdf" })]);
+    expect(await results("lease")).toHaveLength(1);
+  });
+
   test("PDFs filed in folders: one only a private note embeds is hidden from assistants", async () => {
     const owner = await login();
     const mcp = setup.auth.issueToken("assistant", "abc123", "mcp");

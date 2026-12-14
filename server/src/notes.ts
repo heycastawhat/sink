@@ -674,9 +674,9 @@ export class Vault {
   }
 
   /** Documents (PDFs) in the folders a search names; none when it asks for tags or todos, which a PDF has none of. */
-  documentsIn<D extends { path: string }>(filters: SearchFilters, docs: D[]): D[] {
-    if (filters.tags.length || filters.todo) return [];
-    return docs.filter((d) => !filters.folders.length || filters.folders.some((f) => d.path.toLowerCase().startsWith(f + "/")));
+  documentMatches(path: string, filters: SearchFilters): boolean {
+    if (filters.tags.length || filters.todo) return false;
+    return !filters.folders.length || filters.folders.some((f) => path.toLowerCase().startsWith(f + "/"));
   }
 
   /** Every note, pinned first then newest, each with the start of its text and its first image for a card preview. */
@@ -885,17 +885,23 @@ export class Vault {
   }
 
   /** Documents whose text matches, with a snippet. */
-  searchDocuments(fts: string, limit: number): { path: string; title: string; mtime: number; snippet: string }[] {
-    return this.db
-      .query<{ path: string; mtime: number; snippet: string }, [string, number]>(
+  searchDocuments(fts: string, limit: number, filters?: SearchFilters) {
+    // Attachments and PDFs outside the requested folder can outrank every visible document.
+    const rows = this.db
+      .query<{ path: string; mtime: number; snippet: string }, [string]>(
         `SELECT a.path, a.mtime, snippet(attachment_fts, 0, '[', ']', '…', 16) AS snippet
          FROM attachment_fts JOIN attachment_text a ON a.rowid = attachment_fts.rowid
-         WHERE attachment_fts MATCH ? ORDER BY bm25(attachment_fts) LIMIT ?`,
+         WHERE attachment_fts MATCH ? ORDER BY bm25(attachment_fts)`,
       )
-      .all(fts, limit * 4)
-      .filter((r) => isDocument(r.path) && this.files.get(basename(r.path).toLowerCase())?.includes(r.path) && !this.fileHidden(r.path))
-      .slice(0, limit)
-      .map((r) => ({ path: r.path, title: basename(r.path, extname(r.path)), mtime: r.mtime, snippet: r.snippet.replace(/\s+/g, " ") }));
+      .all(fts);
+    const results = [];
+    for (const { path, mtime, snippet } of rows) {
+      if (!isDocument(path) || (filters && !this.documentMatches(path, filters))) continue;
+      if (!this.files.get(basename(path).toLowerCase())?.includes(path) || this.fileHidden(path)) continue;
+      results.push({ path, title: basename(path, extname(path)), mtime, snippet: snippet.replace(/\s+/g, " ") });
+      if (results.length === limit) break;
+    }
+    return results;
   }
 
   /** Pin or colour a note by rewriting its frontmatter; same conflict rules as a save. */

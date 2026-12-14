@@ -102,11 +102,11 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
     const fts = toFtsQuery(text);
     // `files`: PDFs in folders whose text matches, apart from the notes since clients show them differently.
     if (!fts && filters) {
-      return run(c, async () => c.json({ items: vault.list(filters).notes.slice(0, limit), files: vault.documentsIn(filters, await vault.documents()).slice(0, limit) }));
+      return run(c, async () => c.json({ items: vault.list(filters).notes.slice(0, limit), files: (await vault.documents()).filter((d) => vault.documentMatches(d.path, filters)).slice(0, limit) }));
     }
     return c.json({
       items: fts ? vault.search(fts, limit, filters ?? undefined) : [],
-      files: fts ? (filters ? vault.documentsIn(filters, vault.searchDocuments(fts, limit * 4)).slice(0, limit) : vault.searchDocuments(fts, limit)) : [],
+      files: fts ? vault.searchDocuments(fts, limit, filters ?? undefined) : [],
     });
   });
 
