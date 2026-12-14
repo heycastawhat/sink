@@ -445,6 +445,10 @@ export const migrations: string[] = [
   `
   UPDATE notes SET mtime = 0;
   `,
+  // Re-parse todo text without block ids and skip checkboxes inside indented code.
+  `
+  UPDATE notes SET mtime = 0;
+  `,
 ];
 
 export function openDb(path: string): Database {

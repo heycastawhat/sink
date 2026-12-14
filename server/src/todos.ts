@@ -36,6 +36,7 @@ export type Todo = {
 const PRIORITIES = ["🔺", "⏫", "🔼", "", "🔽", "⏬"];
 const dateField = (mark: string, rest: string) => new RegExp(`${mark}\\uFE0F?\\s*(${DATE})`, "u").exec(rest)?.[1] ?? null;
 
+const BLOCK_ID = /\s+\^[\w-]+[ \t]*$/;
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/;
 
 /**
@@ -57,9 +58,15 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
   }
   for (; i < lines.length; i++) {
     const line = lines[i]!.replace(/\r$/, "");
-    const f = /^\s*(```+|~~~+)/.exec(line);
+    // A fence in a comment or indented code is literal, just as a comment in a fence is.
+    const indent = /^[ \t]*/.exec(line)![0].replaceAll("\t", "    ").length;
+    if (!fence && !comment && indent >= 4 && listAt < 0) continue;
+    const f = !comment && /^\s*(```+|~~~+)/.exec(line);
     if (f) {
-      if (!fence) fence = f[1]!;
+      if (!fence) {
+        fence = f[1]!;
+        if (!indent) listAt = -1;
+      }
       // Only a bare run of the same mark, at least as long, closes it: "```js" inside a fence is content.
       else if (f[1]![0] === fence[0] && f[1]!.length >= fence.length && !line.trim().slice(f[1]!.length).trim()) fence = null;
       continue;
@@ -68,38 +75,41 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
     const inComment = comment;
     for (const mark of line.matchAll(/<!--|-->/g)) comment = mark[0] === "<!--";
     if (inComment) continue;
-    const indent = /^ */.exec(line)![0].length;
     const item = LIST_ITEM.test(line);
-    const code = indent >= 4 && listAt < 0;
     if (item) listAt = indent;
     else if (line.trim() && indent === 0) listAt = -1;
-    if (code) continue;
-    const m = TASK.exec(line);
-    if (!m) continue;
-    const mark = m[2]!;
-    const rest = m[4]!;
-    const due = dateField("📅", rest);
-    const scheduled = dateField("⏳", rest);
-    const doneOn = dateField("✅", rest) ?? dateField("❌", rest);
-    const priority = /[🔺⏫🔼🔽⏬]/u.exec(rest)?.[0];
-    const remind = new RegExp(`\\(@(${DATE})(?:[ T](\\d{1,2}):(\\d{2}))?\\)`).exec(rest);
-    const remindRaw = remind ? (remind[2] ? `${remind[1]}T${remind[2].padStart(2, "0")}:${remind[3]}:00` : remind[1]!) : due;
-    const status = mark === " " || !/[xX-]/.test(mark) ? "open" : mark === "-" ? "cancelled" : "done";
-    out.push({
-      line: i,
-      raw: line,
-      text: rest.replace(FIELD, " ").replace(/\s+/g, " ").trim(),
-      status,
-      // A scheduled date or a reminder with no due date still dates the todo.
-      due: due ?? scheduled ?? remind?.[1] ?? null,
-      remind_at: remindRaw ? localTime(remindRaw, timeZone) : null,
-      done_on: doneOn,
-      priority: priority ? PRIORITIES.indexOf(priority) : 3,
-      start: dateField("🛫", rest),
-      scheduled,
-    });
+    const todo = parseTask(line, i, timeZone);
+    if (todo) out.push(todo);
   }
   return out;
+}
+
+// A raw task from the client can be a nested list item even though its parent isn't in the request.
+function parseTask(line: string, i: number, timeZone: string): Todo | null {
+  const m = TASK.exec(line);
+  if (!m) return null;
+  const mark = m[2]!;
+  const rest = m[4]!;
+  const due = dateField("📅", rest);
+  const scheduled = dateField("⏳", rest);
+  const doneOn = dateField("✅", rest) ?? dateField("❌", rest);
+  const priority = /[🔺⏫🔼🔽⏬]/u.exec(rest)?.[0];
+  const remind = new RegExp(`\\(@(${DATE})(?:[ T](\\d{1,2}):(\\d{2}))?\\)`).exec(rest);
+  const remindRaw = remind ? (remind[2] ? `${remind[1]}T${remind[2].padStart(2, "0")}:${remind[3]}:00` : remind[1]!) : due;
+  const status = mark === " " || !/[xX-]/.test(mark) ? "open" : mark === "-" ? "cancelled" : "done";
+  return {
+    line: i,
+    raw: line,
+    text: rest.replace(BLOCK_ID, "").replace(FIELD, " ").replace(/\s+/g, " ").trim(),
+    status,
+    // A scheduled date or a reminder with no due date still dates the todo.
+    due: due ?? scheduled ?? remind?.[1] ?? null,
+    remind_at: remindRaw ? localTime(remindRaw, timeZone) : null,
+    done_on: doneOn,
+    priority: priority ? PRIORITIES.indexOf(priority) : 3,
+    start: dateField("🛫", rest),
+    scheduled,
+  };
 }
 
 /** A `{{title}}`, `{{date}}` or `{{time:HH:mm}}` left in a template, to be filled in when a note is made from it. */
@@ -116,7 +126,7 @@ export function setStatus(raw: string, status: "open" | "done" | "cancelled", to
   const m = TASK.exec(raw);
   if (!m) throw new Error("not a task line");
   // A block id stays last, after the stamp, or Obsidian no longer reads it as one and links to it break.
-  const id = /\s+\^[\w-]+$/.exec(m[4]!)?.[0] ?? "";
+  const id = BLOCK_ID.exec(m[4]!)?.[0] ?? "";
   const rest = m[4]!.slice(0, m[4]!.length - id.length).replace(new RegExp(`\\s*[✅❌]\\uFE0F?\\s*${DATE}`, "gu"), "");
   const [mark, stamp] = status === "done" ? ["x", ` ✅ ${today}`] : status === "cancelled" ? ["-", ` ❌ ${today}`] : [" ", ""];
   return `${m[1]}${mark}${m[3]}${rest}${stamp}${id}`;
@@ -146,7 +156,7 @@ export function editTodo(raw: string, change: { text?: string; due?: string | nu
   const m = TASK.exec(raw);
   if (!m) throw new Error("not a task line");
   let rest = m[4]!;
-  const id = /\s+\^[\w-]+$/.exec(rest)?.[0] ?? "";
+  const id = BLOCK_ID.exec(rest)?.[0] ?? "";
   rest = rest.slice(0, rest.length - id.length);
   if (change.text !== undefined) {
     const fields = (rest.match(FIELD) ?? []).map((f) => f.trim());
@@ -293,15 +303,17 @@ function addMonths(d: string, n: number): string {
  * "every week on Friday"), or null for rules we don't understand, which then just tick off without a next one.
  */
 export function nextDate(rule: string, from: string): string | null {
+  if (!realDate(from)) return null;
   const r = rule.toLowerCase().replace(/^every\s+/, "").trim();
   const unit = /^(?:(\d+)\s+)?(day|week|month|year)s?$/.exec(r);
   if (unit) {
     const n = Number(unit[1] ?? 1);
     // A rule no calendar reaches ("every 99999999 days") isn't one: no next date, rather than an invalid one.
     if (n < 1 || n > 10_000) return null;
-    if (unit[2] === "day") return addDays(from, n);
-    if (unit[2] === "week") return addDays(from, 7 * n);
-    return addMonths(from, unit[2] === "month" ? n : 12 * n);
+    const next = unit[2] === "day" || unit[2] === "week"
+      ? addDays(from, unit[2] === "day" ? n : 7 * n)
+      : addMonths(from, unit[2] === "month" ? n : 12 * n);
+    return realDate(next) ? next : null;
   }
   const days =
     r === "weekday"
@@ -315,6 +327,7 @@ export function nextDate(rule: string, from: string): string | null {
   if (!days.length || days.includes(-1)) return null;
   for (let n = 1; n <= 7; n++) {
     const next = addDays(from, n);
+    if (!realDate(next)) return null;
     if (days.includes(new Date(`${next}T00:00:00Z`).getUTCDay())) return next;
   }
   return null;
@@ -340,12 +353,18 @@ export function nextOccurrence(raw: string, today: string): string | null {
     .find(Boolean);
   const next = nextDate(rule.replace(/\s+when done$/i, ""), whenDone || !base ? today : base);
   if (!next) return null;
+  if (base && !realDate(base)) return null;
   const shift = base ? dayNumber(next) - dayNumber(base) : 0;
+  // A malformed date in hand-written markdown must not prevent ticking the original task.
+  const dates = new RegExp(String.raw`([📅⏳🛫]\uFE0F?\s*|\(@)(${DATE})`, "gu");
+  for (const match of rest.matchAll(dates)) {
+    if (!realDate(match[2]!) || !realDate(addDays(match[2]!, shift))) return null;
+  }
   const moved = rest
     .replace(new RegExp(String.raw`\s*[✅❌]\uFE0F?\s*${DATE}`, "gu"), "")
-    .replace(new RegExp(String.raw`([📅⏳🛫]\uFE0F?\s*|\(@)(${DATE})`, "gu"), (_, mark: string, d: string) => mark + addDays(d, shift))
+    .replace(dates, (_, mark: string, d: string) => mark + addDays(d, shift))
     // A block id (`^bins`) stays with the ticked line: two lines with one id would make links to it ambiguous.
-    .replace(/\s+\^[\w-]+\s*$/, "");
+    .replace(BLOCK_ID, "");
   return `${m[1]} ${m[3]}${moved}`;
 }
 
@@ -461,7 +480,7 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
     try {
       const out = await rewrite(path, line, raw, (lines, at, cr) => {
         lines[at] = setDone(raw, done, today()) + cr;
-        added = done && parseTodos(raw, timeZone)[0]?.status === "open" ? nextOccurrence(raw, today()) : null;
+        added = done && parseTask(raw, at, timeZone)?.status === "open" ? nextOccurrence(raw, today()) : null;
         if (added) {
           lines.splice(at, 0, added + cr);
           return at + 1;
@@ -472,7 +491,7 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
         }
         return at;
       });
-      const text = parseTodos(out.raw, timeZone)[0]?.text ?? "";
+      const text = parseTask(out.raw, out.at, timeZone)?.text ?? "";
       vault.emit({ type: done ? "todo.done" : "todo.undone", path, text, source: "sink" });
       return c.json({ ok: true, line: out.at, raw: out.raw, ...(added ? { next: added } : {}) });
     } catch (err) {
@@ -514,7 +533,8 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
           throw err;
         });
         const base = note ? note.content : "# Todo\n\n";
-        const content = `${base}${base.endsWith("\n") || !base ? "" : "\n"}${line}\n`;
+        const newline = base.includes("\r\n") ? "\r\n" : "\n";
+        const content = `${base}${base.endsWith("\n") || !base ? "" : newline}${line}${newline}`;
         try {
           const saved = await vault.write(path, content, note?.hash ?? null);
           return c.json({ ok: true, path: saved.path, line: content.split("\n").length - 2, raw: line, due: due ?? null, time: time ?? null }, 201);
