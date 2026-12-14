@@ -53,7 +53,12 @@ export function trackRename(state: SyncState, from: string, to: string) {
 
 /** A folder rename is every synced file inside it moving. */
 export function trackFolderRename(state: SyncState, from: string, to: string) {
-  for (const path of Object.keys(state.files)) if (path.startsWith(from + "/")) trackRename(state, path, to + path.slice(from.length));
+  // Until the next sync, files still has the original paths. Move each file from its current location.
+  const pending = new Map(state.renames.map((r) => [r.from, r.to]));
+  for (const original of Object.keys(state.files)) {
+    const path = pending.get(original) ?? original;
+    if (path.startsWith(from + "/")) trackRename(state, path, to + path.slice(from.length));
+  }
 }
 
 const today = () => {

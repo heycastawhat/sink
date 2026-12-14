@@ -117,6 +117,20 @@ describe("paths", () => {
     expect(s.renames).toEqual([]);
   });
 
+  test("folder moves follow pending renames and leave files already moved out alone", () => {
+    const s = emptyState();
+    for (const p of ["Old/a.md", "Old/b.md", "c.md"]) s.files[p] = { hash: "h", mtime: 1, size: 1 };
+    trackRename(s, "Old/a.md", "a.md");
+    trackRename(s, "c.md", "Old/c.md");
+    trackFolderRename(s, "Old", "New");
+    trackFolderRename(s, "New", "Final");
+    expect(s.renames).toEqual([
+      { from: "Old/a.md", to: "a.md" },
+      { from: "c.md", to: "Final/c.md" },
+      { from: "Old/b.md", to: "Final/b.md" },
+    ]);
+  });
+
   test("a folder rename is a rename of each synced file in it", () => {
     const s = emptyState();
     for (const p of ["Old/a.md", "Old/sub/b.md", "Older/c.md", "d.md"]) s.files[p] = { hash: "h", mtime: 1, size: 1 };
