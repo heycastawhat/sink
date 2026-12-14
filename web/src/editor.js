@@ -21,9 +21,9 @@ import { tags as t } from '@lezer/highlight';
 import './editor.css';
 import { buzz } from './haptics.js';
 import { pasteHtmlImage } from './paste-image.js';
-import { inlineHtml, tableCells } from './util.js';
+import { cellSpans, inlineHtml, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
-import { cellSpans, nextCell, prevCell, tableEditing, tableEnter } from './table-edit.js';
+import { nextCell, prevCell, tableEditing, tableEnter } from './table-edit.js';
 
 const highlight = HighlightStyle.define([
   { tag: t.heading1, class: 'cm-h1' },

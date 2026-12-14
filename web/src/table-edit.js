@@ -4,25 +4,11 @@
 import { EditorSelection, StateField } from '@codemirror/state';
 import { EditorView, showTooltip } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
-
-/** Each cell's [from, to] in a row's text: between unescaped pipes, the outer ones optional. */
-export function cellSpans(text) {
-  const spans = [];
-  let start = text.match(/^\s*\|?/)[0].length;
-  for (let i = start; i < text.length; i++) {
-    if (text[i] === '\\') i++;
-    else if (text[i] === '|') {
-      spans.push([start, i]);
-      start = i + 1;
-    }
-  }
-  if (text.slice(start).trim() || !spans.length) spans.push([start, text.length]);
-  return spans;
-}
+import { cellSpans, normalizeLineEndings } from './util.js';
 
 const cellsOf = (text) => cellSpans(text).map(([a, b]) => text.slice(a, b).trim());
 
-/** The Table node around `pos`, unless it's in a quote (its lines start with "> ", left alone like the widget does). */
+/** The Table node around `pos`, excluding quotes and list markers just like the preview widget. */
 function tableNode(state, pos) {
   for (const side of [-1, 1]) {
     let table = null;
@@ -30,14 +16,15 @@ function tableNode(state, pos) {
       if (n.name === 'Blockquote') return null;
       if (n.name === 'Table') table = n;
     }
-    if (table) return table;
+    // Rewriting whole lines would turn a list marker before the header into a cell.
+    if (table) return state.sliceDoc(state.doc.lineAt(table.from).from, table.from).trim() ? null : table;
   }
   return null;
 }
 
 function inCode(state, pos) {
   for (let n = syntaxTree(state).resolveInner(pos, -1); n; n = n.parent) {
-    if (/^(FencedCode|CodeBlock|HTMLBlock|CommentBlock|Blockquote)$/.test(n.name)) return true;
+    if (/^(FencedCode|CodeBlock|HTMLBlock|CommentBlock|Blockquote|Table)$/.test(n.name)) return true;
   }
   return false;
 }
@@ -188,10 +175,10 @@ export function tableEnter(view) {
 
 /** Text copied from a spreadsheet (rows of tab-separated cells) as a markdown table, or null if it isn't that. */
 export function tableFromTsv(text) {
-  const lines = text.replace(/\r/g, '').replace(/\n+$/, '').split('\n');
+  const lines = normalizeLineEndings(text).replace(/\n+$/, '').split('\n');
   const tabs = lines[0].split('\t').length;
   if (lines.length < 2 || tabs < 2 || lines.some((l) => l.split('\t').length !== tabs)) return null;
-  const rows = lines.map((l) => l.split('\t').map((c) => c.trim().replace(/\|/g, '\\|')));
+  const rows = lines.map((l) => l.split('\t').map((c) => c.trim().replace(/[\\|]/g, '\\$&')));
   return render({ from: 0, indent: '', rows, align: rows[0].map(() => ''), row: 0, col: 0, offset: 0 }).text;
 }
 
@@ -205,8 +192,11 @@ const tablePaste = EditorView.domEventHandlers({
     // Its own lines, a blank one above it, as /table does: markdown only reads a table that starts a block.
     const line = state.doc.lineAt(at);
     const before = state.sliceDoc(line.from, at).trim() ? '\n\n' : line.number > 1 && state.doc.line(line.number - 1).text.trim() ? '\n' : '';
-    const insert = `${before}${table}\n`;
-    view.dispatch(state.update({ changes: { from: at, to: state.selection.main.to, insert }, selection: { anchor: at + insert.length }, scrollIntoView: true, userEvent: 'input.paste' }));
+    // A following paragraph without a blank line becomes another row, even if it contains no pipes.
+    const tail = state.doc.lineAt(state.selection.main.to);
+    const after = state.sliceDoc(state.selection.main.to, tail.to).trim() ? '\n\n' : '\n';
+    const insert = `${before}${table}${after}`;
+    view.dispatch(state.update({ changes: { from: at, to: state.selection.main.to, insert }, selection: { anchor: at + before.length + table.length + 1 }, scrollIntoView: true, userEvent: 'input.paste' }));
     return true;
   },
 });

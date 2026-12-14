@@ -39,10 +39,24 @@ export function inlineHtml(s) {
     .replace(/[\ue021-\ue07e]/g, (c) => esc(String.fromCharCode(c.charCodeAt(0) - 0xe000)));
 }
 
+/** Each cell's [from, to] in a row's text: between unescaped pipes, the outer ones optional. */
+export function cellSpans(text) {
+  const spans = [];
+  let start = text.match(/^\s*\|?/)[0].length;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === '|') {
+      spans.push([start, i]);
+      start = i + 1;
+    }
+  }
+  if (text.slice(start).trim() || !spans.length) spans.push([start, text.length]);
+  return spans;
+}
+
 /** A markdown table row as its cells: split on unescaped pipes (outer ones optional), `\|` read as a pipe. */
 export function tableCells(line) {
-  const cells = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/);
-  return cells.map((c) => c.trim().replace(/\\\|/g, '|'));
+  return cellSpans(line).map(([a, b]) => line.slice(a, b).trim().replace(/\\\|/g, '|'));
 }
 
 /** A link's %-escapes decoded, or the link as written when they don't decode (`50%off.png`). */

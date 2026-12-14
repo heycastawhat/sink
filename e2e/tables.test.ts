@@ -96,11 +96,7 @@ s.it("typing a | header | line and pressing Enter makes a table", async () => {
   expect(s.sink.read("Tables/New.md")!.split("\n").some((l) => /^\|\s*-{3,}\s*\|\s*-{3,}\s*\|$/.test(l))).toBe(true);
 });
 
-// BUG: the toolbar sits inside the note page's scroll area but outside .cm-content, so pressing a button reaches the
-// handler in notes.js that sends clicks on "the empty page below the text" to the end of the note. The caret leaves the
-// table, it turns back into a widget, and the button never gets its click. (Stopping the toolbar's mousedown from
-// bubbling makes this pass.) Turn this into a plain `it` when that's fixed.
-s.it.failing("the toolbar adds rows and columns at the caret", async () => {
+s.it("the toolbar adds rows and columns at the caret", async () => {
   await s.sink.note("Tables/Tools.md", "# Tools\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n");
   const page = await s.browser.open("#/notes");
   await openNote(page, "Tables/Tools.md");
