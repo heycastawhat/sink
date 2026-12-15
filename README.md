@@ -116,6 +116,7 @@ Or let [Obtainium](https://github.com/ImranR98/Obtainium) install and update it:
 
 - Notes and Todos tabs; notes open fullscreen in the same editor as the web (beside the list on tablets and unfolded
   phones), and boards in the same Excalidraw.
+- Pinch to zoom into a PDF, drag to pan, or double-tap to switch between a closer view and the full page width.
 - Edits made offline are saved on the phone and sent when you're back online.
 - Todo reminders arrive as notifications, with Done, 1 hour and Tomorrow buttons.
 - "Take a note" and "Add todo" Quick Settings tiles and a home-screen widget with the same two buttons, and

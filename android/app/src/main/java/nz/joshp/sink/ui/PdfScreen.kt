@@ -9,6 +9,12 @@ import android.os.ParcelFileDescriptor
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,8 +24,10 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
@@ -33,24 +41,34 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * A PDF filed in a folder, page by page, drawn by Android's own PdfRenderer (no library, no Play services). "Open in"
- * hands it to another app for zooming, annotating or printing.
+ * hands it to another app for annotating or printing.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -85,19 +103,77 @@ private fun Pages(file: File) {
     val sizes = remember(renderer) {
         synchronized(renderer) { (0 until renderer.pageCount).map { i -> renderer.openPage(i).use { it.width.toFloat() / it.height } } }
     }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val width = constraints.maxWidth
+    BoxWithConstraints(Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 12.dp).clipToBounds()) {
+        val width = constraints.maxWidth.coerceAtLeast(1)
+        val list = rememberLazyListState()
+        var zoom by remember(renderer, width) { mutableStateOf(PdfZoom()) }
+
+        fun transform(focus: Offset, factor: Float, drag: Offset) {
+            val next = zoom.transform(width.toFloat(), focus.x, factor, drag.x)
+            // Anchor the page under the fingers, even when the pinch starts on the second visible page.
+            if (next.scale != zoom.scale || drag.y != 0f) {
+                val item = list.layoutInfo.visibleItemsInfo.lastOrNull { it.offset <= focus.y }
+                if (item != null && item.size > 0) {
+                    val fraction = (focus.y - item.offset) / item.size
+                    val height = width * next.scale / sizes[item.index]
+                    list.requestScrollToItem(item.index, (fraction * height - focus.y - drag.y).roundToInt())
+                }
+            }
+            zoom = next
+        }
+
+        val pageWidth = (width * zoom.scale).roundToInt()
+        // Scale the existing bitmaps during a pinch. Redraw sharply once the fingers settle,
+        // so even pages newly scrolled into view don't start a render for every gesture event.
+        val renderWidth by produceState(width, renderer, width, pageWidth) {
+            delay(150)
+            value = pageWidth
+        }
         LazyColumn(
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
+            state = list,
+            contentPadding = PaddingValues(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.fillMaxSize().navigationBarsPadding(),
+            modifier = Modifier.fillMaxSize()
+                .pointerInput(renderer, width) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        var pinching = false
+                        do {
+                            // Intercept a pinch before the list starts scrolling. Leave ordinary vertical
+                            // drags and flings to the list, while following their horizontal component.
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.changes.count { it.pressed } >= 2) pinching = true
+                            val drag = event.calculatePan()
+                            if (pinching) {
+                                val focus = event.calculateCentroid(useCurrent = false)
+                                if (focus != Offset.Unspecified) transform(focus, event.calculateZoom(), drag)
+                                event.changes.forEach { it.consume() }
+                            } else if (zoom.scale > 1f && drag.x != 0f) {
+                                zoom = zoom.transform(width.toFloat(), 0f, 1f, drag.x)
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
+                }
+                .pointerInput(renderer, width) {
+                    detectTapGestures(onDoubleTap = { focus ->
+                        transform(focus, if (zoom.scale > 1f) 1f / zoom.scale else 2f, Offset.Zero)
+                    })
+                }
+                // Measure at the zoomed width so the list knows the real page heights and scroll limits.
+                .layout { measurable, bounds ->
+                    val pages = measurable.measure(bounds.copy(minWidth = pageWidth, maxWidth = pageWidth))
+                    layout(width, pages.height) { pages.place(-zoom.pan.roundToInt(), 0) }
+                },
         ) {
             items(sizes.size) { i ->
-                val page by produceState<ImageBitmap?>(null, renderer, i, width) { value = withContext(Dispatchers.IO) { render(renderer, i, width) } }
+                val target = pdfRenderWidth(renderWidth, sizes[i])
+                val page by produceState<ImageBitmap?>(null, renderer, i, target) {
+                    value = withContext(Dispatchers.IO) { render(renderer, i, target) } ?: value
+                }
                 Box(
                     Modifier.fillMaxWidth().aspectRatio(sizes[i]).clip(RoundedCornerShape(4.dp)).background(Color.White),
                 ) {
-                    page?.let { Image(it, "Page ${i + 1}", Modifier.fillMaxSize()) }
+                    page?.let { Image(it, "Page ${i + 1}", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds) }
                 }
             }
         }
@@ -108,7 +184,7 @@ private fun Pages(file: File) {
 private fun render(renderer: PdfRenderer, i: Int, width: Int): ImageBitmap? = runCatching {
     synchronized(renderer) {
         renderer.openPage(i).use { page ->
-            val bitmap = Bitmap.createBitmap(width, (width.toLong() * page.height / page.width).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            val bitmap = Bitmap.createBitmap(width, (width.toLong() * page.height / page.width).coerceIn(1L, 4096L).toInt(), Bitmap.Config.ARGB_8888)
             bitmap.eraseColor(android.graphics.Color.WHITE)
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             bitmap.asImageBitmap()
