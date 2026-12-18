@@ -11,7 +11,7 @@ import {
   keymap,
   placeholder as placeholderExt,
 } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentLess, indentMore, indentWithTab, redo, undo } from '@codemirror/commands';
+import { defaultKeymap, history, historyField, historyKeymap, indentLess, indentMore, indentWithTab, redo, undo } from '@codemirror/commands';
 import { syntaxTree, syntaxHighlighting, HighlightStyle, indentOnInput, indentUnit } from '@codemirror/language';
 import { markdown, markdownLanguage, markdownKeymap } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
@@ -1112,6 +1112,9 @@ export function createEditor(opts) {
   };
 
   const doc = Text.of((opts.doc ?? '').split(/\r\n?|\n/));
+  // Undo steps only make sense against the exact document they were made on.
+  // Rebuild live bindings and plugins even when resuming a tab.
+  const resume = opts.resume?.doc.eq(doc) ? opts.resume : null;
   const view = new EditorView({
     parent: opts.parent,
     // The page sits in <m3e-theme>, and CodeMirror follows the slot into that element's shadow root, then looks
@@ -1121,9 +1124,10 @@ export function createEditor(opts) {
       doc,
       // Not at 0: a caret there counts as being in the frontmatter, which would show it as raw YAML until the first
       // tap (touch screens don't focus the note on open).
-      selection: { anchor: doc.length },
+      selection: resume?.selection ?? { anchor: doc.length },
       extensions: [
         history(),
+        resume ? historyField.init(() => resume.history) : [],
         // Tabs indent, as in Obsidian, so nested lists line up in both apps; editor.css makes each one wide enough to read.
         indentUnit.of('\t'),
         EditorState.tabSize.of(4),
@@ -1230,6 +1234,10 @@ export function createEditor(opts) {
 
   return {
     view,
+    snapshot() {
+      const { doc, selection } = view.state;
+      return { doc, selection, history: view.state.field(historyField) };
+    },
     getText: () => view.state.doc.toString(),
     /** After the note at `path` changed elsewhere: if an embed (at any depth) shows it, every embed is fetched again. */
     async refreshEmbed(path) {

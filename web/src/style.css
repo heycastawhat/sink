@@ -3065,14 +3065,10 @@ a.crumb:hover {
 }
 
 /* A laptop (or a browser with its tabs down the side): the tabs get the bar. The search is a magnifier until you
-   use it, the theme toggle waits in Settings, and Home and the logo drop their words. */
+   use it and the theme toggle waits in Settings. */
 @media (max-width: 1439px) {
-  [data-layout='tabs'] :is(#top-theme, .top-tab.home span) {
+  [data-layout='tabs'] #top-theme {
     display: none;
-  }
-
-  [data-layout='tabs'] .top-tab.home {
-    padding: 0 12px;
   }
 
   [data-layout='tabs'] .top-search {
@@ -3112,17 +3108,24 @@ a.crumb:hover {
   }
 }
 
-/* The logo sits over the sidebar and the tabs start where the page does (10px bar padding, the 40px menu button and a
-   4px gap before them), so the open tab runs down into its note. Folding the sidebar slides the tabs along with it and
-   fades the logo, which has no room over the rail. */
 [data-layout='tabs'] .topbar {
   position: relative;
-  padding-left: 10px;
+  padding: 6px 16px 0 10px;
+  background: transparent;
+  border-bottom: 0;
+}
+
+[data-layout='tabs'] .top-brand .wordmark {
+  font-size: 26px;
+}
+
+[data-layout='tabs'] .top-search m3e-search-bar {
+  --m3e-search-bar-container-shape: 12px;
 }
 
 [data-layout='tabs'] .top-brand {
   position: absolute;
-  top: 0;
+  top: 6px;
   bottom: 0;
   left: 64px;
   margin: 0;
@@ -3136,9 +3139,9 @@ a.crumb:hover {
   visibility: hidden;
 }
 
+/* Align Home with the sheet edge after the menu button and its gap. */
 [data-layout='tabs'] .top-tabs {
   margin-left: calc(var(--nav-w) - 54px);
-  padding-left: 10px;
 }
 
 .top-search m3e-search-bar {
@@ -3705,53 +3708,119 @@ body.note-open .shell[data-layout='keep']:has(> .note-screen:not(.expanded, .boa
   grid-area: 2 / 4;
 }
 
-/* Tabs: a strip of open notes under the bar; the note takes the grid's place. */
-.shell[data-layout='tabs'] > .note-screen:not(.expanded) {
+/* The grid and the editor exchange places on the same sheet. Keep their edges
+   identical so switching between Home and a note doesn't shift the page. */
+.shell[data-layout='tabs'] {
+  --side: var(--md-sys-color-surface-container);
+  --hair: color-mix(in srgb, var(--md-sys-color-outline-variant) 60%, transparent);
+}
+
+[data-dark] .shell[data-layout='tabs'] {
+  --raised: var(--md-sys-color-surface-container-high);
+}
+
+.shell[data-layout='tabs'] > :is(.main, .note-screen:not(.expanded)) {
   grid-area: 2 / 2;
-  border-left: 1px solid var(--hair);
+  margin: 0 8px 8px 0;
+  border: 0;
+  border-radius: var(--radius-sheet);
+  box-shadow: 0 0 0 1px var(--hair);
+}
+
+.shell[data-layout='tabs'] > .note-screen:not(.expanded) {
+  overflow: clip;
+}
+
+.shell[data-layout='tabs'] > .note-screen:not(.expanded) .note-bar {
+  container: tab-toolbar / inline-size;
+  padding: 6px 16px;
+  border-bottom: 0;
+}
+
+/* The details panel takes 280px out of the editor. Measure the space left
+   for actions, since either sidebar can be folded independently. */
+@container tab-toolbar (max-width: 640px) {
+  #note-format {
+    display: none;
+  }
+}
+
+.shell[data-layout='tabs'] .view-title {
+  font-size: 30px;
+  font-weight: 760;
+  line-height: 1.1;
+  font-stretch: 118%;
+  letter-spacing: -0.02em;
 }
 
 .shell[data-layout='tabs']:has(> .note-screen:not([hidden], .expanded)) > .main {
-  display: none;
+  /* Keep Home laid out so returning to it preserves scrolling and doesn't
+     replay the section entrance animation. */
+  visibility: hidden;
 }
 
 .top-tabs {
+  position: relative;
   display: flex;
   flex: 0 1 auto;
-  align-items: flex-end;
   align-self: stretch;
   min-width: 0;
-  padding: 0 8px;
+  z-index: 1;
+  overflow: clip;
+  overflow-clip-margin: 1px;
+}
+
+#top-home {
+  flex: 0 0 52px;
+  min-width: 0;
+  margin-top: 2px;
+  padding: 0 0 2px;
+  justify-content: center;
+  --m3e-icon-size: 21px;
+}
+
+/* The first tab and the sheet share their left edge when Home is selected. */
+.shell[data-layout='tabs']:has(#top-home.on) > .main {
+  border-top-left-radius: 0;
+}
+
+.top-tabs:has(#top-home.on) #tab-surface::before {
+  display: none;
+}
+
+#tab-links {
+  display: flex;
+  min-width: 0;
+  padding: 2px 12px 0 0;
+  scroll-padding-inline: 32px;
   overflow-x: auto;
   scrollbar-width: none;
 }
 
 /* More tabs than fit: the strip scrolls, and fades at the edge that has more. */
-.top-tabs.more-right {
+#tab-links.more-right {
   mask-image: linear-gradient(to left, transparent, #000 32px);
 }
 
-.top-tabs.more-left {
+#tab-links.more-left {
   mask-image: linear-gradient(to right, transparent, #000 32px);
 }
 
-.top-tabs.more-left.more-right {
+#tab-links.more-left.more-right {
   mask-image: linear-gradient(to right, transparent, #000 32px, #000 calc(100% - 32px), transparent);
 }
 
-/* Like a browser's: inactive tabs sit on the bar split by thin lines; the open one is the page's colour and runs down
-   into it, its bottom corners curving out. */
+/* Fit the title before truncating it. Short notes give their neighbours room. */
 .top-tab {
   position: relative;
   display: flex;
-  flex: 0 0 auto;
   align-items: center;
   gap: 8px;
-  width: clamp(130px, 14vw, 210px);
-  height: 40px;
-  margin-bottom: -1px;
-  padding: 0 8px 0 14px;
-  border-radius: 10px 10px 0 0;
+  width: max-content;
+  min-width: 132px;
+  max-width: 400px;
+  padding: 0 10px 2px 16px;
+  border-radius: 16px 16px 0 0;
   color: var(--md-sys-color-on-surface-variant);
   font-size: 13.5px;
   font-weight: 500;
@@ -3759,24 +3828,15 @@ body.note-open .shell[data-layout='keep']:has(> .note-screen:not(.expanded, .boa
   --m3e-icon-size: 17px;
 }
 
-.top-tab::after {
+.top-tab:not(.on) + .top-tab:not(.on)::before {
   content: '';
   position: absolute;
-  top: 11px;
-  right: 0;
-  bottom: 11px;
-  border-right: 1px solid var(--md-sys-color-outline-variant);
+  inset: 11px auto 13px 0;
+  border-left: 1px solid var(--hair);
 }
 
-.top-tab:is(:hover, .on)::after,
-.top-tab:has(+ .top-tab:is(:hover, .on))::after,
-.top-tab:last-of-type::after {
-  display: none;
-}
-
-.top-tab.home {
-  width: auto;
-  padding-right: 16px;
+.top-tab > m3e-icon {
+  flex: none;
 }
 
 .top-tab span {
@@ -3790,28 +3850,48 @@ body.note-open .shell[data-layout='keep']:has(> .note-screen:not(.expanded, .boa
   background: color-mix(in srgb, var(--md-sys-color-on-surface) 6%, transparent);
 }
 
-.top-tab.on {
-  z-index: 1;
+#tab-surface {
+  position: absolute;
+  inset-block: 2px 0;
+  border-radius: 16px 16px 0 0;
   background: var(--sheet);
-  box-shadow:
-    -1px 0 0 var(--hair),
-    1px 0 0 var(--hair),
-    0 -1px 0 var(--hair);
+  box-shadow: 0 0 0 1px var(--hair);
+  pointer-events: none;
+}
+
+.top-tab.on {
   color: var(--md-sys-color-on-surface);
   font-weight: 650;
 }
 
-.top-tab.on::before {
+/* Curve the hairline out into the sheet on both sides. The solid stroke
+   covers the straight edge of the tab where the two meet. */
+#tab-surface::before,
+#tab-surface::after {
   content: '';
   position: absolute;
-  right: -10px;
   bottom: 0;
-  left: -10px;
-  height: 10px;
-  background:
-    radial-gradient(circle at 0 0, transparent 9.5px, var(--sheet) 10px) left bottom / 10px 10px no-repeat,
-    radial-gradient(circle at 100% 0, transparent 9.5px, var(--sheet) 10px) right bottom / 10px 10px no-repeat;
+  width: 12px;
+  height: 12px;
   pointer-events: none;
+  background: radial-gradient(circle at top left,
+    transparent 10.5px,
+    color-mix(in srgb, var(--md-sys-color-outline-variant) 60%, var(--side)) 11px 11.5px,
+    var(--sheet) 12px);
+}
+
+#tab-surface::before {
+  right: 100%;
+}
+
+#tab-surface::after {
+  left: 100%;
+  transform: scaleX(-1);
+}
+
+.top-tab:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
 }
 
 .tab-close,
@@ -3834,7 +3914,7 @@ body.note-open .shell[data-layout='keep']:has(> .note-screen:not(.expanded, .boa
   opacity: 0;
 }
 
-.top-tab:hover .tab-close,
+.top-tab:is(:hover, :focus-within) .tab-close,
 .top-tab.on .tab-close {
   opacity: 1;
 }
@@ -3842,8 +3922,8 @@ body.note-open .shell[data-layout='keep']:has(> .note-screen:not(.expanded, .boa
 .top-tab-new {
   width: 40px;
   height: 40px;
-  margin: 4px 0 0 2px;
-  border-radius: 12px;
+  margin: 0;
+  border-radius: 50%;
   --m3e-icon-size: 22px;
 }
 
@@ -4178,17 +4258,27 @@ body.note-open .shell[data-layout='keep']:has(> .note-screen:not(.expanded, .boa
   transform: none;
 }
 
-/* A new tab grows into its place in the strip. */
-.top-tab.enter {
-  animation: tab-in 320ms var(--ease-emphasized);
+/* Keep the final width during entry so scrolling can reveal the entire tab. */
+@media (prefers-reduced-motion: no-preference) {
+  .top-tab.enter {
+    animation: tab-in 220ms var(--ease-spring);
+    transform-origin: bottom;
+  }
+
+  :is(.top-tab, .tab-close, .top-tab-new) {
+    transition: scale 200ms var(--ease-spring);
+  }
+
+  :is(.top-tab:active:not(:has(.tab-close:active)), .tab-close:active, .top-tab-new:active) {
+    scale: 0.96;
+    transition: scale 80ms ease-out;
+  }
 }
 
 @keyframes tab-in {
   from {
-    width: 0;
-    min-width: 0;
-    padding-inline: 0;
     opacity: 0;
+    transform: scale(0.88);
   }
 }
 

@@ -57,7 +57,11 @@
           <m3e-icon-button shape="square" id="top-back" aria-label="Back" title="Back"><m3e-icon name="chevron_left"></m3e-icon></m3e-icon-button>
           <m3e-icon-button shape="square" id="top-forward" aria-label="Forward" title="Forward"><m3e-icon name="chevron_right"></m3e-icon></m3e-icon-button>
           <nav id="top-crumbs" class="top-crumbs" aria-label="Folder"></nav>
-          <nav id="top-tabs" class="top-tabs" aria-label="Open notes" hidden></nav>
+          <nav id="top-tabs" class="top-tabs" aria-label="Open notes" hidden>
+            <span id="tab-surface" aria-hidden="true" hidden></span>
+            <a id="top-home" class="top-tab" href="#/notes" aria-label="Home" title="Home"><m3e-icon name="home"></m3e-icon></a>
+            <div id="tab-links"></div>
+          </nav>
           <button type="button" id="top-tab-new" class="top-tab-new" data-new-tab aria-label="New" title="New"><m3e-icon name="add"></m3e-icon></button>
           <div id="top-search" class="top-search" data-key="/"></div>
           <div id="top-new" class="top-new"></div>

@@ -1272,7 +1272,7 @@ function startLive() {
   return session;
 }
 
-function mountEditor(text) {
+function mountEditor(text, resume) {
   loadingText = deferredEditorText();
   screen.live?.destroy();
   screen.editor?.destroy();
@@ -1283,6 +1283,7 @@ function mountEditor(text) {
   screen.editor = createEditor({
     parent: $('note-editor'),
     doc: text,
+    resume,
     // Opened from a search: its words are lit up in the note.
     highlight: searchTerms(state.q),
     extensions: screen.live.extension,
@@ -1440,6 +1441,23 @@ function showFileName() {
   $('note-filename').textContent = screen.path ? fileName(screen.path) : '';
 }
 
+// Only keep editing state for tabs still on the strip. The server remains
+// the source of note text, including changes made while a tab was away.
+const tabViews = new Map();
+const tabbed = () => $('app').dataset.layout === 'tabs';
+export function retainTabViews(paths) {
+  for (const path of tabViews.keys()) if (!paths.includes(path)) tabViews.delete(path);
+}
+
+function rememberTab() {
+  if (!tabbed() || !screen.path || !screen.editor?.snapshot || noteHidden()) return;
+  tabViews.set(screen.path, {
+    ...screen.editor.snapshot(),
+    scroll: document.querySelector('#note-screen .note-scroll').scrollTop,
+    details: $('note-info').scrollTop,
+  });
+}
+
 let openSeq = 0;
 // A note is on its way: the desktop layouts keep the page hidden until it has loaded, and leaving meanwhile cancels it.
 let opening = false;
@@ -1452,15 +1470,19 @@ export async function openNote(path, { line } = {}) {
   // A later open (a quick Back, a second click) wins; this one stops at its next await.
   const seq = ++openSeq;
   opening = true;
-  await closeEditor();
-  if (seq !== openSeq) return;
-  // The desktop layouts grow the note out of its card once it's loaded (so it arrives with its words, not empty);
-  // Classic and phones show the page straight away, saying it's opening.
-  const grow = noteHidden() && desk();
-  if (!grow) showScreen();
-  setStatus('Opening…');
+  const switching = tabbed() && screen.editor && screen.path !== path;
   try {
-    const note = await api.note(path);
+    // Keep the old editor mounted during the read. Swapping the two in one
+    // frame avoids a blank page and a flash of Home between open tabs.
+    const next = switching || (tabbed() && tabViews.has(path)) ? await api.note(path) : null;
+    if (seq !== openSeq) return;
+    await closeEditor();
+    if (seq !== openSeq) return;
+    const resume = tabbed() ? tabViews.get(path) : null;
+    const grow = noteHidden() && desk() && !resume;
+    if (!grow) showScreen();
+    if (!next && !resume) setStatus('Opening…');
+    const note = next ?? await api.note(path);
     if (seq !== openSeq) return;
     note.content = normalizeLineEndings(note.content);
     Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: note.content, pinned: note.pinned, private: note.private, color: note.color, fresh: false });
@@ -1488,7 +1510,7 @@ export async function openNote(path, { line } = {}) {
     if (seq !== openSeq) return;
     const mount = async () => {
       if (isBoardPath(note.path)) await mountBoard(text);
-      else mountEditor(text);
+      else mountEditor(text, resume);
       applyLook();
     };
     if (grow) {
@@ -1497,16 +1519,34 @@ export async function openNote(path, { line } = {}) {
         await mount();
       });
     } else await mount();
+    if (seq !== openSeq) return;
     renderBacklinks(note.path);
     if (text !== note.content) save();
     else setStatus(`Edited ${relative(note.mtime)}`);
     if (line != null) screen.editor.goToLine(line);
+    else if (resume) {
+      if (!matchMedia('(pointer: coarse)').matches) screen.editor.focus();
+      const scroller = document.querySelector('#note-screen .note-scroll');
+      scroller.scrollTop = resume.scroll;
+      // CodeMirror corrects estimated line heights on its first measurement.
+      screen.editor.view.requestMeasure({
+        read: () => resume.scroll,
+        write: (top) => { if (seq === openSeq) scroller.scrollTop = top; },
+      });
+      $('note-info').scrollTop = resume.details;
+    }
     // Ready to type at the end, except on touch screens where focusing would throw the keyboard up.
     else if (!note.content.trim() || !matchMedia('(pointer: coarse)').matches) screen.editor.focus(true);
     startPolling();
   } catch (err) {
     if (err instanceof Unauthorized) throw err;
     if (seq !== openSeq) return;
+    if (switching && screen.editor) {
+      // A failed read hasn't displaced the previous tab.
+      history.replaceState(history.state, '', screen.path ? noteHash(screen.path) : draftHash(screen.folder, screen.draftId));
+      toast(err.status === 404 ? 'That note is gone' : `Can't open: ${err.message}`);
+      return;
+    }
     toast(err.status === 404 ? 'That note is gone' : `Can't open: ${err.message}`);
     hideScreen();
     navigate(state.folder ? `#/notes/${encodeURIComponent(state.folder)}` : '#/notes');
@@ -2000,6 +2040,7 @@ async function closeEditor() {
   }
   // A note started here and emptied again before leaving isn't one: don't leave an empty "Untitled" behind.
   else if (screen.fresh && screen.path && blank(screen.editor.getText())) await api.trashNote(screen.path).catch(() => {});
+  rememberTab();
   clearTimeout(screen.timer);
   screen.live?.destroy();
   screen.live = null;
@@ -2015,15 +2056,16 @@ async function closeEditor() {
 
 export async function closeNote() {
   // A note still loading stays shut.
-  openSeq++;
+  const seq = ++openSeq;
   opening = false;
-  if (desk() && !noteHidden()) {
+  if (desk() && !tabbed() && !noteHidden()) {
     // Shrinks back into its card while it still has its words; the editor goes once it's out of sight.
     const path = screen.path;
     await flush();
     await morph(path, hideScreen);
   }
   await closeEditor();
+  if (seq !== openSeq) return;
   hideScreen();
   loadNotes();
 }

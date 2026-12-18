@@ -236,29 +236,74 @@ function renderTabs() {
   // Notes deleted or moved elsewhere drop out once the list knows about them.
   const known = new Set(notes.allNotes().map((n) => n.path));
   if (known.size) tabs = tabs.filter((t) => t === DRAFT || t === shown || known.has(t));
-  const tab = (key, href, icon, label, closable) =>
-    `<a class="top-tab${key === shown ? ' on' : ''}" href="${href}" data-tab="${esc(key ?? '')}" title="${esc(label)}">${ic(icon)}<span>${esc(label)}</span>${
-      closable ? `<button type="button" class="tab-close" data-close-tab="${esc(key)}" aria-label="Close ${esc(label)}">${ic('close')}</button>` : ''
-    }</a>`;
-  const home = shown === null && /^#\/(notes|$)|^$|^#\/?$/.test(location.hash);
-  $('top-tabs').innerHTML =
-    `<a class="top-tab home${home ? ' on' : ''}" href="${folderHash(notes.currentFolder())}">${ic('grid_view')}<span>Home</span></a>` +
-    tabs
-      .map((t) => {
-        const board = /\.excalidraw\.md$/i.test(t);
-        return tab(t, t === DRAFT ? '#/new' : noteHash(t), board ? 'draw' : 'sticky_note_2', tabTitle(t), true);
-      })
-      .join('');
+  notes.retainTabViews(tabs);
+  const home = shown === null && /^(?:#\/?(?:notes(?:\/.*)?)?)?$/.test(location.hash);
+  $('top-home').href = folderHash(notes.currentFolder());
+  $('top-home').classList.toggle('on', home);
+  if (home) $('top-home').setAttribute('aria-current', 'page');
+  else $('top-home').removeAttribute('aria-current');
+  $('tab-links').innerHTML = tabs
+    .map((key) => {
+      const label = esc(tabTitle(key));
+      const href = key === DRAFT ? '#/new' : noteHash(key);
+      const icon = /\.excalidraw\.md$/i.test(key) ? ic('draw') : '';
+      return `<a class="top-tab${key === shown ? ' on' : ''}" href="${href}" data-tab="${esc(key)}" title="${label}">${icon}<span>${label}</span>
+        <button type="button" class="tab-close" data-close-tab="${esc(key)}" aria-label="Close ${label}">${ic('close')}</button></a>`;
+    })
+    .join('');
   // Tabs that weren't there before ease in; the rest stay put.
   for (const t of $('top-tabs').querySelectorAll('[data-tab]')) if (!seenTabs.has(t.dataset.tab)) t.classList.add('enter');
   seenTabs = new Set(tabs);
-  $('top-tabs').querySelector('.top-tab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  const active = $('top-tabs').querySelector('.top-tab.on');
+  active?.setAttribute('aria-current', 'page');
+  placeTab(active);
+}
+
+// The surface survives a redraw of the links. Slide it under the new label
+// while the editor moves a short distance in the direction of travel.
+let lastTab;
+function placeTab(active) {
+  const surface = $('tab-surface');
+  surface.hidden = !active;
+  if (active) {
+    active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const key = active.dataset.tab;
+    const left = active.offsetLeft - (active === $('top-home') ? 0 : $('tab-links').scrollLeft);
+    const width = active.offsetWidth;
+    surface.style.left = left + 'px';
+    surface.style.width = width + 'px';
+    const moved = lastTab && key !== lastTab.key;
+    if (moved) surface.getAnimations().forEach((a) => a.cancel());
+    if (moved && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const delta = lastTab.left - left;
+      surface.animate(
+        [{ transform: `translateX(${delta}px)`, width: lastTab.width + 'px' }, { transform: 'none', width: width + 'px' }],
+        { duration: 320, easing: 'cubic-bezier(0.2, 0, 0, 1)' },
+      );
+      const content = active === $('top-home') ? $('main') : $('note-editor');
+      content.animate(
+        [{ transform: `translateX(${-Math.sign(delta) * 14}px)`, opacity: 0.55 }, { transform: 'none', opacity: 1 }],
+        { duration: 320, easing: 'cubic-bezier(0.2, 0, 0, 1)' },
+      );
+    }
+    lastTab = { key, left, width };
+  }
   showMoreTabs();
 }
 
 /** Fades the strip's edges where tabs are scrolled out of sight. */
 function showMoreTabs() {
-  const strip = $('top-tabs');
+  const strip = $('tab-links');
+  // Only note tabs scroll. Keep the moving surface under the selected label
+  // and clip it before it can slide behind the pinned Home tab.
+  const active = strip.querySelector('.on');
+  const surface = $('tab-surface');
+  if (active) {
+    const left = active.offsetLeft - strip.scrollLeft;
+    surface.style.left = left + 'px';
+    const inset = Math.max(-12, strip.offsetLeft - left - (strip.scrollLeft ? 0 : 12));
+    surface.style.clipPath = `inset(-1px -12px 0 ${inset}px)`;
+  } else surface.style.clipPath = 'inset(-1px -12px 0 -1px)';
   strip.classList.toggle('more-left', strip.scrollLeft > 1);
   strip.classList.toggle('more-right', strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1);
 }
@@ -498,18 +543,22 @@ export function initLayout(d) {
     (e) => {
       if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
       e.preventDefault();
-      $('top-tabs').scrollLeft += e.deltaY;
+      $('tab-links').scrollLeft += e.deltaY;
     },
     { passive: false },
   );
-  $('top-tabs').addEventListener('scroll', showMoreTabs, { passive: true });
-  addEventListener('resize', showMoreTabs);
+  $('tab-links').addEventListener('scroll', showMoreTabs, { passive: true });
+  // Search and the sidebar can resize the strip without resizing the window.
+  new ResizeObserver(() => {
+    if (current() !== 'tabs') return;
+    placeTab($('top-tabs').querySelector('.top-tab.on'));
+  }).observe($('top-tabs'));
   // Tabs on a laptop shows the search as a magnifier: a click anywhere on it starts a search.
   $('top-search').addEventListener('click', () => $('search').focus());
   // Middle-click closes a tab, as in a browser.
   $('top-tabs').addEventListener('auxclick', (e) => {
     const t = e.target.closest('[data-tab]');
-    // A draft's tab is '' (and Home has no data-tab at all), so this asks whether it's there, not whether it's set.
+    // A draft has an empty path, so check for the element itself.
     if (e.button === 1 && t) {
       e.preventDefault();
       closeTab(t.dataset.tab);
