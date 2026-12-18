@@ -742,6 +742,39 @@
   font-weight: 650;
 }
 
+.cm-table .cm-cell-edit {
+  position: relative;
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cm-cell-edit > span {
+  visibility: hidden;
+}
+
+.cm-cell-edit > span::after {
+  content: '\200b';
+}
+
+.cm-cell-edit textarea {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  padding: inherit;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: inherit;
+}
+
 .cm-table code {
   padding: 0 3px;
   border-radius: 4px;

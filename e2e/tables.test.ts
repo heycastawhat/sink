@@ -35,15 +35,14 @@ s.it("a markdown table is drawn as a table, with its alignment", async () => {
   expect(await page.locator(".cm-table td").nth(1).evaluate((el) => getComputedStyle(el).textAlign)).toBe("right");
 });
 
-s.it("clicking a cell shows the table's source with the caret in that cell, and edits save", async () => {
+s.it("clicking a cell edits it in place and saves", async () => {
   await s.sink.note("Tables/Edit.md", TABLE);
   const page = await s.browser.open("#/notes");
   await openNote(page, "Tables/Edit.md");
 
   await page.locator(".cm-table td", { hasText: "Pears" }).click();
-  // The widget gives way to the markdown, which is what you edit.
-  await eventually(async () => expect(await page.locator(".cm-table").count()).toBe(0));
-  expect(await page.locator(".cm-table-source").count()).toBeGreaterThan(0);
+  await page.locator(".cm-table td textarea").waitFor();
+  expect(await page.locator(".cm-table-source").count()).toBe(0);
 
   await page.keyboard.type("Green ");
   await eventually(async () => expect(rows(s.sink.read("Tables/Edit.md"))).toEqual([["Item", "Qty"], ["Apples", "3"], ["Green Pears", "12"]]));
@@ -125,4 +124,43 @@ s.it("pasting spreadsheet cells makes a table", async () => {
   });
 
   await eventually(async () => expect(rows(s.sink.read("Tables/Paste.md"))).toEqual([["Month", "Spend"], ["Jan", "100"], ["Feb", "120"]]));
+});
+
+s.it("wrapped cells stay in the grid through editing, Enter and Escape at the end of a note", async () => {
+  const long = "A long description of the work to do in the afternoon ".repeat(4).trim();
+  await s.sink.note("Tables/Wrapped.md", `# Work\n\n| Name | Description |\n| --- | --- |\n| **First** | ${long} |\n| Second | More |`);
+  const page = await s.browser.open("#/notes");
+  await openNote(page, "Tables/Wrapped.md");
+  const cell = page.locator(".cm-table td").nth(1);
+  await cell.waitFor({ timeout: 3000 });
+  const before = (await cell.boundingBox())!;
+  await cell.click();
+  const input = page.locator(".cm-table textarea");
+  expect(await input.inputValue()).toBe(long);
+  const after = (await cell.boundingBox())!;
+  expect(Math.abs(before.height - after.height)).toBeLessThan(3);
+  expect(Math.abs(before.width - after.width)).toBeLessThan(3);
+  expect(await page.locator(".cm-table td b").innerText()).toBe("First");
+  await page.keyboard.press("Enter");
+  expect(await input.inputValue()).toBe("More");
+  await page.keyboard.type(" | later");
+  await page.keyboard.press("Escape");
+  await page.locator(".cm-table textarea").waitFor({ state: "detached" });
+  expect(await page.locator(".cm-table td").last().innerText()).toBe("More | later");
+  await eventually(async () => expect(s.sink.read("Tables/Wrapped.md")).toContain("More \\| later"));
+});
+
+s.it("clearing an outer cell and filling a short row keep neighboring cells intact", async () => {
+  await s.sink.note("Tables/Short.md", "# Short\n\nA | B | C\n--- | --- | ---\nOne | Two\n\nAfter\n");
+  const page = await s.browser.open("#/notes");
+  await openNote(page, "Tables/Short.md");
+  const cells = page.locator(".cm-table td");
+  await cells.first().click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Backspace");
+  await cells.last().click();
+  await page.keyboard.type("Three");
+  await page.locator(".cm-line", { hasText: "After" }).click();
+  expect(await cells.allInnerTexts()).toEqual(["", "Two", "Three"]);
+  await eventually(async () => expect(rows(s.sink.read("Tables/Short.md"))).toEqual([["", "Two", "Three"]]));
 });

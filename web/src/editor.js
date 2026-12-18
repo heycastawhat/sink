@@ -21,9 +21,9 @@ import { tags as t } from '@lezer/highlight';
 import './editor.css';
 import { buzz } from './haptics.js';
 import { pasteHtmlImage } from './paste-image.js';
-import { cellSpans, inlineHtml, tableCells } from './util.js';
+import { inlineHtml, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
-import { nextCell, prevCell, tableEditing, tableEnter } from './table-edit.js';
+import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter } from './table-edit.js';
 
 const highlight = HighlightStyle.define([
   { tag: t.heading1, class: 'cm-h1' },
@@ -319,14 +319,18 @@ const pluginBlocks = StateField.define({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-/** A GFM table, drawn as a table while the cursor is elsewhere (Obsidian's live preview). Click it to edit. */
+/** Keep the browser's cell editor (including its selection and IME composition) alive across its own writes. */
 class TableWidget extends WidgetType {
-  constructor(source) {
+  constructor(source, active) {
     super();
     this.source = source;
+    this.active = active;
   }
   eq(other) {
-    return other.source === this.source;
+    return other.source === this.source && other.active === this.active;
+  }
+  updateDOM(wrap, view, old) {
+    return this.active && this.active === old.active && wrap.pendingSource === this.source;
   }
   toDOM(view) {
     const [head, delim, ...rows] = this.source.split('\n').filter((l) => l.trim());
@@ -336,32 +340,11 @@ class TableWidget extends WidgetType {
     const pad = (cells) => [...cells, ...Array(Math.max(0, width - cells.length)).fill('')].slice(0, width);
     const wrap = document.createElement('div');
     wrap.className = 'cm-table';
-    wrap.title = 'Click to edit';
+    if (!view.state.readOnly) wrap.title = 'Click to edit';
     wrap.innerHTML = `<table><thead><tr>${pad(tableCells(head)).map((c, i) => cell('th', c, i)).join('')}</tr></thead><tbody>${rows
       .map((r) => `<tr>${pad(tableCells(r)).map((c, i) => cell('td', c, i)).join('')}</tr>`)
       .join('')}</tbody></table>`;
-    // Clicking a cell opens the table's markdown with the caret in that cell (CodeMirror can't place it in a widget).
-    wrap.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      // The table is replaced by its source at once, so outer handlers would see a click on nothing.
-      e.stopPropagation();
-      const tr = e.target.closest('tr');
-      const body = tr?.parentElement?.tagName === 'TBODY';
-      const row = !tr ? 0 : body ? 2 + [...tr.parentElement.children].indexOf(tr) : 0;
-      // posAtDOM gives one edge of the widget; the Table node around it gives its first line.
-      const at = view.posAtDOM(wrap);
-      let node = syntaxTree(view.state).resolveInner(at, -1);
-      while (node && node.name !== 'Table') node = node.parent;
-      if (!node) node = syntaxTree(view.state).resolveInner(at, 1);
-      while (node && node.name !== 'Table') node = node.parent;
-      const start = view.state.doc.lineAt(node ? node.from : at);
-      const line = view.state.doc.line(Math.min(start.number + row, view.state.doc.lines));
-      const td = e.target.closest('td, th');
-      const span = cellSpans(line.text)[td ? td.cellIndex : 0];
-      const text = span ? line.text.slice(...span) : '';
-      view.dispatch({ selection: { anchor: line.from + (span ? span[0] + text.length - text.trimStart().length : 0) } });
-      view.focus();
-    });
+    if (!view.state.readOnly) bindTable(view, wrap, this.active, head, rows);
     return wrap;
   }
   ignoreEvent() {
@@ -384,8 +367,9 @@ function tablesDeco(state) {
       // So does one that starts after a list's bullet (`- | a | b |`): the widget would swallow the bullet as a cell.
       if (state.sliceDoc(from, node.from).trim()) return false;
       const to = state.doc.lineAt(node.to).to;
-      if (!sel.some((r) => r.to >= from && r.from <= to)) {
-        ranges.push(Decoration.replace({ widget: new TableWidget(state.sliceDoc(from, to)), block: true }).range(from, to));
+      const active = sel.some((r) => r.head >= from && r.head <= to) && state.field(activeCell);
+      if (active || !sel.some((r) => r.to >= from && r.from < to)) {
+        ranges.push(Decoration.replace({ widget: new TableWidget(state.sliceDoc(from, to), active), block: true }).range(from, to));
       } else {
         // Being edited: monospace, so the columns table-edit.js pads line up.
         for (let n = state.doc.lineAt(from).number; n <= state.doc.lineAt(to).number; n++) ranges.push(tableLine.range(state.doc.line(n).from));
@@ -1145,8 +1129,8 @@ export function createEditor(opts) {
         looseTask,
         titleFirst,
         pluginBlocks,
-        tables,
         tableEditing,
+        tables,
         noteEmbeds({ ...opts, embedCache }),
         autocompletion({ override: [completeLinks, completeCommands], icons: false, addToOptions: [{ render: commandIcon, position: 20 }] }),
         placeholderExt(opts.placeholder ?? (opts.readOnly ? '' : newNoteHint())),

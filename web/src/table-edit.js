@@ -1,10 +1,10 @@
 // Editing a GFM table's source (Obsidian's Advanced Tables): Tab and Enter move between cells and line the pipes up,
 // a toolbar over the table adds, removes and aligns rows and columns, and Enter after a `| header |` line or a paste
 // of spreadsheet cells starts a table.
-import { EditorSelection, StateField } from '@codemirror/state';
+import { EditorSelection, StateEffect, StateField } from '@codemirror/state';
 import { EditorView, showTooltip } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
-import { cellSpans, normalizeLineEndings } from './util.js';
+import { cellSpans, normalizeLineEndings, tableCells } from './util.js';
 
 const cellsOf = (text) => cellSpans(text).map(([a, b]) => text.slice(a, b).trim());
 
@@ -29,6 +29,98 @@ function inCode(state, pos) {
   return false;
 }
 
+// A click edits one cell inside the widget. Keyboard selections in the document can still edit the source.
+const editCell = StateEffect.define();
+export const activeCell = StateField.define({
+  create: () => null,
+  update(cell, tr) {
+    for (const effect of tr.effects) if (effect.is(editCell)) return effect.value;
+    return tr.selection ? null : cell;
+  },
+});
+
+/** Bind a rendered table to its Markdown. Only the active cell needs a native editing surface. */
+export function bindTable(view, wrap, active, head, rows) {
+  const table = wrap.querySelector('table');
+  const firstLine = () => {
+    const node = tableNode(view.state, view.posAtDOM(wrap));
+    return node && view.state.doc.lineAt(node.from);
+  };
+  wrap.addEventListener('mousedown', (e) => {
+    const td = e.target.closest('td, th');
+    if (!td || e.target.closest('textarea') || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const first = firstLine();
+    if (!first) return;
+    const row = td.parentElement.rowIndex, col = td.cellIndex;
+    const line = view.state.doc.line(first.number + (row ? row + 1 : 0));
+    const anchor = line.from + (cellSpans(line.text)[col]?.[0] ?? line.length);
+    view.dispatch({ selection: { anchor }, effects: editCell.of({ row, col, offset: 0 }) });
+  });
+  if (!active) return;
+
+  const { row, col, offset, select } = active;
+  const td = table.rows[row]?.cells[col];
+  if (!td) return;
+  const input = document.createElement('textarea');
+  input.setAttribute('aria-label', `Row ${row + 1}, column ${col + 1}`);
+  input.value = tableCells(row ? rows[row - 1] : head)[col] ?? '';
+  // Let normal table layout size the cell as the text wraps. The textarea fills that space.
+  const mirror = document.createElement('span');
+  mirror.textContent = input.value;
+  td.replaceChildren(mirror, input);
+  td.classList.add('cm-cell-edit');
+  queueMicrotask(() => {
+    if (!input.isConnected) return;
+    input.focus({ preventScroll: true });
+    if (select) input.select();
+    else input.setSelectionRange(Math.min(offset, input.value.length), Math.min(offset, input.value.length));
+    input.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+  input.addEventListener('input', () => {
+    const first = firstLine();
+    if (!first) return;
+    const line = view.state.doc.line(first.number + (row ? row + 1 : 0));
+    const spans = cellSpans(line.text);
+    const [a, b] = spans[col] ?? [line.length, line.length];
+    // Markdown rows cannot contain literal newlines or unescaped cell separators.
+    mirror.textContent = input.value;
+    const value = input.value.replace(/\n/g, ' ').replace(/(\\*)\|/g, (_, slashes) => slashes + (slashes.length % 2 ? '\\\\|' : '\\|'));
+    // Materialize missing cells in short rows. An empty first or last cell needs an outer pipe.
+    let prefix = '';
+    if (!spans[col]) prefix = (spans.at(-1)[1] === line.length ? '|' : '') + ' |'.repeat(col - spans.length);
+    else if (col === 0 && !line.text.slice(0, a).includes('|') && !value.trim()) prefix = '|';
+    const close = b === line.length && (!spans[col] || !value.trim());
+    const insert = prefix + ' ' + value + ' ' + (close ? '|' : '');
+    const from = line.from + a, to = line.from + b;
+    const end = view.state.doc.line(first.number + rows.length + 1).to;
+    wrap.pendingSource = view.state.sliceDoc(first.from, from) + insert + view.state.sliceDoc(to, end);
+    view.dispatch({ changes: { from, to, insert }, selection: { anchor: from + prefix.length + 1 }, effects: editCell.of(active), userEvent: 'input.type' });
+  });
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      input.blur();
+      view.focus();
+    } else if (e.key === 'Tab' || e.key === 'Enter') {
+      e.preventDefault();
+      if (e.key === 'Enter') tableEnter(view);
+      else (e.shiftKey ? prevCell : nextCell)(view);
+      if (!view.state.field(activeCell)) view.focus();
+    }
+  });
+  input.addEventListener('blur', () => {
+    queueMicrotask(() => {
+      if (!input.isConnected || view.state.field(activeCell) !== active) return;
+      const node = tableNode(view.state, view.state.selection.main.head);
+      if (node) view.dispatch({ selection: { anchor: Math.min(node.to + 1, view.state.doc.length) } });
+    });
+  });
+}
+
 /** The table at the caret as rows of cell text (the header first, no rule line), and where in it the caret is. */
 function current(state) {
   if (state.readOnly) return null;
@@ -46,6 +138,9 @@ function current(state) {
     const d = cellsOf(lines[1] ?? '')[c] ?? '';
     return /^:-*:$/.test(d) ? 'center' : /^-*:$/.test(d) ? 'right' : /^:/.test(d) ? 'left' : '';
   });
+  const table = { from: first.from, to: last.to, indent: first.text.match(/^\s*/)[0], rows, align };
+  const cell = state.field(activeCell);
+  if (cell && cell.row < rows.length && cell.col < width) return { ...table, ...cell };
   const line = state.doc.lineAt(pos);
   const i = line.number - first.number;
   const spans = cellSpans(line.text);
@@ -53,7 +148,7 @@ function current(state) {
   if (col < 0) col = spans.length - 1;
   const raw = line.text.slice(...spans[col]);
   const offset = i === 1 ? 0 : Math.max(0, pos - line.from - spans[col][0] - (raw.length - raw.trimStart().length));
-  return { from: first.from, to: last.to, indent: first.text.match(/^\s*/)[0], rows, align, row: Math.max(0, i - 1), col: Math.min(col, width - 1), offset };
+  return { ...table, row: Math.max(0, i - 1), col: Math.min(col, width - 1), offset };
 }
 
 /** The table as text with its columns padded to line up, and the caret's place (or its cell selected) in it. */
@@ -78,7 +173,8 @@ function render(t, select) {
 
 function write(view, t, select = false) {
   const { text, range } = render(t, select);
-  view.dispatch({ changes: { from: t.from, to: t.to, insert: text }, selection: range, scrollIntoView: true, userEvent: 'input' });
+  const effects = view.state.field(activeCell) ? editCell.of({ row: t.row, col: t.col, offset: t.offset, select }) : [];
+  view.dispatch({ changes: { from: t.from, to: t.to, insert: text }, selection: range, effects, scrollIntoView: true, userEvent: 'input' });
 }
 
 function removeTable(view, t) {
@@ -234,7 +330,7 @@ function toolbarDom(view) {
     b.addEventListener('mousedown', (e) => e.preventDefault());
     b.addEventListener('click', () => {
       run(view);
-      view.focus();
+      if (!view.state.field(activeCell)) view.focus();
     });
     dom.append(b);
   }
@@ -243,6 +339,7 @@ function toolbarDom(view) {
 
 function toolbarAt(state, old) {
   const node = !state.readOnly && tableNode(state, state.selection.main.head);
+  if (node && !state.field(activeCell) && state.selection.main.from === node.to) return null;
   if (!node) return null;
   const pos = state.doc.lineAt(node.from).from;
   // The same tooltip object keeps its DOM rather than being rebuilt on every keystroke.
@@ -255,4 +352,4 @@ const toolbar = StateField.define({
   provide: (f) => showTooltip.from(f),
 });
 
-export const tableEditing = [toolbar, tablePaste];
+export const tableEditing = [activeCell, toolbar, tablePaste];
