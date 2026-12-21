@@ -2,12 +2,12 @@ import { Hono } from "hono";
 import type { Auth } from "../auth";
 import type { Space } from "../users";
 import { localIso } from "../time";
-import { REMINDER, repeatRule } from "../todos";
+import { REMINDER, parseRule, repeatRule } from "../todos";
 
 type Row = { path: string; raw: string; text: string; due: string | null; remind_at: number | null; note_title: string; mtime: number };
 
 const FREQ = { day: "DAILY", week: "WEEKLY", month: "MONTHLY", year: "YEARLY" } as const;
-const DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+const DAYS = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
 // A todo with a reminder time has no length of its own; half an hour keeps it visible in a day view.
 const EVENT_LENGTH = "PT30M";
 
@@ -36,23 +36,17 @@ function fold(line: string) {
 
 /** A Tasks rule as an RRULE, or null for the ones that can't be written as one ("when done", the 31st of each month). */
 function rrule(raw: string, due: string): string | null {
-  const r = repeatRule(raw)?.toLowerCase().replace(/^every\s+/, "");
+  const r = parseRule(repeatRule(raw) ?? "");
   if (!r) return null;
-  const unit = /^(?:(\d+)\s+)?(day|week|month|year)s?$/.exec(r);
-  if (unit) {
-    // Tasks clamps to the month's last day; RRULE would skip short months.
-    if (unit[2]! in { month: 1, year: 1 } && Number(due.slice(8)) > 28) return null;
-    return `FREQ=${FREQ[unit[2] as keyof typeof FREQ]}${Number(unit[1]) > 1 ? `;INTERVAL=${unit[1]}` : ""}`;
+  const freq = `FREQ=${FREQ[r.unit]}${r.every > 1 ? `;INTERVAL=${r.every}` : ""}`;
+  if (r.weekdays) return `${freq};BYDAY=${r.weekdays.map((d) => DAYS[d]).join(",")}`;
+  if (r.monthDays) {
+    const byDay = r.monthDays[0]!.weekday !== undefined;
+    return `${freq};${byDay ? "BYDAY" : "BYMONTHDAY"}=${r.monthDays.map((d) => `${d.nth}${byDay ? DAYS[d.weekday!] : ""}`).join(",")}`;
   }
-  const days =
-    r === "weekday"
-      ? [1, 2, 3, 4, 5]
-      : r
-          .replace(/^week\s+on\s+/, "")
-          .split(/\s*(?:,|and)\s*/)
-          .map((w) => DAYS.indexOf(w));
-  if (days.includes(-1)) return null;
-  return `FREQ=WEEKLY;BYDAY=${days.map((d) => DAYS[d]!.slice(0, 2).toUpperCase()).join(",")}`;
+  // Tasks clamps to the month's last day; RRULE would skip short months.
+  if ((r.unit === "month" || r.unit === "year") && Number(due.slice(8)) > 28) return null;
+  return freq;
 }
 
 /** Open todos with a date or reminder as an iCalendar feed: all-day events, or timed ones (with an alarm) when they have a reminder time. */

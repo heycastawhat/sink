@@ -2730,6 +2730,11 @@ describe("calendar feed", () => {
     expect(rule("every week on Friday")).toBe("FREQ=WEEKLY;BYDAY=FR");
     expect(rule("every month")).toBe("FREQ=MONTHLY");
     expect(rule("every month", "2026-01-31")).toBeNull();
+    expect(rule("every 2 weeks on Monday")).toBe("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO");
+    expect(rule("every month on the 1st and 15th")).toBe("FREQ=MONTHLY;BYMONTHDAY=1,15");
+    expect(rule("every month on the last")).toBe("FREQ=MONTHLY;BYMONTHDAY=-1");
+    expect(rule("every 3 months on the last Friday")).toBe("FREQ=MONTHLY;INTERVAL=3;BYDAY=-1FR");
+    expect(rule("every month on the 1st when done")).toBeNull();
     expect(rule("every week when done")).toBeNull();
     expect(rule("every fortnight")).toBeNull();
   });

@@ -30,9 +30,10 @@ app, and an MCP server so AI assistants can read and write your notes.
 - **Web clipper:** New → Clip a web page, a bookmarklet from Settings, or Share → Sink on Android saves a page's article as a
   markdown note with its source address. Sink fetches public pages only, never anything on your own network.
 - **Todos:** every `- [ ]` in every note, in one list (dated first), with due dates and reminders (Obsidian Tasks syntax).
-  Recurring todos (`🔁 every week`) add their next copy when ticked; tick with Undo, tap to edit, reschedule in a tap.
-  Quick add reads dates off the end ("call mum tomorrow 6pm", "bins every tuesday"); priorities sort and show,
-  start dates (`🛫`) keep a todo out of the way until then, and the Todos tab counts what's overdue or due today.
+  Recurring todos (`🔁 every week`, `every month on the 1st`, `every 2 weeks on Friday`) add their next copy when
+  ticked; tick with Undo, tap to edit, reschedule in a tap. Quick add reads dates off the end ("call mum tomorrow
+  6pm", "bins every tuesday"); priorities sort and show, start dates (`🛫`) keep a todo out of the way until then, and
+  the Todos tab counts what's overdue or due today.
 - **Calendar feed:** Settings makes a private link that Google or Apple Calendar can subscribe to: open todos with a date
   or reminder show up as all-day or timed events (repeats included), and the link can't open anything else. Revoke it any time.
 - **Boards:** Excalidraw whiteboards, saved in the Obsidian Excalidraw plugin's format.

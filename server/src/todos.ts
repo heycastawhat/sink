@@ -249,11 +249,13 @@ export function parseQuick(input: string, today: string): { text: string; due?: 
       continue;
     }
     const e = !every && !due && TAIL_EVERY.exec(text);
-    // The first one is due today if the rule allows it ("every day", "every friday" on a Friday).
-    const first = e && nextDate(e[1]!, addDays(today, -1));
+    const rule = e && parseRule(e[1]!);
+    // The first one is due today if the rule allows it ("every day", "every friday" on a Friday), and otherwise on the
+    // soonest day it names: the interval ("every 2 weeks on friday") only counts from there.
+    const first = rule && (rule.weekdays || rule.monthDays ? nextByRule({ ...rule, every: 1 }, addDays(today, -1)) : today);
     if (e && first) {
       every = e[1]!.toLowerCase();
-      due = /^every\s+(?:\d+\s+)?(?:week|month|year)s?$/i.test(every) ? today : first;
+      due = first;
       text = text.slice(0, e.index);
       changed = true;
       continue;
@@ -298,39 +300,88 @@ function addMonths(d: string, n: number): string {
   return first.toISOString().slice(0, 10);
 }
 
+/** A parsed Tasks rule. A `monthDays` entry counts from the end of the month when negative: -1 is the last. */
+export type Rule = {
+  unit: "day" | "week" | "month" | "year";
+  every: number;
+  /** Weeks only, 0 = Sunday. */
+  weekdays?: number[];
+  /** Months only: days of the month, or with `weekday` the nth such day ("the 2nd Friday"). Never a mix. */
+  monthDays?: { nth: number; weekday?: number }[];
+};
+
+const LIST = /\s*(?:,|\band\b)\s*/;
+/** "friday", or the short forms people type ("fri", "tues"); -1 for anything else. */
+const weekdayIndex = (w: string) => (/^(?:mon|tues?|wed|thu(?:rs?)?|fri|sat|sun)$/.test(w) ? WEEKDAYS.findIndex((d) => d.startsWith(w.slice(0, 3))) : WEEKDAYS.indexOf(w));
+
 /**
- * The date after `from` for a Tasks rule ("every week", "every 3 days", "every weekday", "every Monday, Thursday",
- * "every week on Friday"), or null for rules we don't understand, which then just tick off without a next one.
+ * Reads a Tasks rule: "every week", "every 3 days", "every weekday", "every Monday, Thursday", "every 2 weeks on
+ * Friday", "every month on the 1st", "every 3 months on the last Friday". Null for ones we don't understand.
  */
-export function nextDate(rule: string, from: string): string | null {
-  if (!realDate(from)) return null;
+export function parseRule(rule: string): Rule | null {
   const r = rule.toLowerCase().replace(/^every\s+/, "").trim();
-  const unit = /^(?:(\d+)\s+)?(day|week|month|year)s?$/.exec(r);
-  if (unit) {
-    const n = Number(unit[1] ?? 1);
-    // A rule no calendar reaches ("every 99999999 days") isn't one: no next date, rather than an invalid one.
-    if (n < 1 || n > 10_000) return null;
-    const next = unit[2] === "day" || unit[2] === "week"
-      ? addDays(from, unit[2] === "day" ? n : 7 * n)
-      : addMonths(from, unit[2] === "month" ? n : 12 * n);
-    return realDate(next) ? next : null;
+  const m = /^(?:(\d+)\s+)?(day|week|month|year)s?(?:\s+on\s+(?:the\s+)?(.+))?$/.exec(r);
+  const every = Number(m?.[1] ?? 1);
+  // A rule no calendar reaches ("every 99999999 days") isn't one: no next date, rather than an invalid one.
+  if (every < 1 || every > 10_000) return null;
+  const unit = m ? (m[2] as Rule["unit"]) : "week";
+  if (m && !m[3]) return { unit, every };
+  if (unit === "week") {
+    const on = m ? m[3]! : r;
+    const weekdays = /^weekdays?$/.test(on) ? [1, 2, 3, 4, 5] : on.split(LIST).map(weekdayIndex);
+    return weekdays.includes(-1) ? null : { unit, every, weekdays };
   }
-  const days =
-    r === "weekday"
-      ? [1, 2, 3, 4, 5]
-      : /^(?:week\s+on\s+)?[a-z]+(?:\s*(?:,|and)\s*[a-z]+)*$/.test(r)
-        ? r
-            .replace(/^week\s+on\s+/, "")
-            .split(/\s*(?:,|and)\s*/)
-            .map((w) => WEEKDAYS.indexOf(w))
-        : [];
-  if (!days.length || days.includes(-1)) return null;
-  for (let n = 1; n <= 7; n++) {
-    const next = addDays(from, n);
-    if (!realDate(next)) return null;
-    if (days.includes(new Date(`${next}T00:00:00Z`).getUTCDay())) return next;
+  if (unit !== "month") return null;
+  const monthDays: { nth: number; weekday?: number }[] = [];
+  for (const part of m![3]!.split(LIST)) {
+    const p = /^(?:the\s+)?(?:(\d{1,2})(?:st|nd|rd|th))?\s*(last)?(?:\s+([a-z]+))?$/.exec(part);
+    if (!p || (!p[1] && !p[2])) return null;
+    const nth = Number(p[1] ?? 1) * (p[2] ? -1 : 1);
+    const weekday = p[3] ? weekdayIndex(p[3]) : undefined;
+    if (weekday === -1 || !nth || Math.abs(nth) > (weekday === undefined ? 31 : 5)) return null;
+    monthDays.push({ nth, weekday });
   }
-  return null;
+  // "The 1st and the last Friday" could mean two things, and an RRULE can't say either.
+  if (monthDays.some((d) => (d.weekday === undefined) !== (monthDays[0]!.weekday === undefined))) return null;
+  return { unit, every, monthDays };
+}
+
+/** The date after `from` for a Tasks rule, or null for rules we don't understand, which then just tick off without a next one. */
+export function nextDate(rule: string, from: string): string | null {
+  const r = parseRule(rule);
+  return r && nextByRule(r, from);
+}
+
+function nextByRule({ unit, every, weekdays, monthDays }: Rule, from: string): string | null {
+  if (!realDate(from)) return null;
+  const real = (d: string) => (realDate(d) ? d : null);
+  if (weekdays) {
+    // The rest of this week (from Monday, as RRULE counts them), then the week the interval lands on.
+    const today = dayNumber(from);
+    const monday = today - ((new Date(today * DAY_MS).getUTCDay() + 6) % 7);
+    for (const week of [monday, monday + 7 * every]) {
+      for (let i = 0; i < 7; i++) if (week + i > today && weekdays.includes((i + 1) % 7)) return real(fromDayNumber(week + i));
+    }
+    return null;
+  }
+  if (monthDays) {
+    // A month without the day (the 31st, a 5th Friday) is skipped, as Tasks does. Some never have it: every 12 months
+    // from February on the 30th, so stop looking after a while.
+    for (let i = 0, month = `${from.slice(0, 7)}-01`; i < 50 && realDate(month); i++, month = addMonths(month, every)) {
+      const first = dayNumber(month);
+      const length = dayNumber(addMonths(month, 1)) - first;
+      const days = monthDays
+        .map(({ nth, weekday }) => {
+          const all = Array.from({ length }, (_, d) => first + d).filter((d) => weekday === undefined || new Date(d * DAY_MS).getUTCDay() === weekday);
+          return all.at(nth > 0 ? nth - 1 : nth);
+        })
+        .filter((d) => d !== undefined && d > dayNumber(from)) as number[];
+      if (days.length) return real(fromDayNumber(Math.min(...days)));
+    }
+    return null;
+  }
+  if (unit === "day" || unit === "week") return real(addDays(from, unit === "day" ? every : 7 * every));
+  return real(addMonths(from, unit === "month" ? every : 12 * every));
 }
 
 /** The Tasks rule on a task line ("every week"), if it has one. */
