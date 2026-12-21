@@ -78,10 +78,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -421,14 +418,10 @@ fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: Stri
                                 )
                             }
                         }
-                        // Swipe a card one way to pin it, the other to archive it. Pinned and other cards share keys
-                        // (a note is only ever in one), so a pinned card slides between the sections.
+                        // Card actions are deliberately behind long-press. Scrolling the grid must never pin or archive.
                         val card: @Composable (NoteMeta, Modifier) -> Unit = { n, modifier ->
-                            // A PDF has no pin; its long-press menu still moves or deletes it.
                             if (n.isPdf) NoteCard(n, onOpen, onCardMenu, vm::cardImage, modifier, vm::pdfThumbnail)
-                            else SwipeCard(n, onPin = { togglePin(n) }, onArchive = { archive(n) }, modifier) {
-                                NoteCard(n, onOpen, onCardMenu, vm::cardImage)
-                            }
+                            else NoteCard(n, onOpen, onCardMenu, vm::cardImage, modifier)
                         }
                         if (pinned.isNotEmpty()) {
                             item(key = "pinned-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Pinned", Modifier.padding(start = 6.dp, top = 8.dp)) }
@@ -702,51 +695,6 @@ private fun NoteCard(
             }
         }
     }
-}
-
-/**
- * Swipe right to pin or unpin, left to archive (or unarchive, in Archive/). Only on the grid: the Recent row scrolls
- * sideways, so a swipe there would fight it. The threshold is deliberately high because a vertical grid scroll can
- * contain a little horizontal drift. Long-press actions remain available for users who do not want swipe gestures.
- */
-@Composable
-private fun SwipeCard(n: NoteMeta, onPin: () -> Unit, onArchive: suspend () -> Unit, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    val state = rememberSwipeToDismissBoxState(positionalThreshold = { it * 0.72f })
-    val scope = rememberCoroutineScope()
-    val haptics = rememberHaptics()
-    LaunchedEffect(state.targetValue) {
-        if (state.targetValue != SwipeToDismissBoxValue.Settled) haptics.threshold()
-    }
-    val shape = RoundedCornerShape(16.dp)
-    SwipeToDismissBox(
-        modifier = modifier.clip(shape),
-        state = state,
-        onDismiss = { value ->
-            // Pinned, the card moves sections with the same key, so its state stays: slide it back at once. Archived,
-            // it stays swiped away until the move is done; then it's gone from the list, or comes back if that failed.
-            scope.launch {
-                if (value == SwipeToDismissBoxValue.StartToEnd) onPin() else onArchive()
-                state.reset()
-            }
-        },
-        backgroundContent = {
-            // Only while swiping: otherwise it would show in the card's place as the card grows into its note.
-            if (state.dismissDirection != SwipeToDismissBoxValue.Settled) {
-                val pin = state.dismissDirection == SwipeToDismissBoxValue.StartToEnd
-                val archived = n.path.startsWith("Archive/", ignoreCase = true)
-                val (bg, fg) = if (pin) MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-                    else MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
-                Row(
-                    Modifier.fillMaxSize().background(bg, shape).padding(horizontal = 20.dp),
-                    horizontalArrangement = if (pin) Arrangement.Start else Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (pin) Icon(if (n.pinned) Icons.Outlined.PushPin else Icons.Filled.PushPin, if (n.pinned) "Unpin" else "Pin", tint = fg)
-                    else Icon(if (archived) Icons.Outlined.Unarchive else Icons.Outlined.Archive, if (archived) "Unarchive" else "Archive", tint = fg)
-                }
-            }
-        },
-    ) { content() }
 }
 
 /** Card columns: as many as fit at 220dp or wider, but always at least two, Keep-style. */
