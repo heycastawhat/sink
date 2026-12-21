@@ -114,6 +114,12 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.res.stringResource
+import nz.joshp.sink.R
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -164,6 +170,7 @@ fun noteTint(color: String?, base: Color = MaterialTheme.colorScheme.surfaceCont
 @Composable
 fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: String) -> Unit, onSettings: () -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val queuedEdits by vm.queuedEdits.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.refresh() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -341,6 +348,23 @@ fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: Stri
                     }
                 },
             )
+            if (queuedEdits > 0) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.secondaryContainer)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.CloudOff, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        stringResource(R.string.sync_waiting_home, queuedEdits, stringResource(if (queuedEdits == 1) R.string.sync_edit else R.string.sync_edits)),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
             if (inside) FolderCrumbs(state.folder, onOpen = vm::setFolder, modifier = Modifier.padding(start = 14.dp, end = 16.dp, bottom = 8.dp))
 
             PullToRefreshBox(isRefreshing = state.refreshing, onRefresh = { vm.refresh(pull = true) }, modifier = Modifier.fillMaxSize()) {
@@ -375,14 +399,14 @@ fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: Stri
                     ) {
                         // Folders sit as chips in a row; with none yet, home still offers "New folder".
                         if (!searching && (subfolders.isNotEmpty() || !inside)) {
-                            item(key = "folders-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Folders", Modifier.animateItem().padding(start = 6.dp, top = 8.dp)) }
+                            item(key = "folders-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Folders", Modifier.padding(start = 6.dp, top = 8.dp)) }
                             item(key = "folders", span = StaggeredGridItemSpan.FullLine) {
                                 FolderChips(subfolders, { countIn(all, it) }, onOpen = { haptics.tick(); vm.setFolder(it) }, onNew = { haptics.tick(); naming = true })
                             }
                         }
                         if (showRecent) {
                             if (hideFoldered) {
-                                item(key = "recent-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Recent in folders", Modifier.animateItem().padding(start = 6.dp, top = 8.dp)) }
+                                item(key = "recent-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Recent in folders", Modifier.padding(start = 6.dp, top = 8.dp)) }
                                 item(key = "recent", span = StaggeredGridItemSpan.FullLine) { RecentFiledRow(recent, onOpen) }
                             } else item(key = "recent", span = StaggeredGridItemSpan.FullLine) {
                                 RecentStrip(recent, recentShut, onToggle = { recentShut = !recentShut }, onOpen = onOpen)
@@ -407,15 +431,15 @@ fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: Stri
                             }
                         }
                         if (pinned.isNotEmpty()) {
-                            item(key = "pinned-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Pinned", Modifier.animateItem().padding(start = 6.dp, top = 8.dp)) }
-                            items(pinned, key = { it.path }) { card(it, Modifier.animateItem()) }
+                            item(key = "pinned-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Pinned", Modifier.padding(start = 6.dp, top = 8.dp)) }
+                            items(pinned, key = { it.path }) { card(it, Modifier) }
                         }
                         if (pinned.isNotEmpty() && others.isNotEmpty()) {
-                            item(key = "others-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Others", Modifier.animateItem().padding(start = 6.dp, top = 8.dp)) }
+                            item(key = "others-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Others", Modifier.padding(start = 6.dp, top = 8.dp)) }
                         } else if (unfiledHome && others.isNotEmpty() && (subfolders.isNotEmpty() || showRecent)) {
-                            item(key = "unfiled-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Unfiled", Modifier.animateItem().padding(start = 6.dp, top = 8.dp)) }
+                            item(key = "unfiled-head", span = StaggeredGridItemSpan.FullLine) { SectionLabel("Unfiled", Modifier.padding(start = 6.dp, top = 8.dp)) }
                         }
-                        items(others, key = { it.path }) { card(it, Modifier.animateItem()) }
+                        items(others, key = { it.path }) { card(it, Modifier) }
                     }
                 }
                 // Cards slide under the title rather than butting into it.
@@ -615,6 +639,14 @@ private fun NoteCard(
             .clip(RoundedCornerShape(16.dp))
             .background(noteTint(n.color))
             .border(1.dp, outline, RoundedCornerShape(16.dp))
+            .semantics {
+                role = Role.Button
+                contentDescription = buildString {
+                    append(n.title.ifBlank { n.fileName })
+                    if (n.pinned) append(", pinned")
+                    if (n.folder.isNotEmpty()) append(", folder ${n.folder}")
+                }
+            }
             .combinedClickable(interactionSource = press, indication = LocalIndication.current, onLongClickLabel = "Note actions", onLongClick = { onLongPress(n) }) {
                 morph?.tapped = key
                 onOpen(n.path)
@@ -623,13 +655,15 @@ private fun NoteCard(
         // The note's first image across the top, as Keep does; nothing until (unless) it loads.
         if (n.image != null && n.snippet == null) {
             val image by produceState<ImageBitmap?>(null, n.image) { value = loadImage(n.image) }
-            image?.let { Image(it, null, Modifier.fillMaxWidth().heightIn(max = 200.dp), contentScale = ContentScale.Crop) }
+            Box(Modifier.fillMaxWidth().height(200.dp)) {
+                image?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+            }
         }
         // A PDF shows the top of its first page rather than its text; a search shows where it matched instead.
         if (loadPdfPage != null && n.snippet == null) {
             val page by produceState<ImageBitmap?>(null, n.path, n.mtime) { value = loadPdfPage(n) }
-            page?.let {
-                Image(it, null, Modifier.fillMaxWidth().heightIn(max = 200.dp).background(Color.White), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
+            Box(Modifier.fillMaxWidth().height(200.dp).background(Color.White)) {
+                page?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter) }
             }
         }
         Column(
@@ -672,12 +706,12 @@ private fun NoteCard(
 
 /**
  * Swipe right to pin or unpin, left to archive (or unarchive, in Archive/). Only on the grid: the Recent row scrolls
- * sideways, so a swipe there would fight it. The threshold is 40% of the card, so a sideways nudge while scrolling
- * springs back rather than acting.
+ * sideways, so a swipe there would fight it. The threshold is deliberately high because a vertical grid scroll can
+ * contain a little horizontal drift. Long-press actions remain available for users who do not want swipe gestures.
  */
 @Composable
 private fun SwipeCard(n: NoteMeta, onPin: () -> Unit, onArchive: suspend () -> Unit, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    val state = rememberSwipeToDismissBoxState(positionalThreshold = { it * 0.4f })
+    val state = rememberSwipeToDismissBoxState(positionalThreshold = { it * 0.72f })
     val scope = rememberCoroutineScope()
     val haptics = rememberHaptics()
     LaunchedEffect(state.targetValue) {

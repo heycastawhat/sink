@@ -98,6 +98,8 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
     val todoBadge: StateFlow<Int> = _todoBadge.asStateFlow()
     val loggedOut = MutableStateFlow(false)
     val trashed = MutableStateFlow<TrashedNote?>(null)
+    private val _queuedEdits = MutableStateFlow(store.pendingCount())
+    val queuedEdits: StateFlow<Int> = _queuedEdits.asStateFlow()
 
     private var searchJob: Job? = null
 
@@ -153,6 +155,14 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
     init {
         store.list()?.let { cached -> _state.update { it.copy(notes = cached.notes, files = cached.files, folders = cached.folders, loaded = true) } }
         refresh()
+        // A note screen can enqueue an edit independently of this view model. Polling the tiny pending directory
+        // keeps the home screen honest after a background save without coupling the editor to the list screen.
+        viewModelScope.launch {
+            while (true) {
+                _queuedEdits.value = store.pendingCount()
+                delay(2_000)
+            }
+        }
     }
 
     suspend fun api(): Api? = sinkApp.settings.session.first()?.let(::Api)

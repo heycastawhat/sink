@@ -487,6 +487,9 @@ class NoteStore(context: Context) {
     fun allPending(): List<PendingEdit> =
         pendingDir.listFiles().orEmpty().mapNotNull { f -> runCatching { json.decodeFromString<PendingEdit>(f.readText()) }.getOrNull() }
 
+    /** Number of edits waiting for a network connection or conflict resolution. */
+    fun pendingCount(): Int = pendingDir.listFiles().orEmpty().count { it.isFile && !it.name.endsWith(".tmp") }
+
     private val createdDir = File(dir, "created").apply { mkdirs() }
 
     /** A new note's draft [key] became [path] (saved by the sync worker), so its screen can carry on in that file. */

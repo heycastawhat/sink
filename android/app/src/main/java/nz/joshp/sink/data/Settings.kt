@@ -15,6 +15,7 @@ private val Context.dataStore by preferencesDataStore("settings")
 data class Session(val serverUrl: String, val token: String)
 
 class Settings(private val context: Context) {
+    private val tokenStore = TokenStore(context)
     private object Keys {
         val server = stringPreferencesKey("server_url")
         val token = stringPreferencesKey("token")
@@ -29,7 +30,9 @@ class Settings(private val context: Context) {
 
     val session: Flow<Session?> = context.dataStore.data.map { p ->
         val server = p[Keys.server]
-        val token = p[Keys.token]
+        // Read the legacy preference once as a migration fallback. New writes never put tokens in DataStore.
+        val token = runCatching { tokenStore.get() }.getOrNull()
+            ?: p[Keys.token]?.also { runCatching { tokenStore.put(it) } }
         if (server != null && token != null) Session(server, token) else null
     }
 
@@ -47,9 +50,10 @@ class Settings(private val context: Context) {
     suspend fun session(): Session? = session.first()
 
     suspend fun saveSession(serverUrl: String, token: String) {
+        tokenStore.put(token)
         context.dataStore.edit {
             it[Keys.server] = serverUrl
-            it[Keys.token] = token
+            it.remove(Keys.token)
         }
     }
 
@@ -75,6 +79,7 @@ class Settings(private val context: Context) {
     }
 
     suspend fun clearToken() {
+        tokenStore.clear()
         context.dataStore.edit { it.remove(Keys.token) }
     }
 

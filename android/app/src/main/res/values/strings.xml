@@ -6,4 +6,9 @@
     <string name="widget_note">Take a note</string>
     <string name="widget_todo">Add todo</string>
     <string name="widget_description">Start a note or add a todo in one tap</string>
+    <string name="sync_all_synced">All edits are synced</string>
+    <string name="sync_waiting">%1$d %2$s waiting for a connection</string>
+    <string name="sync_edit">edit</string>
+    <string name="sync_edits">edits</string>
+    <string name="sync_waiting_home">%1$d %2$s waiting to sync</string>
 </resources>

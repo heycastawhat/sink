@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.FolderOff
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Palette
@@ -54,6 +55,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +64,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
+import nz.joshp.sink.R
 import kotlinx.coroutines.launch
 import nz.joshp.sink.BuildConfig
 import nz.joshp.sink.data.Settings
@@ -81,6 +85,7 @@ fun SettingsScreen(
     val dynamicColor by settings.dynamicColor.collectAsState(initial = false)
     val hideFoldered by settings.hideFoldered.collectAsState(initial = false)
     val themeMode by settings.themeMode.collectAsState(initial = "auto")
+    val queuedEdits by vm.queuedEdits.collectAsStateWithLifecycle()
     var checking by remember { mutableStateOf(false) }
 
     Column(
@@ -120,6 +125,19 @@ fun SettingsScreen(
             }
 
             Card("Notes") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconBadge(Icons.Outlined.CloudOff)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Sync queue", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            if (queuedEdits == 0) stringResource(R.string.sync_all_synced)
+                            else stringResource(R.string.sync_waiting, queuedEdits, stringResource(if (queuedEdits == 1) R.string.sync_edit else R.string.sync_edits)),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (queuedEdits == 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
                 ToggleRow(
                     Icons.Outlined.FolderOff,
                     "Keep filed notes in their folders",

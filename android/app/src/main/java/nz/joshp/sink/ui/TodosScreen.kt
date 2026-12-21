@@ -72,6 +72,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
@@ -369,7 +371,15 @@ private fun TodoRow(t: Todo, today: String, actions: TodoActions, modifier: Modi
             ticked = done
         }
     }
-    Column(modifier) {
+    Column(
+        modifier.semantics {
+            contentDescription = buildString {
+                append(t.text.ifEmpty { "Empty task" })
+                if (done) append(", completed") else append(", open")
+                t.due?.let { append(", due $it") }
+            }
+        },
+    ) {
         Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 2.dp, bottom = 6.dp), verticalAlignment = Alignment.Top) {
             Checkbox(
                 checked = ticked,
