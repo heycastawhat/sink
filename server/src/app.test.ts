@@ -729,6 +729,26 @@ describe("notes", () => {
   const file = (rel: string) => join(setup.vaultDir, rel);
   const q = (path: string) => `/api/notes/file?path=${encodeURIComponent(path)}`;
 
+  test("a new note sent again after a lost reply is made once, and never loses newer typing", async () => {
+    const token = await login();
+    const create = async (content: string) => {
+      const res = await send(token, "POST", "/api/notes", { title: "Plan", content, client_id: "draft-1" });
+      expect(res.status).toBe(201);
+      return (await res.json()) as any;
+    };
+    const first = await create("one");
+    expect(await create("one")).toEqual(first);
+    // More typed before the retry: the reply holds what's in the note, to save over.
+    expect(await create("one two")).toMatchObject({ path: "Plan.md", hash: first.hash, content: "one" });
+    // Changed elsewhere since: that text stays, and this goes beside it, once.
+    await send(token, "PUT", q("Plan.md"), { content: "theirs", base_hash: first.hash });
+    expect((await create("one two")).path).toBe("Plan 1.md");
+    expect((await create("one two")).path).toBe("Plan 1.md");
+    expect(await create("one")).toEqual(first);
+    expect(readFileSync(file("Plan.md"), "utf8")).toBe("theirs");
+    expect(existsSync(file("Plan 2.md"))).toBe(false);
+  });
+
   test("an assistant can't turn an uploaded file into a public note by renaming it", async () => {
     const owner = await login();
     const mcp = setup.auth.issueToken("assistant", "abc123", "mcp");
@@ -2055,7 +2075,7 @@ describe("todos", () => {
     const path = join(mkdtempSync(join(tmpdir(), "sink-migrate-")), "sink.db");
     const old = new Database(path, { create: true, strict: true });
     // The database as it was before this migration, with a note already indexed.
-    const last = migrations.length - 1;
+    const last = migrations.findLastIndex((m) => /UPDATE notes SET mtime = 0/.test(m));
     for (const m of migrations.slice(0, last)) old.exec(m);
     old.exec(`PRAGMA user_version = ${last}`);
     old.exec("INSERT INTO notes (path, title, tags, body, hash, size, mtime, indexed_at) VALUES ('Plan.md', 'Plan', '[]', '', 'h', 1, 12345, 1)");

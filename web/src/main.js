@@ -61,6 +61,8 @@ const storage = {
 };
 
 const VIEWS = [
+  // Inbox is a normal vault folder, promoted here so captured notes have one obvious home.
+  { id: 'inbox', label: 'Inbox', icon: 'inbox', hash: '#/notes/Inbox' },
   { id: 'notes', label: 'Notes', icon: 'sticky_note_2', hash: '#/notes' },
   { id: 'todos', label: 'Todos', icon: 'checklist', hash: '#/todos' },
   // Keep's Archive is a folder; the newer layouts list it with the views, as Keep does.
@@ -214,7 +216,7 @@ async function showApp() {
   $('offline').hidden = true;
   $('login').hidden = true;
   $('app').hidden = false;
-  notes.loadNotes().catch(() => {});
+  await notes.loadNotes();
   notes.loadTodoBadge();
   notes.listenForChanges();
   // Before the first note opens, so its diagrams and commands are there.
@@ -232,6 +234,7 @@ async function showApp() {
   sessionStorage.removeItem(AFTER_SIGN_IN);
   if (after) history.replaceState(null, '', after);
   applyRoute();
+  notes.replayOutbox().catch(() => {});
   syncReminders().catch(() => {});
   startLayout();
 }
@@ -330,9 +333,18 @@ window.addEventListener('hashchange', applyRoute);
 /** Sidebar, tab bar, page title and which sections show, for the current route. */
 function renderChrome() {
   const archive = state.view === 'notes' && /^archive$/i.test(state.folder);
-  const on = (v) => (v.id === 'archive' ? archive : v.id === 'notes' ? state.view === 'notes' && !archive : state.view === v.id);
+  const inbox = state.view === 'notes' && /^inbox$/i.test(state.folder);
+  const inboxCount = notes.allNotes().filter((n) => /^Inbox\//i.test(n.path)).length;
+  const on = (v) =>
+    v.id === 'archive'
+      ? archive
+      : v.id === 'inbox'
+        ? inbox
+        : v.id === 'notes'
+          ? state.view === 'notes' && !archive && !inbox
+          : state.view === v.id;
   $('nav-views').innerHTML = VIEWS.map(
-    (v) => `<a class="nav-item${on(v) ? ' active' : ''}${v.desk ? ' desk-only' : ''}" href="${v.hash}" title="${v.label}">${ic(v.icon)}<span>${v.label}</span></a>`,
+    (v) => `<a class="nav-item${on(v) ? ' active' : ''}${v.desk ? ' desk-only' : ''}" href="${v.hash}" title="${v.label}">${ic(v.icon)}<span>${v.label}</span>${v.id === 'inbox' && inboxCount ? `<b class="count">${inboxCount}</b>` : ''}</a>`,
   ).join('');
   for (const a of document.querySelectorAll('.nav-foot [data-route]')) a.classList.toggle('active', a.dataset.route === state.view);
   // The phone tab bar has no Trash tab; it's reached from Settings.
@@ -357,6 +369,40 @@ function renderChrome() {
   if (state.view === 'notes') notes.notesRendered();
   if (state.view === 'todos') notes.todosRendered();
 }
+
+// The Inbox badge depends on the latest vault listing, so refresh it after scans and live changes.
+document.addEventListener('sink:notes', () => {
+  renderChrome();
+  renderConflictCenter();
+});
+
+function setSyncStatus(state, label) {
+  const pending = notes.outboxCount();
+  if (state === 'online' && pending) {
+    state = 'pending';
+    label = `${pending} change${pending === 1 ? '' : 's'} waiting`;
+  }
+  const badge = $('sync-status');
+  if (badge) {
+    badge.dataset.state = state;
+    badge.textContent = label;
+  }
+  const detail = $('sync-center-status');
+  if (detail) detail.textContent = label;
+}
+
+document.addEventListener('sink:sync', (e) => setSyncStatus(e.detail.state, e.detail.label));
+document.addEventListener('sink:outbox', (e) => {
+  const count = e.detail.count ?? 0;
+  if (count) setSyncStatus('pending', `${count} change${count === 1 ? '' : 's'} waiting`);
+  else if (navigator.onLine) setSyncStatus('online', 'Synced');
+});
+window.addEventListener('online', () => {
+  setSyncStatus('reconnecting', 'Reconnecting…');
+  notes.replayOutbox().catch(() => {});
+});
+window.addEventListener('offline', () => setSyncStatus('offline', 'Offline, changes will sync when reconnected'));
+setSyncStatus(navigator.onLine ? 'online' : 'offline', navigator.onLine ? 'Ready to sync' : 'Offline, changes will sync when reconnected');
 
 // ---------- search ----------
 
@@ -496,6 +542,15 @@ async function renderSettings() {
   </div>
 </section>
 
+<section class="setting-card" id="sync-center">
+  <h2>Sync and conflicts</h2>
+  <div class="setting-row">
+    <div class="grow"><div class="setting-title">This browser</div><div id="sync-center-status" class="muted small">Checking connection…</div></div>
+    <m3e-button id="sync-retry" variant="tonal" size="small">Refresh</m3e-button>
+  </div>
+  <div id="conflict-list"></div>
+</section>
+
 <section class="setting-card">
   <h2>Public page</h2>
   <p class="muted small">Notes you choose (Share → Show on my public page) are listed here for anyone to read. Nothing else is.</p>
@@ -610,6 +665,7 @@ async function renderSettings() {
   renderTokens();
   renderPeople();
   renderPublic();
+  renderConflictCenter();
   pushSubscription().then((push) => {
     if (!push) return;
     $('reminders-row').hidden = false;
@@ -625,6 +681,94 @@ async function renderSettings() {
       .join('');
   } catch (err) {
     $('server-info').textContent = err.message;
+  }
+}
+
+function renderConflictCenter() {
+  const list = $('conflict-list');
+  if (!list) return;
+  const conflicts = notes.conflictNotes();
+  const drafts = notes.unsavedDrafts();
+  const newDrafts = notes.newDrafts();
+  const items = [
+    ...drafts.map((d) => ({ kind: 'draft', path: d.path, title: d.path, at: d.at, sub: 'Unsaved browser draft' })),
+    ...newDrafts.map((d) => ({ kind: 'new-draft', path: d.id, title: 'New note draft', at: d.at, sub: d.folder || 'Notes', folder: d.folder })),
+    ...conflicts.map((n) => ({ kind: 'conflict', path: n.path, title: n.title || n.path, at: n.mtime, sub: n.path })),
+  ];
+  list.innerHTML = items.length
+    ? `<h3 class="token-group">Needs review<span>${items.length}</span></h3>` +
+      items
+        .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
+        .map(
+          (n) => `<div class="token-row">
+  <span class="token-icon">${ic(n.kind === 'draft' ? 'cloud_off' : 'difference')}</span>
+  <div class="grow"><div>${esc(n.title)}</div><div class="muted small">${esc(n.sub)}</div></div>
+  <m3e-button variant="text" size="small" data-review-path="${esc(n.path)}" data-review-kind="${n.kind}"${n.folder != null ? ` data-review-folder="${esc(n.folder)}"` : ''}>${n.kind === 'new-draft' ? 'Open' : 'Review'}</m3e-button>
+</div>`,
+        )
+        .join('')
+    : '<p class="muted small">No unsaved drafts or conflict copies.</p>';
+}
+
+async function reviewSyncItem(path, kind) {
+  const draft = kind === 'draft' ? notes.unsavedDrafts().find((d) => d.path === path) : null;
+  const originalPath = kind === 'draft' ? path : path.replace(/ \(conflict [^)]+\)(\.md)$/i, '$1');
+  try {
+    const [current, mineNote] = await Promise.all([api.note(originalPath).catch(() => null), kind === 'conflict' ? api.note(path) : null]);
+    const mine = draft?.text ?? mineNote?.content ?? '';
+    const baseHash = draft?.base ?? current?.hash;
+    if (!baseHash && !current) return toast('The original note is no longer available. Open the conflict copy from Notes.');
+    const dialog = document.createElement('dialog');
+    dialog.className = 'sink-dialog merge-dialog';
+    dialog.innerHTML = `<div class="sink-dialog-body">
+  <h2>Review changes</h2>
+  <p class="muted small">Compare the version on the server with the version saved in this browser. Edit the merged result, then save it to the original note.</p>
+  <div class="merge-grid">
+    <label>Current on server<textarea id="merge-current" readonly></textarea></label>
+    <label>Your version<textarea id="merge-mine" readonly></textarea></label>
+  </div>
+  <label class="merge-result-label">Merged result<textarea id="merge-result"></textarea></label>
+  <div class="dialog-actions">
+    <m3e-button variant="text" data-merge-cancel>Cancel</m3e-button>
+    <span class="spacer"></span>
+    <m3e-button variant="text" data-merge-current>Keep current</m3e-button>
+    <m3e-button variant="tonal" data-merge-mine>Keep mine</m3e-button>
+    <m3e-button variant="filled" data-merge-save>Save merged</m3e-button>
+  </div>
+</div>`;
+    $('theme').append(dialog);
+    dialog.querySelector('#merge-current').value = current?.content ?? '';
+    dialog.querySelector('#merge-mine').value = mine;
+    dialog.querySelector('#merge-result').value = current?.content ?? mine;
+    const close = () => {
+      dialog.close();
+      dialog.remove();
+    };
+    dialog.querySelector('[data-merge-cancel]').onclick = close;
+    dialog.querySelector('[data-merge-current]').onclick = () => {
+      if (kind === 'draft') notes.clearUnsavedDraft(path);
+      close();
+      renderConflictCenter();
+      toast('Kept the current version');
+    };
+    const save = async (text) => {
+      if (!baseHash) return toast('The original note changed or was deleted. Refresh and review it again.');
+      try {
+        await api.saveNote(originalPath, text, baseHash);
+        if (kind === 'draft') notes.clearUnsavedDraft(path);
+        await notes.loadNotes();
+        close();
+        toast('Saved review changes');
+      } catch (err) {
+        toast(err.status === 409 ? 'The original changed again. Refresh and review it again.' : err.message);
+      }
+    };
+    dialog.querySelector('[data-merge-mine]').onclick = () => save(mine);
+    dialog.querySelector('[data-merge-save]').onclick = () => save(dialog.querySelector('#merge-result').value);
+    dialog.addEventListener('cancel', close);
+    dialog.showModal();
+  } catch (err) {
+    toast(`Couldn’t open review: ${err.message}`);
   }
 }
 
@@ -867,6 +1011,15 @@ $('settings').addEventListener('click', async (e) => {
     await api.disallowPerson(disallow.dataset.disallow).catch((err) => toast(err.message));
     return renderPeople();
   }
+  const conflict = e.target.closest('[data-review-path]');
+  if (conflict) {
+    if (conflict.dataset.reviewKind === 'new-draft') {
+      location.hash = notes.draftRoute(conflict.dataset.reviewFolder ?? '', conflict.dataset.reviewPath);
+      return;
+    }
+    reviewSyncItem(conflict.dataset.reviewPath, conflict.dataset.reviewKind);
+    return;
+  }
   const id = e.target.closest('[id]')?.id;
   if (id === 'people-add') {
     addPerson();
@@ -950,6 +1103,10 @@ $('settings').addEventListener('click', async (e) => {
     $(id.replace('import', 'file')).click();
   } else if (id === 'open-trash') {
     location.hash = '#/trash';
+  } else if (id === 'sync-retry') {
+    notes.loadNotes();
+    setSyncStatus(navigator.onLine ? 'reconnecting' : 'offline', navigator.onLine ? 'Refreshing…' : 'Offline, changes will sync when reconnected');
+    notes.replayOutbox().catch(() => {});
   } else if (id === 'logout') {
     // The next person to sign in on this browser shouldn't get these reminders.
     await setReminders(false).catch(() => {});

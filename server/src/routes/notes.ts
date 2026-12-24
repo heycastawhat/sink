@@ -4,7 +4,8 @@ import { extname } from "node:path";
 import { z } from "zod";
 import type { AuthEnv } from "../auth";
 import { liveFor } from "../live";
-import { cleanPath, COLORS, isBoard, parseNote, parseSearch, toFtsQuery, VaultError, type Vault } from "../notes";
+import { cleanPath, COLORS, isBoard, parseNote, parseSearch, sha256, toFtsQuery, VaultError, type Vault } from "../notes";
+import { once } from "../once";
 import { ZipWriter } from "../zip";
 
 const TYPES: Record<string, string> = {
@@ -40,6 +41,8 @@ const createBody = z.object({
   folder: z.string().max(1024).default(""),
   title: z.string().trim().max(200).default(""),
   content: z.string().default(""),
+  // For a note written offline: makes one note however often it's sent.
+  client_id: z.string().max(100).optional(),
 });
 const linkMentionBody = z.object({
   path: z.string().min(1).max(1024),
@@ -222,9 +225,15 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
     run(c, async () => {
       const body = createBody.safeParse(await c.req.json().catch(() => null));
       if (!body.success) return c.json({ error: "invalid body" }, 400);
-      const { folder, title, content } = body.data;
+      const { folder, title, content, client_id } = body.data;
       if (await publishes(c, null, content)) return c.json({ error: "not allowed with this token" }, 403);
-      return c.json(await vault.create(folder, title, content), 201);
+      const create = () => vault.create(folder, title, content);
+      const made = await once(vault.db, client_id, create);
+      if (!client_id || made.hash === sha256(content)) return c.json(made, 201);
+      // An earlier try got through and there's been more typing since. The reply has what the note holds, to save over;
+      // if that has changed elsewhere, this text gets a note of its own.
+      const now = await vault.read(made.path).catch(() => null);
+      return c.json(now?.hash === made.hash ? now : await once(vault.db, `${client_id}:${sha256(content)}`, create), 201);
     }),
   );
 

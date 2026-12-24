@@ -449,6 +449,14 @@ export const migrations: string[] = [
   `
   UPDATE notes SET mtime = 0;
   `,
+  // What clients that retry (the web app's outbox) already got through, by the id they gave it.
+  `
+  CREATE TABLE sent_once (
+    id TEXT PRIMARY KEY,
+    response TEXT NOT NULL,
+    at INTEGER NOT NULL
+  );
+  `,
 ];
 
 export function openDb(path: string): Database {

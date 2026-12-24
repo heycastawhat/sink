@@ -100,3 +100,26 @@ test("nested recurring tasks and quick add preserve CRLF notes", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a todo sent again after a lost reply is added once, dated from the day it was typed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sink-todos-"));
+  const db = openDb(":memory:");
+  try {
+    const vault = new Vault(db, dir);
+    const app = todoRoutes(db, vault, "UTC");
+    const add = (body: object) =>
+      app.request("/todos", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const offline = { text: "call mum tomorrow", natural: true, client_id: "a1", today: "2026-12-24" };
+    const [first, second] = await Promise.all([add(offline), add(offline)]);
+    expect(await second!.json()).toEqual(await first!.json());
+    expect((await add(offline)).status).toBe(201);
+    expect((await vault.read("Todo.md")).content).toBe("# Todo\n\n- [ ] call mum 📅 2026-12-25\n");
+    expect((await add({ ...offline, today: "2026-02-30" })).status).toBe(400);
+    // A failure isn't an answer: the same id can still go in.
+    expect((await add({ text: "x", client_id: "b1", path: "../x.md" })).status).toBe(400);
+    expect((await add({ text: "x", client_id: "b1" })).status).toBe(201);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

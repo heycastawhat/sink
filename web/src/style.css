@@ -328,6 +328,83 @@ a {
   letter-spacing: -0.02em;
 }
 
+.sync-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sync-status::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--md-sys-color-primary);
+}
+
+.sync-status[data-state='offline']::before,
+.sync-status[data-state='reconnecting']::before {
+  background: var(--md-sys-color-error);
+}
+
+.sync-status[data-state='reconnecting']::before {
+  animation: sync-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes sync-pulse {
+  50% { opacity: .35; }
+}
+
+.merge-dialog {
+  width: min(1100px, calc(100vw - 32px));
+  max-width: none;
+}
+
+.merge-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.merge-grid label,
+.merge-result-label {
+  display: grid;
+  gap: 6px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.merge-grid textarea,
+.merge-result-label textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 260px;
+  resize: vertical;
+  padding: 12px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: 12px;
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.merge-result-label {
+  margin-top: 14px;
+}
+
+.merge-result-label textarea {
+  min-height: 220px;
+}
+
+@media (max-width: 700px) {
+  .merge-grid { grid-template-columns: 1fr; }
+}
+
 .view-sub {
   color: var(--md-sys-color-on-surface-variant);
   font-size: 14px;
