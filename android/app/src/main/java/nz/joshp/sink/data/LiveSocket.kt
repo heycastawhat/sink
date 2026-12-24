@@ -63,6 +63,7 @@ internal data class LiveState(
     val unavailable: Boolean = false,
     val gone: Boolean = false,
     val canResume: Boolean = false,
+    val path: String? = null,
     val hash: String? = null,
     val saved: String? = null,
 )

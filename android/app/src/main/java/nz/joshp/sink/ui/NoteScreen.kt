@@ -417,7 +417,11 @@ fun NoteScreen(
         val theirs = result.theirs
         val copy = result.copy
         ed.adoptConflict(result)
-        status = CONFLICT_STATUS
+        status = when {
+            copy != null -> CONFLICT_STATUS
+            ed.dirty -> "Editing…"
+            else -> "Saved"
+        }
         if (!ed.closed && copy != null) {
             haptics.reject()
             val message = if (ed.path == copy.path) {
@@ -616,6 +620,9 @@ fun NoteScreen(
         if (!ed.deletedLiveNote && s.status.isNotEmpty()) status = s.status
         // Written by the server: the pair a fallback save (see flush) is checked against.
         if (s.saved != null && s.hash != null) {
+            if (s.path != null && s.path == ed.path && (s.hash != ed.hash || s.saved != ed.saved)) {
+                store.saveLiveRevision(s.path, s.hash, s.saved)
+            }
             ed.hash = s.hash
             ed.saved = s.saved
             ed.current = s.saved
