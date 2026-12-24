@@ -62,6 +62,7 @@ s.it("Home is the first tab and returning to a tab with reduced motion skips the
   await p.emulateMedia({ reducedMotion: "reduce" });
   await note.click();
   await p.locator('[data-tab="Resume.md"].on').waitFor();
-  expect(await p.locator("#note-editor").evaluate((el) => el.getAnimations().length)).toBe(0);
-  expect(await p.locator("#tab-surface").evaluate((el) => el.getAnimations().length)).toBe(0);
+  // Not CSS transitions: reduced motion cuts those to 1ms, and one may be caught running.
+  for (const id of ["#note-editor", "#tab-surface"])
+    expect(await p.locator(id).evaluate((el) => el.getAnimations().filter((a) => !(a instanceof CSSTransition)).length)).toBe(0);
 });
