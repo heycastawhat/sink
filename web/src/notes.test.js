@@ -102,14 +102,20 @@ beforeEach(async () => {
   globalThis.history = { replaceState(_state, _title, hash) { location.hash = hash; } };
   const elements = new Map();
   const documentEvents = new EventTarget();
-  const element = () => ({
-    hidden: false,
-    dataset: {},
-    classList: { add() {}, remove() {}, contains: () => false },
-    setAttribute() {},
-    querySelector: () => element(),
-    querySelectorAll: () => [],
-  });
+  const element = () => {
+    const attrs = {};
+    return {
+      hidden: false,
+      className: '',
+      innerHTML: '',
+      attrs,
+      dataset: {},
+      classList: { add() {}, remove() {}, contains: () => false },
+      setAttribute(name, value) { attrs[name] = value; },
+      querySelector: () => element(),
+      querySelectorAll: () => [],
+    };
+  };
   globalThis.document = {
     hidden: false,
     getElementById(id) {
@@ -389,7 +395,7 @@ test('a replacement at the same path cannot take over the deleted editor', async
   api.note = reads;
   noteCreated();
   await tick();
-  hello();
+  hello('replacement');
   await tick();
   expect(socket.readyState).toBe(3);
   expect(document.getElementById('note-status').textContent).toBe('Deleted elsewhere');
@@ -694,4 +700,48 @@ test('a note opened from a search lights up its words, and the lit words follow 
 test('a note opened with no search lights up nothing', async () => {
   await notes.openNote(path);
   expect(editorOptions.highlight).toEqual([]);
+});
+
+test('remote live frontmatter changes update pin, colour and privacy on the open PWA note', async () => {
+  useLive = true;
+  liveStream();
+  current = { ...current, pinned: false, private: false, color: null };
+  await notes.openNote(path);
+  hello();
+  await tick();
+  expect(notes.openNoteInfo().pinned).toBe(false);
+  expect(notes.openNoteInfo().color).toBeNull();
+  expect(document.getElementById('note-pin').attrs['aria-label']).toBe('Pin');
+
+  const fm = '---\npinned: true\ncolor: green\n---\n';
+  remoteInsert(0, fm);
+  await tick();
+  expect(notes.openNoteInfo().pinned).toBe(true);
+  expect(notes.openNoteInfo().color).toBe('green');
+  expect(document.getElementById('note-screen').className).toContain('c-green');
+  expect(document.getElementById('note-pin').attrs['aria-label']).toBe('Unpin');
+  expect(document.getElementById('note-pin').innerHTML).toContain(' filled');
+
+  // Removing frontmatter clears pin and colour live.
+  room.getText('t').delete(0, fm.length);
+  toClient({ t: 'dirty' });
+  await tick();
+  expect(notes.openNoteInfo().pinned).toBe(false);
+  expect(notes.openNoteInfo().color).toBeNull();
+  expect(document.getElementById('note-screen').className).not.toContain('c-green');
+  expect(document.getElementById('note-pin').attrs['aria-label']).toBe('Pin');
+});
+
+test('remote frontmatter arriving on live hello updates the open PWA note look', async () => {
+  useLive = true;
+  liveStream();
+  current = { ...current, pinned: false, private: false, color: null };
+  await notes.openNote(path);
+  current = { ...current, content: '---\npinned: "YES"\ncolor: \'Blue\'\n---\n' + original, hash: 'android-meta', pinned: true, color: 'blue' };
+  hello();
+  await tick();
+  expect(notes.openNoteInfo().pinned).toBe(true);
+  expect(notes.openNoteInfo().color).toBe('blue');
+  expect(document.getElementById('note-screen').className).toContain('c-blue');
+  expect(document.getElementById('note-pin').attrs['aria-label']).toBe('Unpin');
 });
