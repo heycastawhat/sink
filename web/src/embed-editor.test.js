@@ -275,3 +275,15 @@ test('the Android editor does not sync with a replacement, or probe after typing
   expect(sink.getText()).toBe(original + 'New typing');
   expect(urls).toHaveLength(2);
 });
+
+test('retiring a live note hands over the update its offline edits were made in', async () => {
+  const { room } = await openLive();
+  sink.live.closed();
+  type(original + 'Typed offline');
+  sink.retireLive();
+  const { text, live } = sink.retiredEdit();
+  expect(live.guid).toBe(room.guid);
+  Y.applyUpdate(room, Uint8Array.from(atob(live.update), (c) => c.charCodeAt(0)));
+  expect(text).toBe(original + 'Typed offline');
+  expect(room.getText('t').toString()).toBe(text);
+});
