@@ -15,6 +15,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -628,9 +629,18 @@ object NoteSaver {
         return first.replace(Regex("""^[-*+]\s+(\[.]\s+)?|^#+\s+"""), "").take(60)
     }
 
-    internal suspend fun save(context: Context, api: Api, edit: PendingEdit, queued: PendingEdit?): SaveResult = lock.withLock {
+    internal suspend fun save(context: Context, api: Api, edit: PendingEdit, queued: PendingEdit?): SaveResult =
+        save(edit, queued) { saveLocked(context, api, edit, requeue = true) }
+
+    internal suspend fun save(edit: PendingEdit, queued: PendingEdit?, write: suspend () -> SaveResult): SaveResult = lock.withLock {
         outcomes[edit.key]?.beforeWrite(edit, queued)?.let { return@withLock it }
-        saveLocked(context, api, edit, requeue = true)
+        write().also { result ->
+            if (edit == queued && result is SaveResult.Conflict) {
+                val resolved = QueuedSave.Conflict(edit, result.theirs, result.copy)
+                outcomes[edit.key] = resolved
+                scope.launch { _completed.emit(resolved) }
+            }
+        }
     }
 
     internal suspend fun sync(context: Context, api: Api, edit: PendingEdit): SaveResult? {

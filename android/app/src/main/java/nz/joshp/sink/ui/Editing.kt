@@ -31,12 +31,15 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
 
     fun needsLiveFallback(state: LiveState): Boolean = liveMode && state.pending
 
-    fun pendingEdit(): PendingEdit? =
-        if (dirty && (path != null || current.isNotBlank())) {
-            val live = retiredLive?.takeIf { it.first == path && it.second == hash }?.third
-                ?: queued?.takeIf { it.path == path && it.baseHash == hash }?.live
-            PendingEdit(key, path, folder, hash, current, at = System.currentTimeMillis(), conflictCopy = deletedLiveNote, live = live)
-        } else null
+    fun pendingEdit(): PendingEdit? {
+        if (!dirty || (path == null && current.isBlank())) return null
+        val live = retiredLive?.takeIf { it.first == path && it.second == hash }?.third
+            ?: queued?.takeIf { it.path == path && it.baseHash == hash }?.live
+        val edit = PendingEdit(key, path, folder, hash, current, conflictCopy = deletedLiveNote, live = live)
+        return queued?.takeIf {
+            it == edit.copy(folder = if (path == null) folder else it.folder, at = it.at)
+        } ?: edit.copy(at = System.currentTimeMillis())
+    }
 
     fun retireLive(path: String, baseHash: String, snapshot: LiveHandoff) {
         retiredLive = Triple(path, baseHash, snapshot)
