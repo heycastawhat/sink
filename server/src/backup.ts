@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { mkdirSync, readdirSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, readdirSync, renameSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -36,7 +36,11 @@ export class Backups {
       const path = join(this.dir, `sink-${today.toISOString().slice(0, 10)}.db`);
       let made: string | null = null;
       if (!existsSync(path)) {
-        this.db.query("VACUUM INTO ?").run(path);
+        // Under another name until it's whole: a restart or a full disk partway through must not pass for a backup.
+        const partial = join(this.dir, "sink.db.partial");
+        for (const old of [partial, `${partial}-journal`]) rmSync(old, { force: true });
+        this.db.query("VACUUM INTO ?").run(partial);
+        renameSync(partial, path);
         made = path;
       }
       this.prune();

@@ -716,6 +716,17 @@ describe("backups", () => {
     copy.close();
     expect(path).toEndWith("sink-2026-10-20.db");
   });
+
+  test("a backup cut short isn't taken for the day's snapshot", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sink-backup-"));
+    // As a full disk or a kill leaves it: something under the name being written, never the final one.
+    writeFileSync(join(dir, "sink.db.partial"), "half");
+    const path = new Backups(setup.db, dir, 2).run(new Date("2026-10-20T12:00:00Z"))!;
+    expect(readdirSync(dir)).toEqual(["sink-2026-10-20.db"]);
+    const copy = new Database(path, { readonly: true });
+    expect(copy.query<{ n: number }, []>("SELECT count(*) AS n FROM tokens").get()).toEqual({ n: 0 });
+    copy.close();
+  });
 });
 
 

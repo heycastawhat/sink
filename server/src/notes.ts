@@ -216,6 +216,10 @@ export function readFrontmatter(yaml: string): {
   return out;
 }
 
+/** Fenced blocks and inline code. (A line like "```npm install```" is inline code, not an opening fence.) */
+const CODE = /^[ \t]*(?<fence>`{3,}(?![^\n]*`)|~{3,})[\s\S]*?(?:\n[ \t]*\k<fence>[^\n]*|(?![\s\S]))|`[^`\n]*`/gm;
+const CODE_OR_COMMENT = new RegExp(`(?<code>${CODE.source})|%%[\\s\\S]*?(?:%%|(?![\\s\\S]))`, "gm");
+
 /** `#tags` in the text, Obsidian rules: not in code, not all digits, may nest with `/`. */
 export function inlineTags(body: string): string[] {
   const text = body.replace(/```[\s\S]*?```|`[^`\n]*`/g, " ");
@@ -230,7 +234,7 @@ export const COLORS = ["red", "orange", "yellow", "green", "teal", "blue", "purp
 export function setFrontmatterKey(content: string, key: string, value: string | null): string {
   const bom = content.startsWith("\uFEFF") ? "\uFEFF" : "";
   content = content.slice(bom.length);
-  const m = /^---\r?\n([\s\S]*?)\r?\n?---[ \t]*(\r?\n|$)/.exec(content);
+  const m = /^---\r?\n(?:([\s\S]*?)\r?\n)??---[ \t]*(\r?\n|$)/.exec(content);
   const line = value === null ? null : `${key}: ${value}`;
   if (!m) return bom + (line ? `---\n${line}\n---\n${content}` : content);
   const lines = m[1] ? m[1].split(/\r?\n/) : [];
@@ -253,7 +257,9 @@ export function parseNote(
   const { yaml, body: full } = splitFrontmatter(content);
   // `%% … %%` is an Obsidian comment; Excalidraw boards keep their whole drawing JSON in one.
   // The Excalidraw plugin's "==⚠ Switch to EXCALIDRAW VIEW … ==" banner isn't content either.
-  const body = full.replace(/%%[\s\S]*?(?:%%|$)/g, " ").replace(/^==⚠[^\n]*$/gm, "");
+  // In a note, `%%` in code is just code (Mermaid and MATLAB comments).
+  const body = (isBoard(path) ? full.replace(/%%[\s\S]*?(?:%%|$)/g, " ") : full.replace(CODE_OR_COMMENT, (all, code?: string) => (code === undefined ? " " : all)))
+    .replace(/^==⚠[^\n]*$/gm, "");
   const fm = yaml ? readFrontmatter(yaml) : { tags: [], aliases: [] };
   // Not a `# comment` in a code block; and only a closing `#` run after a space is dropped ("# C#" is "C#").
   const prose = body.replace(/^[ \t]*(`{3,}|~{3,})[\s\S]*?(?:\n[ \t]*\1[^\n]*|(?![\s\S]))/gm, "");
@@ -335,11 +341,23 @@ export function findMentions(content: string, terms: string[]): Mention[] {
   return found.sort((a, b) => a.start - b.start);
 }
 
-/** Rewrites links to a note that moved (see Vault.relink). `oldFull`/`oldName` are lower case, without ".md". */
-export function rewriteLinks(
-  content: string,
-  m: { oldFull: string; oldName: string; newFull: string; newName: string; byName: boolean; others?: string[] },
-): string {
+type Renamed = { oldFull: string; oldName: string; newFull: string; newName: string; byName: boolean; others?: string[] };
+
+/**
+ * Rewrites links to a note that moved (see Vault.relink), but not in code. `oldFull`/`oldName` are lower case, without
+ * ".md".
+ */
+export function rewriteLinks(content: string, m: Renamed): string {
+  let out = "";
+  let at = 0;
+  for (const code of content.matchAll(CODE)) {
+    out += rewriteProse(content.slice(at, code.index), m) + code[0];
+    at = code.index + code[0].length;
+  }
+  return out + rewriteProse(content.slice(at), m);
+}
+
+function rewriteProse(content: string, m: Renamed): string {
   // A partial path (`[[Notes/todo]]` for `Work/Notes/todo`) is ours only if no other note answers to it too.
   const ours = (n: string) => n === m.oldFull || (m.oldFull.endsWith("/" + n) && !m.others?.some((o) => o === n || o.endsWith("/" + n)));
   const norm = (t: string) => t.trim().replace(/^(\.{1,2}\/|\/)+/, "").replace(/\.md$/i, "").toLowerCase();
@@ -358,8 +376,12 @@ export function rewriteLinks(
     try {
       decoded = decodeURIComponent(href);
     } catch {}
-    if (/^[a-z][a-z0-9+.-]*:/i.test(decoded) || norm(decoded) !== m.oldFull) return all;
-    const next = close ? `${m.newFull}.md` : encodeURI(`${m.newFull}.md`);
+    if (/^[a-z][a-z0-9+.-]*:/i.test(decoded)) return all;
+    const n = norm(decoded);
+    const to = n === m.oldFull ? m.newFull : m.byName && n === m.oldName ? m.newName : null;
+    if (to === null) return all;
+    // encodeURI leaves these, and each would end the link or its path early.
+    const next = close ? `${to}.md` : encodeURI(`${to}.md`).replace(/[()#?]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
     return `](${close ? "<" : ""}${next}${anchor}${close})`;
   });
 }
@@ -467,7 +489,10 @@ export class Vault {
   async abs(path: string): Promise<string> {
     const abs = resolve(this.dir, path);
     if (!abs.startsWith(this.dir + sep)) throw new VaultError(400, "invalid path");
-    const root = await (this.realDir ??= realpath(this.dir));
+    const root = await (this.realDir ??= realpath(this.dir).catch((err) => {
+      this.realDir = null;
+      throw err;
+    }));
     for (let p = abs; ; p = dirname(p)) {
       try {
         const real = await realpath(p);
@@ -582,6 +607,11 @@ export class Vault {
         }
       }
     })();
+    // Taken out of the trash by hand: its row would purge whatever lands there next. (No .trash at all is more likely an
+    // unmounted share.)
+    if (await exists(join(this.dir, TRASH)))
+      for (const { path } of this.trashRows())
+        if (!(await exists(join(this.dir, TRASH, path)))) this.db.query("DELETE FROM trash WHERE path = ?").run(path);
     this.folders = folders;
     const before = new Set([...this.files.values()].flat().filter(isDocument));
     const after = new Set([...files.values()].flat().filter(isDocument));
@@ -937,6 +967,9 @@ export class Vault {
       const row = this.db.query<{ hash: string }, [string]>("SELECT hash FROM notes WHERE path = ?").get(path);
       // Edited outside Sink since the last scan.
       const m = row?.hash === hash ? meta(this.row(path)!) : this.index(path, content, st.size, Math.floor(st.mtimeMs), hash);
+      // The next scan will find it indexed already, so this is the only chance to tell anyone. (A save under way here
+      // announces itself.)
+      if (row && row.hash !== hash && !this.locks.has(path.toLowerCase())) this.emit({ type: "note.updated", path, source: "external" });
       if (m.private && limited()) throw new VaultError(404, "note not found");
       return { ...m, content };
     } catch (err) {
@@ -1045,6 +1078,29 @@ export class Vault {
     }
   }
 
+  /** Both paths' locks, always taken in the same order so two moves can't wait for each other. */
+  private lockedPair<T>(a: string, b: string, fn: () => Promise<T>): Promise<T> {
+    const [first, second] = [a.toLowerCase(), b.toLowerCase()].sort() as [string, string];
+    return first === second ? this.locked(first, fn) : this.locked(first, () => this.locked(second, fn));
+  }
+
+  /** Moves something out of the trash to the first of `name(0)`, `name(1)`… that's free, and returns that. */
+  private async place(rel: string, folder: boolean, name: (n: number) => string): Promise<string> {
+    const src = await this.abs(`${TRASH}/${rel}`);
+    for (let n = 0; ; n++) {
+      const dest = name(n);
+      const placed = await this.locked(dest, async () => {
+        const abs = await this.abs(dest);
+        if (await exists(abs)) return false;
+        await mkdir(dirname(abs), { recursive: true });
+        await rename(src, abs);
+        this.repath(`${TRASH}/${rel}`, dest, folder);
+        return true;
+      });
+      if (placed) return dest;
+    }
+  }
+
   /**
    * Saves a note. `baseHash` is the hash the client last read: null means "create, must not exist";
    * a mismatch is a conflict and returns the file as it is now so the client can merge.
@@ -1058,10 +1114,11 @@ export class Vault {
     if (Buffer.byteLength(content) > MAX_NOTE_BYTES) throw new VaultError(413, "note too large");
     try {
       const abs = await this.abs(path);
-      const current = await readFile(abs, "utf8").catch((err: NodeJS.ErrnoException) => {
+      const bytes = await readFile(abs).catch((err: NodeJS.ErrnoException) => {
         if (err.code === "ENOENT") return null;
         throw err;
       });
+      const current = bytes && bytes.toString("utf8");
       if (current === null && baseHash !== null) throw new VaultError(409, "note was deleted");
       // Before the conflict check, whose 409 would hand back the text.
       if (current !== null && limited() && parseNote(path, current).private)
@@ -1076,6 +1133,8 @@ export class Vault {
           return m;
         }
       }
+      // Latin-1 or UTF-16: its letters were already lost in reading it, and saving would make that permanent.
+      if (bytes && !Buffer.from(current!).equals(bytes)) throw new VaultError(400, "this note isn't UTF-8 text, so Sink can't save it");
       if (assistantWrites.getStore()) {
         const next = parseNote(path, content);
         const was = current === null ? null : parseNote(path, current);
@@ -1135,33 +1194,40 @@ export class Vault {
     this.hide(from);
     if (to === from) return;
     let isNote = false;
+    let moved = [from];
     try {
-      const [src, dest] = [await this.abs(from), await this.abs(to)];
-      const st = await stat(src);
-      isNote = st.isFile() && from.toLowerCase().endsWith(".md");
-      if (isNote) cleanPath(to, "note");
-      // Attachments cannot become notes by moving them; that would skip validation on note creation.
-      if (!isNote && !st.isDirectory() && to.toLowerCase().endsWith(".md")) throw new VaultError(400, "only notes can end in .md");
-      if (st.isDirectory() && to.startsWith(from + "/")) throw new VaultError(400, "can't move a folder into itself");
-      // On a case-insensitive share (SMB, macOS) "shopping.md" -> "Shopping.md" finds the note itself at dest.
-      const there = await stat(dest).catch((e: NodeJS.ErrnoException) => {
-        if (e.code === "ENOENT") return null;
-        throw e;
+      await this.lockedPair(from, to, async () => {
+        const [src, dest] = [await this.abs(from), await this.abs(to)];
+        const st = await stat(src);
+        isNote = st.isFile() && from.toLowerCase().endsWith(".md");
+        if (isNote) cleanPath(to, "note");
+        // Attachments cannot become notes by moving them; that would skip validation on note creation.
+        if (!isNote && !st.isDirectory() && to.toLowerCase().endsWith(".md")) throw new VaultError(400, "only notes can end in .md");
+        if (st.isDirectory() && to.startsWith(from + "/")) throw new VaultError(400, "can't move a folder into itself");
+        // On a case-insensitive share (SMB, macOS) "shopping.md" -> "Shopping.md" finds the note itself at dest.
+        const there = await stat(dest).catch((e: NodeJS.ErrnoException) => {
+          if (e.code === "ENOENT") return null;
+          throw e;
+        });
+        const sameFile = there && to.toLowerCase() === from.toLowerCase() && there.ino === st.ino && there.dev === st.dev;
+        if (there && !sameFile) throw new VaultError(409, "destination already exists");
+        await mkdir(dirname(dest), { recursive: true });
+        await rename(src, dest);
+        if (!isNote)
+          moved = this.db
+            .query<{ path: string }, [number, string]>("SELECT path FROM notes WHERE substr(path, 1, ?) = ?")
+            .all(chars(from) + 1, from + "/")
+            .map((r) => r.path);
+        this.db.transaction(() => {
+          // Nothing was at `to` on disk, so a row there is left from a file deleted outside Sink. OR REPLACE would skip
+          // the trigger that takes its words out of the search index.
+          this.db.query("DELETE FROM notes WHERE path = ? OR substr(path, 1, ?) = ?").run(to, chars(to) + 1, to + "/");
+          this.repath(from, to, !isNote, ["notes", "versions", "shares"]);
+        })();
       });
-      const sameFile = there && to.toLowerCase() === from.toLowerCase() && there.ino === st.ino && there.dev === st.dev;
-      if (there && !sameFile) throw new VaultError(409, "destination already exists");
-      await mkdir(dirname(dest), { recursive: true });
-      await rename(src, dest);
     } catch (err) {
       fsError(err, isNote ? "note" : "folder");
     }
-    const moved = isNote
-      ? [from]
-      : this.db
-          .query<{ path: string }, [number, string]>("SELECT path FROM notes WHERE substr(path, 1, ?) = ?")
-          .all(chars(from) + 1, from + "/")
-          .map((r) => r.path);
-    this.db.transaction(() => this.repath(from, to, !isNote, ["notes", "versions", "shares"]))();
     // A note with no heading is titled by its file name, and nothing else would notice: the file itself didn't change.
     if (isNote) {
       const row = this.db.query<{ title: string }, [string]>("SELECT title FROM notes WHERE path = ?").get(to);
@@ -1228,15 +1294,21 @@ export class Vault {
       .all(to)
       .map((r) => r.path.replace(/\.md$/i, "").toLowerCase());
     const nameIsOurs = !others.some((o) => o.split("/").pop() === oldName);
+    // Another note already has the new name: only the path says which one is meant (as in linkMention).
+    const newRef = others.some((o) => o.split("/").pop() === newName.toLowerCase()) ? newFull : newName;
     const refs = parts.map((_, i) => parts.slice(i).join("/"));
     const srcs = this.db
       .query<{ src: string }, string[]>(`SELECT DISTINCT src FROM links WHERE target IN (${refs.map(() => "?").join(", ")})`)
       .all(...refs)
       .map((r) => r.src);
     for (const src of srcs) {
-      const note = await this.read(src);
-      const next = rewriteLinks(note.content, { oldFull, oldName, newFull, newName, byName: renamed && nameIsOurs, others });
-      if (next !== note.content) await this.write(src, next, note.hash);
+      try {
+        const note = await this.read(src);
+        const next = rewriteLinks(note.content, { oldFull, oldName, newFull, newName: newRef, byName: renamed && nameIsOurs, others });
+        if (next !== note.content) await this.write(src, next, note.hash);
+      } catch (err) {
+        console.warn(`[notes] couldn't update links to ${from} in ${src}: ${(err as Error).message}`);
+      }
     }
   }
 
@@ -1367,10 +1439,9 @@ export class Vault {
     try {
       const src = await this.abs(`${TRASH}/${rel}`);
       if (!(await stat(src)).isDirectory()) throw new VaultError(400, "not a folder");
-      for (let n = 1; await exists(await this.abs(dest)); n++) dest = `${original} ${n}`;
-      await mkdir(dirname(await this.abs(dest)), { recursive: true });
-      await rename(src, await this.abs(dest));
-      this.repath(`${TRASH}/${rel}`, dest, true);
+      dest = await this.place(rel, true, (n) => (n ? `${original} ${n}` : original));
+      // Notes trashed later into this folder came back with it: their own rows would purge whatever is there next.
+      this.db.query("DELETE FROM trash WHERE substr(path, 1, ?) = ?").run(chars(rel) + 1, rel + "/");
       await this.tidyTrash(dirname(rel), from?.row);
       // Index what came back, the way a scan would, but as Sink's own change.
       const walk = async (folder: string) => {
@@ -1414,11 +1485,7 @@ export class Vault {
       const original = cleanPath(from?.original ?? rel, pdf ? "file" : "note");
       const ext = pdf ? extname(original) : original.toLowerCase().endsWith(".excalidraw.md") ? ".excalidraw.md" : ".md";
       const stem = original.slice(0, -ext.length);
-      let dest = original;
-      for (let n = 1; await exists(await this.abs(dest)); n++) dest = `${stem} ${n}${ext}`;
-      await mkdir(dirname(await this.abs(dest)), { recursive: true });
-      await rename(src, await this.abs(dest));
-      this.repath(`${TRASH}/${rel}`, dest, false);
+      const dest = await this.place(rel, false, (n) => (n ? `${stem} ${n}${ext}` : original));
       await this.tidyTrash(dirname(rel), from?.row);
       if (pdf) {
         this.addFile(dest);
@@ -1469,11 +1536,14 @@ export class Vault {
   /** Deletes what Sink trashed more than `days` ago. Things Obsidian or a person put in .trash/ are left alone. */
   async purgeTrash(days: number, at = now()): Promise<number> {
     if (days <= 0) return 0;
-    // History of notes deleted outside Sink (gone from the index, not in the trash) for as long as the trash keeps things.
-    this.db
-      .query("DELETE FROM versions WHERE path NOT IN (SELECT path FROM notes) AND substr(path, 1, ?) != ? AND at < ?")
-      .run(TRASH.length + 1, TRASH + "/", at - days * 24 * 60 * 60 * 1000);
     const cutoff = at - days * 24 * 60 * 60 * 1000;
+    // History of notes deleted outside Sink (gone from the index, not in the trash) for as long as the trash keeps
+    // things, counted from when the note was first found gone.
+    this.db.query("DELETE FROM missing WHERE path IN (SELECT path FROM notes) OR path NOT IN (SELECT path FROM versions)").run();
+    this.db
+      .query("INSERT OR IGNORE INTO missing SELECT DISTINCT path, ? FROM versions WHERE path NOT IN (SELECT path FROM notes) AND substr(path, 1, ?) != ?")
+      .run(at, TRASH.length + 1, TRASH + "/");
+    this.db.query("DELETE FROM versions WHERE path IN (SELECT path FROM missing WHERE at < ?)").run(cutoff);
     const old = this.db.query<{ path: string }, [number]>("SELECT path FROM trash WHERE at < ?").all(cutoff);
     let purged = 0;
     for (const { path } of old) {
@@ -1726,7 +1796,8 @@ const exists = (abs: string) =>
 
 /** Temp file beside the target, then rename: a crash or NAS drop never leaves half a note. */
 async function atomicWrite(abs: string, content: string | Uint8Array) {
-  const tmp = join(dirname(abs), `.${basename(abs)}.${crypto.randomUUID().slice(0, 8)}.sink-tmp`);
+  // Not named after the note: with that added, a long name would pass the file system's limit.
+  const tmp = join(dirname(abs), `.${crypto.randomUUID()}.sink-tmp`);
   try {
     await writeFile(tmp, content, "utf8");
     await rename(tmp, abs);

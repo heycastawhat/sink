@@ -457,6 +457,10 @@ export const migrations: string[] = [
     at INTEGER NOT NULL
   );
   `,
+  // When a note with history was first found gone without going through the trash (see Vault.purgeTrash).
+  `
+  CREATE TABLE missing (path TEXT PRIMARY KEY, at INTEGER NOT NULL);
+  `,
 ];
 
 export function openDb(path: string): Database {
