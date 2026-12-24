@@ -795,9 +795,11 @@ object NoteSaver {
             return SaveResult.Conflict(theirs, null, edit.text)
         }
         val path = edit.path!!
-        val name = path.substringAfterLast('/').removeSuffix(".md")
+        // A board's copy has to keep the ending that makes it one.
+        val board = if (path.endsWith(".excalidraw.md", ignoreCase = true)) ".excalidraw" else ""
+        val name = path.substringAfterLast('/').dropLast(board.length + ".md".length)
         val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.US).format(Date())
-        val copy = api.createNote(path.substringBeforeLast('/', ""), "$name (conflict $stamp)", edit.text, "copy:" + "$path\n${edit.at}\n${edit.text}".encodeUtf8().sha256().hex())
+        val copy = api.createNote(path.substringBeforeLast('/', ""), "$name (conflict $stamp)$board", edit.text, "copy:" + "$path\n${edit.at}\n${edit.text}".encodeUtf8().sha256().hex())
         store.clearPending(edit.key)
         if (theirs != null) store.saveNote(theirs) else if (!edit.conflictCopy) store.forget(path)
         return SaveResult.Conflict(theirs, copy, edit.text)
