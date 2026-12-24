@@ -43,6 +43,33 @@ s.it("the editor is live preview: headings and bold show formatted, with the mar
   await eventually(async () => expect(await line.evaluate((el) => (el as HTMLElement).innerText)).toBe("Some **bold** words"));
 });
 
+s.it("math and diagram plugins render their fenced blocks", async () => {
+  const content = "# Plugins\n\n```math\nx^2 + y^2\n```\n\n```mermaid\nflowchart LR\n  Idea --> Result[$$x^2$$]\n```\n\nAfter\n";
+  await s.sink.note("Editor/Plugins.md", content);
+  const page = await s.browser.open("#/notes");
+  await openNote(page, "Editor/Plugins.md");
+  await page.locator(".cm-plugin-math .katex").waitFor();
+  await page.locator(".cm-plugin-mermaid svg").waitFor();
+  expect(await page.locator(".cm-plugin-mermaid svg").textContent()).toContain("Idea");
+  expect(await page.locator(".cm-plugin-mermaid svg math msup").count()).toBeGreaterThan(0);
+  expect(s.sink.read("Editor/Plugins.md")).toBe(content);
+});
+
+s.it("a board opens in Excalidraw and saves a new shape", async () => {
+  const path = "Editor/Sketch.excalidraw.md";
+  await s.sink.note(path, '# Excalidraw Data\n\n%%\n## Drawing\n```json\n{"elements":[]}\n```\n%%\n');
+  const page = await s.browser.open("#/n/" + path);
+  const canvas = page.locator("#note-editor .excalidraw canvas.interactive");
+  await canvas.waitFor();
+  await page.locator('label:has([data-testid="toolbar-rectangle"])').click();
+  const bounds = (await canvas.boundingBox())!;
+  await page.mouse.move(bounds.x + 350, bounds.y + 250);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + 550, bounds.y + 350, { steps: 5 });
+  await page.mouse.up();
+  await eventually(async () => expect(s.sink.read(path)).toMatch(/"type":\s*"rectangle"/));
+});
+
 s.it("a new note starts as a draft and becomes a file once it has text", async () => {
   const page = await s.browser.open("#/new?folder=Editor%2FDrafts");
   await editor(page).waitFor();
