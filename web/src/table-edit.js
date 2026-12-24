@@ -1,6 +1,7 @@
 // Editing a GFM table's source (Obsidian's Advanced Tables): Tab and Enter move between cells and line the pipes up,
 // a toolbar over the table adds, removes and aligns rows and columns, and Enter after a `| header |` line or a paste
 // of spreadsheet cells starts a table.
+import { redo, undo } from '@codemirror/commands';
 import { EditorSelection, StateEffect, StateField } from '@codemirror/state';
 import { EditorView, showTooltip } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
@@ -35,7 +36,19 @@ export const activeCell = StateField.define({
   create: () => null,
   update(cell, tr) {
     for (const effect of tr.effects) if (effect.is(editCell)) return effect.value;
-    return tr.selection ? null : cell;
+    if (tr.selection) return null;
+    if (!cell || !tr.docChanged) return cell;
+    // Someone else's edit: rows or columns may have moved, so find the cell again from the mapped caret.
+    const head = tr.state.selection.main.head;
+    const node = tableNode(tr.state, head);
+    if (!node) return null;
+    const line = tr.state.doc.lineAt(head);
+    const row = Math.max(0, line.number - tr.state.doc.lineAt(node.from).number - 1);
+    const spans = cellSpans(line.text);
+    const at = spans.findIndex(([, b]) => head - line.from <= b);
+    // A cell missing from a short row has no span to find.
+    const col = at < 0 || cell.col >= spans.length ? cell.col : at;
+    return row === cell.row && col === cell.col ? cell : { ...cell, row, col };
   },
 });
 
@@ -78,6 +91,9 @@ export function bindTable(view, wrap, active, head, rows) {
     else input.setSelectionRange(Math.min(offset, input.value.length), Math.min(offset, input.value.length));
     input.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
+  // If the table is redrawn around this cell (an edit from elsewhere), the caret goes back where it was.
+  const keepCaret = () => Object.assign(active, { offset: input.selectionStart, select: false });
+  for (const type of ['input', 'keyup', 'mouseup']) input.addEventListener(type, keepCaret);
   input.addEventListener('input', () => {
     const first = firstLine();
     if (!first) return;
@@ -101,7 +117,13 @@ export function bindTable(view, wrap, active, head, rows) {
   input.addEventListener('keydown', (e) => {
     e.stopPropagation();
     if (e.isComposing) return;
-    if (e.key === 'Escape') {
+    const key = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (key === 'z' || key === 'y')) {
+      // The note's history, not the textarea's own: that starts over in every cell.
+      e.preventDefault();
+      (key === 'y' || e.shiftKey ? redo : undo)(view);
+      if (!view.state.field(activeCell)) view.focus();
+    } else if (e.key === 'Escape') {
       e.preventDefault();
       input.blur();
       view.focus();
@@ -273,7 +295,8 @@ export function tableEnter(view) {
 export function tableFromTsv(text) {
   const lines = normalizeLineEndings(text).replace(/\n+$/, '').split('\n');
   const tabs = lines[0].split('\t').length;
-  if (lines.length < 2 || tabs < 2 || lines.some((l) => l.split('\t').length !== tabs)) return null;
+  // Every line starting with a tab is indented text (nested bullets, code), not cells.
+  if (lines.length < 2 || tabs < 2 || lines.every((l) => l.startsWith('\t')) || lines.some((l) => l.split('\t').length !== tabs)) return null;
   const rows = lines.map((l) => l.split('\t').map((c) => c.trim().replace(/[\\|]/g, '\\$&')));
   return render({ from: 0, indent: '', rows, align: rows[0].map(() => ''), row: 0, col: 0, offset: 0 }).text;
 }

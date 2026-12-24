@@ -27,7 +27,8 @@ export function inlineHtml(s) {
   // Code spans first, so nothing inside them is read as formatting.
   const code = [];
   const html = esc(plain)
-    .replace(/`([^`]+)`/g, (_, c) => `\u0000${code.push(c) - 1}\u0000`)
+    // A backslash in code is just a backslash.
+    .replace(/`([^`]+)`/g, (_, c) => `\u0000${code.push(c.replace(/[\ue021-\ue07e]/g, '\\$&')) - 1}\u0000`)
     .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, (_, a, b) => `<b>${a ?? b}</b>`)
     .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\w)|(^|\W)_([^_\s][^_]*)_(?!\w)/g, (_, p1, a, p2, b) => `${p1 ?? p2}<i>${a ?? b}</i>`)
     .replace(/~~([^~]+)~~/g, '<s>$1</s>')

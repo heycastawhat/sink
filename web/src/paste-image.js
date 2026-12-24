@@ -8,7 +8,7 @@ const decode = (s) => s.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_, e) => ENTITI
 /** The `src` of the first `<img>` in pasted HTML, if it's something a browser can fetch (http(s) or a data image). */
 export function imageSource(html) {
   const tag = /<img\b[^>]*>/i.exec(html ?? '');
-  const src = tag && /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag[0]);
+  const src = tag && /\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag[0]);
   const value = src && decode(src[1] ?? src[2] ?? src[3]).trim();
   // Relative or blob: URLs belong to the page they were copied from and mean nothing here.
   return value && /^(https?:\/\/|data:image\/)/i.test(value) ? value : null;

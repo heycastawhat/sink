@@ -140,3 +140,7 @@ test('anything else is left to the editor, and so is a paste where nothing can u
   expect(pasteHtmlImage(image, { uploadFile: undefined, insert() {} })).toBe(false);
   expect(image.prevented).toBe(false);
 });
+
+test('reads src, not data-src', () => {
+  expect(imageSource('<img data-src="/lazy.jpg" src="https://x.com/a.jpg">')).toBe('https://x.com/a.jpg');
+});

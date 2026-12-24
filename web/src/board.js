@@ -52,7 +52,9 @@ function keptParts(text, frontmatter, embeddedSection) {
   // Up to the `%%` that hides the drawing (the back of the board may have `%%` comments of its own).
   const end = text.slice(dataAt).search(/^%%\s*$/m);
   const data = text.slice(dataAt, end < 0 ? undefined : dataAt + end);
-  const sections = [...data.matchAll(/^## (.+?)\s*$([\s\S]*?)(?=^## |(?![\s\S]))/gm)]
+  // A text on the board may have `## ` lines of its own: sections start after the last text's ` ^id`.
+  const lastText = [...data.matchAll(/ \^[\w-]{8}[ \t\r]*$/gm)].at(-1);
+  const sections = [...data.slice(lastText ? lastText.index + lastText[0].length : 0).matchAll(/^## (.+?)\s*$([\s\S]*?)(?=^## |(?![\s\S]))/gm)]
     .filter((m) => !/^(Text Elements|Embedded [Ff]iles|Drawing)$/.test(m[1]))
     .map((m) => `## ${m[1]}\n${m[2].trim()}\n`);
   const otherFiles = embeddedSection

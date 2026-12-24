@@ -53,7 +53,7 @@ async function showNote(handle, notes, path) {
   const shown = (text) =>
     text.replace(/(!?)\[\[([^\]\n]+)\]\]/g, (link, bang, inner) => {
       if (findNote(notes, inner) || (bang && IMAGE_EXT.test(inner.split('|')[0].trim()))) return link;
-      return bang ? '' : (inner.split('|')[1] ?? inner.split(/[#|]/)[0]).trim();
+      return bang ? '' : (inner.split('|')[1] ?? inner.split(/[#|]/).find(Boolean) ?? '').trim();
     });
   await loadPlugins(
     {

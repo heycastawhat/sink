@@ -648,7 +648,9 @@ function wrapSelection(view, open, close = open) {
   const tr = state.changeByRange((r) => {
     const before = state.sliceDoc(r.from - open.length, r.from);
     const after = state.sliceDoc(r.to, r.to + close.length);
-    if (before === open && after === close) {
+    // `**bold**` has a `*` on each side too, but isn't italic.
+    const bold = open === '*' && /(^|[^*])\*\*$/.test(state.sliceDoc(Math.max(0, r.from - 3), r.from)) && /^\*\*(?!\*)/.test(state.sliceDoc(r.to, r.to + 3));
+    if (before === open && after === close && !bold) {
       return {
         changes: [{ from: r.from - open.length, to: r.from }, { from: r.to, to: r.to + close.length }],
         range: EditorSelection.range(r.from - open.length, r.to - open.length),
@@ -661,6 +663,8 @@ function wrapSelection(view, open, close = open) {
   });
   view.dispatch(state.update(tr, { scrollIntoView: true, userEvent: 'input.format' }));
 }
+
+const CELL_MARKS = { bold: ['**', '**'], italic: ['*', '*'], strike: ['~~', '~~'], code: ['`', '`'], link: ['[[', ']]'] };
 
 const FORMATS = {
   bold: (v) => wrapSelection(v, '**'),
@@ -1081,13 +1085,16 @@ export function createEditor(opts) {
     const line = view.state.doc.lineAt(at);
     const insert = (line.length && at === line.to ? '\n' : '') + text + '\n';
     view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length } });
+    return at + insert.length;
   };
 
   const insertFiles = async (view, files, pos) => {
     if (!opts.uploadFile || !files.length) return false;
     for (const file of files) {
       try {
-        insertEmbed(view, await opts.uploadFile(file), pos);
+        const end = insertEmbed(view, await opts.uploadFile(file), pos);
+        // The next one goes after it, not before.
+        if (pos != null) pos = end;
       } catch (err) {
         opts.onError?.(err);
       }
@@ -1257,6 +1264,17 @@ export function createEditor(opts) {
     format(kind) {
       // The panel focuses its Find field; the view.focus() below would take that back.
       if (kind === 'find') return openSearchPanel(view);
+      // A table cell being edited has its own selection; headings, lists and indents have no place in one.
+      const cell = view.dom.querySelector('.cm-cell-edit textarea');
+      if (cell && kind !== 'undo' && kind !== 'redo') {
+        const [open, close] = CELL_MARKS[kind] ?? [];
+        if (!open) return;
+        const { selectionStart: a, selectionEnd: b, value } = cell;
+        cell.setRangeText(open + value.slice(a, b) + close, a, b);
+        cell.setSelectionRange(a + open.length, b + open.length);
+        cell.dispatchEvent(new Event('input'));
+        return cell.focus();
+      }
       // One heading button: plain → H1 → H2 → H3 → plain, read from the caret's line.
       if (kind === 'heading') {
         const now = kindOf(view.state.doc.lineAt(view.state.selection.main.from).text.match(LINE_START)[2]);
