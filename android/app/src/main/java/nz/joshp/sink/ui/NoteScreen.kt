@@ -163,6 +163,7 @@ import nz.joshp.sink.data.NOTE_COLORS
 import nz.joshp.sink.data.Note
 import nz.joshp.sink.data.NoteSaver
 import nz.joshp.sink.data.LiveHandoff
+import nz.joshp.sink.data.frontmatterMeta
 import nz.joshp.sink.data.LiveSocket
 import nz.joshp.sink.data.LiveState
 import nz.joshp.sink.data.MetaChange
@@ -380,8 +381,17 @@ fun NoteScreen(
     }
 
     fun applyPendingMeta(change: MetaChange) {
+        ed.pendingMeta = ed.pendingMeta?.then(change) ?: change
         pinned = change.pinned ?: pinned
         color = if (change.clearColor) null else change.color ?: color
+    }
+
+    /** Pin and colour from the text itself, under a change still queued to sync: the text doesn't have that yet. */
+    fun applyTextMeta(text: String) {
+        val meta = frontmatterMeta(text)
+        pinned = meta.pinned
+        color = meta.color
+        ed.pendingMeta?.let(::applyPendingMeta)
     }
 
     /**
@@ -609,6 +619,7 @@ fun NoteScreen(
             ed.hash = s.hash
             ed.saved = s.saved
             ed.current = s.saved
+            applyTextMeta(s.saved)
             val restored = live.restoreSnapshot
             if (s.bound && restored != null && restored.path == ed.path) {
                 live.restoreSnapshot = null
@@ -631,7 +642,6 @@ fun NoteScreen(
             }
         }
     }
-
 
     fun readAndSave(w: WebView, then: () -> Unit, saveLatest: () -> Unit = ::saveInBackground) {
         val previous = ed.current
@@ -899,6 +909,7 @@ fun NoteScreen(
     LaunchedEffect(ed) {
         NoteSaver.metaCompleted.collect { note ->
             if (note.path != ed.path || !ed.loaded) return@collect
+            ed.pendingMeta = null
             if (ed.liveMode) applyMeta(note) else refreshOpen()
         }
     }
@@ -1099,8 +1110,13 @@ fun NoteScreen(
                     applyPendingMeta(change)
                     "Pin or colour change will sync when connected"
                 }
-                is MetaResult.Failed -> result.message
+                is MetaResult.Failed -> {
+                    // Dropped, along with anything queued before it.
+                    ed.pendingMeta = null
+                    result.message
+                }
                 is MetaResult.Saved -> {
+                    ed.pendingMeta = null
                     val n = result.note
                     if (!ed.liveMode) {
                         // Keep anything typed while the server rewrote the frontmatter.
@@ -1133,6 +1149,7 @@ fun NoteScreen(
                     onChanged = { text ->
                         if (ed.loaded) {
                             ed.current = text
+                            applyTextMeta(text)
                             if (!ed.liveMode && (!ed.deletedLiveNote || ed.dirty)) {
                                 status = "Editing…"
                                 scheduleSave()

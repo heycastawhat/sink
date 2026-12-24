@@ -2,6 +2,7 @@ package nz.joshp.sink.ui
 
 import nz.joshp.sink.data.LiveHandoff
 import nz.joshp.sink.data.LiveState
+import nz.joshp.sink.data.MetaChange
 import nz.joshp.sink.data.Note
 import nz.joshp.sink.data.PendingEdit
 import nz.joshp.sink.data.QueuedSave
@@ -22,6 +23,8 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
     /** The page is editing live (web/src/live.js) and syncs every edit itself: nothing here saves it. */
     var liveMode = false
     var deletedLiveNote = false
+    /** A pin or colour change waiting to sync. */
+    var pendingMeta: MetaChange? = null
     private var retiredLive: Triple<String, String, LiveHandoff>? = null
     val key get() = path ?: draftKey
     val dirty get() = loaded && current != saved
