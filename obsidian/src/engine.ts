@@ -23,8 +23,9 @@ export interface Local {
 
 /** What the last sync left each path as. mtime and size are the local file's then, so an untouched file isn't read again. */
 export type Tracked = { hash: string; mtime: number; size: number };
-export type SyncState = { files: Record<string, Tracked>; renames: { from: string; to: string }[] };
-export const emptyState = (): SyncState => ({ files: {}, renames: [] });
+/** `sent`: the hash of each save on its way up, in case it lands and the answer doesn't. */
+export type SyncState = { files: Record<string, Tracked>; renames: { from: string; to: string }[]; sent: Record<string, string> };
+export const emptyState = (): SyncState => ({ files: {}, renames: [], sent: {} });
 
 export type SyncResult = {
   pulled: number;
@@ -147,6 +148,13 @@ export class SyncEngine {
     this.seen.set(path, this.state.files[path]!);
   }
 
+  /** After writing a file: an edit landing before the stat must not be recorded as what was written. */
+  private async trackWritten(path: string, hash: string) {
+    const stat = await this.local.stat(path);
+    const same = (await sha256(await this.read(path))) === hash;
+    this.track(path, hash, same ? stat : { mtime: -1, size: -1 });
+  }
+
   /** Something changed under us; the next round looks again. */
   private skip() {
     this.again = true;
@@ -157,7 +165,15 @@ export class SyncEngine {
     const files = await this.local.list();
     const stats = new Map(files.map((f) => [f.path, f]));
     let remote = await this.remote();
-    if (this.state.renames.length && (await this.applyRenames(stats, remote))) remote = await this.remote();
+    // A save that landed though its answer was lost is ours, not an edit made there. (No mtime: the file may have changed since.)
+    for (const [path, hash] of Object.entries(this.state.sent)) {
+      if (remote.get(path) === hash) this.state.files[path] = { hash, mtime: -1, size: -1 };
+      delete this.state.sent[path];
+    }
+    if (this.state.renames.length) {
+      await this.pushEdits(files, stats, remote);
+      if (await this.applyRenames(stats, remote)) remote = await this.remote();
+    }
     const local = await this.hashes(files);
     this.result.conflictCopies = files.filter((f) => isConflictCopy(f.path)).length;
     for (const path of this.seen.keys()) if (!stats.has(path)) this.seen.delete(path);
@@ -201,6 +217,21 @@ export class SyncEngine {
     return this.again;
   }
 
+  /** A move rewrites links in other notes there. Edits waiting here go up first, or both sides would have changed those notes. */
+  private async pushEdits(files: LocalFile[], stats: Map<string, LocalFile>, remote: Map<string, string>) {
+    for (const [path, hash] of await this.hashes(files)) {
+      const base = this.state.files[path]?.hash;
+      if (!isNote(path) || !base || hash === base || remote.get(path) !== base) continue;
+      try {
+        await this.push(path, base, hash, stats.get(path)!);
+        if (this.state.files[path]?.hash === hash) remote.set(path, hash);
+      } catch (err) {
+        // Anything else is reported when the plan tries it again.
+        if (err instanceof OfflineError || err instanceof AuthError) throw err;
+      }
+    }
+  }
+
   /** Moves on the server what was renamed here, when the server's copy is untouched; otherwise the plan handles it. */
   private async applyRenames(local: Map<string, LocalFile>, remote: Map<string, string>): Promise<boolean> {
     let moved = false;
@@ -233,17 +264,20 @@ export class SyncEngine {
     // A file by path can come back as a same-named one from another folder, or change as it's read.
     if (typeof got !== "string" && hash !== listed) return this.skip();
     if (!(await this.write(path, got, was))) return this.skip();
-    this.track(path, hash, await this.local.stat(path));
+    await this.trackWritten(path, hash);
     this.result.pulled++;
   }
 
   private async push(path: string, base: string | null, hash: string, stat: LocalFile) {
     const content = await this.read(path);
     if ((await sha256(content)) !== hash) return this.skip();
+    this.state.sent[path] = hash;
+    this.o.save?.();
     try {
       if (typeof content === "string") await this.api.putNote(path, content, base);
       else await this.api.putFile(path, content, base);
     } catch (err) {
+      if (!(err instanceof OfflineError)) delete this.state.sent[path];
       if (!(err instanceof Conflict)) throw err;
       // Without `current` the file is there when it should be new, or gone when it should be there: the next round sees which.
       const now = err.current;
@@ -256,6 +290,7 @@ export class SyncEngine {
       }
       return;
     }
+    delete this.state.sent[path];
     this.track(path, hash, stat);
     this.result.pushed++;
   }
@@ -277,7 +312,7 @@ export class SyncEngine {
     this.result.conflicts.push(copy);
     this.again = true;
     if (!(await this.write(path, theirs, mine))) return;
-    this.track(path, theirHash, await this.local.stat(path));
+    await this.trackWritten(path, theirHash);
   }
 
   private async deleteRemote(path: string, hash: string) {

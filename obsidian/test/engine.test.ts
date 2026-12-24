@@ -381,3 +381,77 @@ test("a sync that's cut off halfway resumes cleanly", async () => {
   expect(await d.sync()).toMatchObject({ offline: false, errors: [], conflicts: [] });
   expect(s.paths()).toEqual(d.local.paths());
 });
+
+test("renaming a note while a note that links to it has unsynced edits isn't a conflict", async () => {
+  const d = device(s);
+  d.local.edit("Old name.md", "body");
+  d.local.edit("Index.md", "see [[Old name]]");
+  await d.sync();
+  d.local.rename("Old name.md", "New name.md");
+  trackRename(d.state, "Old name.md", "New name.md");
+  // Obsidian rewrote the link; the line under it was typed before the sync ran.
+  d.local.edit("Index.md", "see [[New name]]\ntyped here");
+  const r = await d.sync();
+  expect(r.conflicts).toEqual([]);
+  expect(d.local.read("Index.md")).toBe("see [[New name]]\ntyped here");
+  expect(s.read("Index.md")).toBe("see [[New name]]\ntyped here");
+  expect(s.paths()).toEqual(["Index.md", "New name.md"]);
+});
+
+/** A device whose next PUT reaches the server but whose answer is lost on the way back. */
+function flaky() {
+  const inner = bridge(s);
+  const net = { loseAnswer: false };
+  const d = device(s, {
+    http: async (req) => {
+      const res = await inner(req);
+      if (net.loseAnswer && req.method === "PUT") {
+        net.loseAnswer = false;
+        throw new OfflineError("connection lost");
+      }
+      return res;
+    },
+  });
+  return { ...d, net };
+}
+
+test("a save whose answer was lost doesn't conflict with the next edit", async () => {
+  const d = flaky();
+  d.local.edit("Trip.md", "socks");
+  await d.sync();
+  d.local.edit("Trip.md", "socks, hat");
+  d.net.loseAnswer = true;
+  expect((await d.sync()).offline).toBe(true);
+  expect(s.read("Trip.md")).toBe("socks, hat");
+  d.local.edit("Trip.md", "socks, hat, map");
+  const r = await d.sync();
+  expect(r.conflicts).toEqual([]);
+  expect(s.read("Trip.md")).toBe("socks, hat, map");
+});
+
+test("a new note whose upload's answer was lost stays deleted once it's deleted here", async () => {
+  const d = flaky();
+  d.local.edit("Oops.md", "never mind");
+  d.net.loseAnswer = true;
+  expect((await d.sync()).offline).toBe(true);
+  await d.local.trash("Oops.md");
+  await d.sync();
+  expect(d.local.has("Oops.md")).toBe(false);
+  expect(s.has("Oops.md")).toBe(false);
+});
+
+test("an edit made just after a pull writes the file still reaches the server", async () => {
+  const d = device(s);
+  d.local.edit("Live.md", "v1");
+  await d.sync();
+  await s.edit("Live.md", "from the server");
+  const stat = d.local.stat.bind(d.local);
+  d.local.stat = async (path) => {
+    d.local.stat = stat;
+    d.local.edit(path, "from the server, typed on");
+    return stat(path);
+  };
+  await d.sync({ scan: true });
+  await d.sync({ scan: true });
+  expect(s.read("Live.md")).toBe("from the server, typed on");
+});
