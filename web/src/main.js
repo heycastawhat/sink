@@ -216,7 +216,7 @@ async function showApp() {
   $('offline').hidden = true;
   $('login').hidden = true;
   $('app').hidden = false;
-  await notes.loadNotes();
+  notes.loadNotes().catch(() => {});
   notes.loadTodoBadge();
   notes.listenForChanges();
   // Before the first note opens, so its diagrams and commands are there.
@@ -234,7 +234,7 @@ async function showApp() {
   sessionStorage.removeItem(AFTER_SIGN_IN);
   if (after) history.replaceState(null, '', after);
   applyRoute();
-  notes.replayOutbox().catch(() => {});
+  notes.replayOutbox();
   syncReminders().catch(() => {});
   startLayout();
 }
@@ -330,8 +330,7 @@ function applyRoute() {
 
 window.addEventListener('hashchange', applyRoute);
 
-/** Sidebar, tab bar, page title and which sections show, for the current route. */
-function renderChrome() {
+function renderNav() {
   const archive = state.view === 'notes' && /^archive$/i.test(state.folder);
   const inbox = state.view === 'notes' && /^inbox$/i.test(state.folder);
   const inboxCount = notes.allNotes().filter((n) => /^Inbox\//i.test(n.path)).length;
@@ -346,6 +345,11 @@ function renderChrome() {
   $('nav-views').innerHTML = VIEWS.map(
     (v) => `<a class="nav-item${on(v) ? ' active' : ''}${v.desk ? ' desk-only' : ''}" href="${v.hash}" title="${v.label}">${ic(v.icon)}<span>${v.label}</span>${v.id === 'inbox' && inboxCount ? `<b class="count">${inboxCount}</b>` : ''}</a>`,
   ).join('');
+}
+
+/** Sidebar, tab bar, page title and which sections show, for the current route. */
+function renderChrome() {
+  renderNav();
   for (const a of document.querySelectorAll('.nav-foot [data-route]')) a.classList.toggle('active', a.dataset.route === state.view);
   // The phone tab bar has no Trash tab; it's reached from Settings.
   const tab = state.view === 'trash' ? 'settings' : state.view;
@@ -370,39 +374,40 @@ function renderChrome() {
   if (state.view === 'todos') notes.todosRendered();
 }
 
-// The Inbox badge depends on the latest vault listing, so refresh it after scans and live changes.
+// ---------- sync ----------
+
 document.addEventListener('sink:notes', () => {
-  renderChrome();
-  renderConflictCenter();
+  renderNav();
+  renderSyncCenter();
 });
 
-function setSyncStatus(state, label) {
-  const pending = notes.outboxCount();
-  if (state === 'online' && pending) {
-    state = 'pending';
-    label = `${pending} change${pending === 1 ? '' : 's'} waiting`;
-  }
-  const badge = $('sync-status');
-  if (badge) {
-    badge.dataset.state = state;
-    badge.textContent = label;
-  }
-  const detail = $('sync-center-status');
-  if (detail) detail.textContent = label;
+let connection = 'reconnecting';
+function renderSync() {
+  const count = notes.outbox().length + notes.unsavedDrafts().length;
+  const changes = `${count} change${count === 1 ? '' : 's'}`;
+  const status = !navigator.onLine ? 'offline' : connection === 'online' && count ? 'pending' : connection;
+  const label = {
+    offline: count ? `Offline, ${changes} waiting` : 'Offline',
+    reconnecting: count ? `Connecting, ${changes} waiting` : 'Connecting…',
+    pending: `${changes} waiting`,
+    online: 'Synced',
+  }[status];
+  $('sync-status').dataset.state = status;
+  $('sync-status').textContent = label;
+  if ($('sync-center-status')) $('sync-center-status').textContent = label;
+  renderSyncCenter();
 }
 
-document.addEventListener('sink:sync', (e) => setSyncStatus(e.detail.state, e.detail.label));
-document.addEventListener('sink:outbox', (e) => {
-  const count = e.detail.count ?? 0;
-  if (count) setSyncStatus('pending', `${count} change${count === 1 ? '' : 's'} waiting`);
-  else if (navigator.onLine) setSyncStatus('online', 'Synced');
+document.addEventListener('sink:sync', (e) => {
+  connection = e.detail;
+  renderSync();
 });
+document.addEventListener('sink:outbox', renderSync);
 window.addEventListener('online', () => {
-  setSyncStatus('reconnecting', 'Reconnecting…');
-  notes.replayOutbox().catch(() => {});
+  renderSync();
+  notes.replayOutbox();
 });
-window.addEventListener('offline', () => setSyncStatus('offline', 'Offline, changes will sync when reconnected'));
-setSyncStatus(navigator.onLine ? 'online' : 'offline', navigator.onLine ? 'Ready to sync' : 'Offline, changes will sync when reconnected');
+window.addEventListener('offline', renderSync);
 
 // ---------- search ----------
 
@@ -545,10 +550,10 @@ async function renderSettings() {
 <section class="setting-card" id="sync-center">
   <h2>Sync and conflicts</h2>
   <div class="setting-row">
-    <div class="grow"><div class="setting-title">This browser</div><div id="sync-center-status" class="muted small">Checking connection…</div></div>
-    <m3e-button id="sync-retry" variant="tonal" size="small">Refresh</m3e-button>
+    <div class="grow"><div class="setting-title">This browser</div><div id="sync-center-status" class="muted small"></div></div>
+    <m3e-button id="sync-retry" variant="tonal" size="small">Sync now</m3e-button>
   </div>
-  <div id="conflict-list"></div>
+  <div id="sync-list"></div>
 </section>
 
 <section class="setting-card">
@@ -665,7 +670,7 @@ async function renderSettings() {
   renderTokens();
   renderPeople();
   renderPublic();
-  renderConflictCenter();
+  renderSync();
   pushSubscription().then((push) => {
     if (!push) return;
     $('reminders-row').hidden = false;
@@ -684,91 +689,82 @@ async function renderSettings() {
   }
 }
 
-function renderConflictCenter() {
-  const list = $('conflict-list');
+function renderSyncCenter() {
+  const list = $('sync-list');
   if (!list) return;
-  const conflicts = notes.conflictNotes();
-  const drafts = notes.unsavedDrafts();
-  const newDrafts = notes.newDrafts();
-  const items = [
-    ...drafts.map((d) => ({ kind: 'draft', path: d.path, title: d.path, at: d.at, sub: 'Unsaved browser draft' })),
-    ...newDrafts.map((d) => ({ kind: 'new-draft', path: d.id, title: 'New note draft', at: d.at, sub: d.folder || 'Notes', folder: d.folder })),
-    ...conflicts.map((n) => ({ kind: 'conflict', path: n.path, title: n.title || n.path, at: n.mtime, sub: n.path })),
+  const row = (icon, title, sub, buttons) => `<div class="token-row">
+  <span class="token-icon">${ic(icon)}</span>
+  <div class="grow"><div>${esc(title)}</div><div class="muted small">${esc(sub)}</div></div>
+  ${buttons.map(([label, attrs]) => `<m3e-button variant="text" size="small" ${attrs}>${label}</m3e-button>`).join('')}
+</div>`;
+  const open = (hash) => ['Open', `data-sync-open="${esc(hash)}"`];
+  const waiting = [
+    ...notes.outbox().map((item) => {
+      const discard = ['Discard', `data-sync-discard="${esc(item.id)}"`];
+      return item.kind === 'todo'
+        ? row('checklist', item.body.text, 'Todo', [discard])
+        : row('note_add', notes.draftTitle(item.text) || 'Untitled', 'New note', [discard, open(notes.draftHash(item.folder, item.id))]);
+    }),
+    ...notes.unsavedDrafts().map((d) => row('cloud_off', d.path, 'Unsaved edits', [open(notes.noteHash(d.path))])),
   ];
-  list.innerHTML = items.length
-    ? `<h3 class="token-group">Needs review<span>${items.length}</span></h3>` +
-      items
-        .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
-        .map(
-          (n) => `<div class="token-row">
-  <span class="token-icon">${ic(n.kind === 'draft' ? 'cloud_off' : 'difference')}</span>
-  <div class="grow"><div>${esc(n.title)}</div><div class="muted small">${esc(n.sub)}</div></div>
-  <m3e-button variant="text" size="small" data-review-path="${esc(n.path)}" data-review-kind="${n.kind}"${n.folder != null ? ` data-review-folder="${esc(n.folder)}"` : ''}>${n.kind === 'new-draft' ? 'Open' : 'Review'}</m3e-button>
-</div>`,
-        )
-        .join('')
-    : '<p class="muted small">No unsaved drafts or conflict copies.</p>';
+  const conflicts = notes.conflictNotes().map((n) =>
+    row('difference', n.title || n.path, n.path, [n.original ? ['Review', `data-sync-review="${esc(n.path)}"`] : open(notes.noteHash(n.path))]),
+  );
+  const group = (title, rows) => (rows.length ? `<h3 class="token-group">${title}<span>${rows.length}</span></h3>${rows.join('')}` : '');
+  list.innerHTML = group('Waiting to sync', waiting) + group('Conflict copies', conflicts) || '<p class="muted small">Nothing waiting, and no conflict copies.</p>';
 }
 
-async function reviewSyncItem(path, kind) {
-  const draft = kind === 'draft' ? notes.unsavedDrafts().find((d) => d.path === path) : null;
-  const originalPath = kind === 'draft' ? path : path.replace(/ \(conflict [^)]+\)(\.md)$/i, '$1');
+/** Puts a conflict copy and its note side by side; the result is saved to the note and the copy goes to the trash. */
+async function reviewConflict(copyPath) {
+  const path = notes.conflictNotes().find((n) => n.path === copyPath)?.original;
+  if (!path) return toast('The note this was a copy of is gone.');
   try {
-    const [current, mineNote] = await Promise.all([api.note(originalPath).catch(() => null), kind === 'conflict' ? api.note(path) : null]);
-    const mine = draft?.text ?? mineNote?.content ?? '';
-    const baseHash = draft?.base ?? current?.hash;
-    if (!baseHash && !current) return toast('The original note is no longer available. Open the conflict copy from Notes.');
+    const [current, mine] = await Promise.all([api.note(path), api.note(copyPath)]);
     const dialog = document.createElement('dialog');
     dialog.className = 'sink-dialog merge-dialog';
     dialog.innerHTML = `<div class="sink-dialog-body">
-  <h2>Review changes</h2>
-  <p class="muted small">Compare the version on the server with the version saved in this browser. Edit the merged result, then save it to the original note.</p>
+  <h2>Review conflict</h2>
+  <p class="muted small">Edit the result, or keep one side as it is. The conflict copy then goes to the trash.</p>
   <div class="merge-grid">
-    <label>Current on server<textarea id="merge-current" readonly></textarea></label>
-    <label>Your version<textarea id="merge-mine" readonly></textarea></label>
+    <label>${esc(path)}<textarea id="merge-current" readonly></textarea></label>
+    <label>Conflict copy<textarea id="merge-mine" readonly></textarea></label>
   </div>
-  <label class="merge-result-label">Merged result<textarea id="merge-result"></textarea></label>
+  <label class="merge-result-label">Result<textarea id="merge-result"></textarea></label>
   <div class="dialog-actions">
-    <m3e-button variant="text" data-merge-cancel>Cancel</m3e-button>
+    <m3e-button variant="text" data-merge="cancel">Cancel</m3e-button>
     <span class="spacer"></span>
-    <m3e-button variant="text" data-merge-current>Keep current</m3e-button>
-    <m3e-button variant="tonal" data-merge-mine>Keep mine</m3e-button>
-    <m3e-button variant="filled" data-merge-save>Save merged</m3e-button>
+    <m3e-button variant="text" data-merge="current">Keep note</m3e-button>
+    <m3e-button variant="tonal" data-merge="mine">Keep copy</m3e-button>
+    <m3e-button variant="filled" data-merge="result">Save result</m3e-button>
   </div>
 </div>`;
     $('theme').append(dialog);
-    dialog.querySelector('#merge-current').value = current?.content ?? '';
-    dialog.querySelector('#merge-mine').value = mine;
-    dialog.querySelector('#merge-result').value = current?.content ?? mine;
-    const close = () => {
-      dialog.close();
-      dialog.remove();
-    };
-    dialog.querySelector('[data-merge-cancel]').onclick = close;
-    dialog.querySelector('[data-merge-current]').onclick = () => {
-      if (kind === 'draft') notes.clearUnsavedDraft(path);
-      close();
-      renderConflictCenter();
-      toast('Kept the current version');
-    };
-    const save = async (text) => {
-      if (!baseHash) return toast('The original note changed or was deleted. Refresh and review it again.');
+    const box = (id) => dialog.querySelector(`#merge-${id}`);
+    box('current').value = box('result').value = current.content;
+    box('mine').value = mine.content;
+    dialog.addEventListener('close', () => dialog.remove());
+    let saving = false;
+    dialog.addEventListener('click', async (e) => {
+      const act = e.target.closest('[data-merge]')?.dataset.merge;
+      if (!act || saving) return;
+      if (act === 'cancel') return dialog.close();
+      saving = true;
       try {
-        await api.saveNote(originalPath, text, baseHash);
-        if (kind === 'draft') notes.clearUnsavedDraft(path);
-        await notes.loadNotes();
-        close();
-        toast('Saved review changes');
+        const text = act === 'current' ? null : act === 'mine' ? mine.content : box('result').value;
+        if (text != null) await api.saveNote(path, text, current.hash, {}, { keep_version: true });
+        await api.trashNote(copyPath, mine.hash);
+        dialog.close();
+        toast('Conflict resolved. The copy is in the trash.');
       } catch (err) {
-        toast(err.status === 409 ? 'The original changed again. Refresh and review it again.' : err.message);
+        toast(err.status === 409 ? 'Changed again while you were reviewing. Close this and review it again.' : err.message);
+      } finally {
+        saving = false;
+        notes.loadNotes().catch(() => {});
       }
-    };
-    dialog.querySelector('[data-merge-mine]').onclick = () => save(mine);
-    dialog.querySelector('[data-merge-save]').onclick = () => save(dialog.querySelector('#merge-result').value);
-    dialog.addEventListener('cancel', close);
+    });
     dialog.showModal();
   } catch (err) {
-    toast(`Couldn’t open review: ${err.message}`);
+    toast(`Couldn’t open the review: ${err.message}`);
   }
 }
 
@@ -1011,13 +1007,12 @@ $('settings').addEventListener('click', async (e) => {
     await api.disallowPerson(disallow.dataset.disallow).catch((err) => toast(err.message));
     return renderPeople();
   }
-  const conflict = e.target.closest('[data-review-path]');
-  if (conflict) {
-    if (conflict.dataset.reviewKind === 'new-draft') {
-      location.hash = notes.draftRoute(conflict.dataset.reviewFolder ?? '', conflict.dataset.reviewPath);
-      return;
-    }
-    reviewSyncItem(conflict.dataset.reviewPath, conflict.dataset.reviewKind);
+  const sync = e.target.closest('[data-sync-open], [data-sync-review], [data-sync-discard]')?.dataset;
+  if (sync?.syncOpen) return void (location.hash = sync.syncOpen);
+  if (sync?.syncReview) return reviewConflict(sync.syncReview);
+  if (sync?.syncDiscard) {
+    const ok = await askConfirm({ title: 'Discard this?', body: 'It hasn’t reached the server, so it can’t be got back.', action: 'Discard', danger: true });
+    if (ok) notes.discardWaiting(sync.syncDiscard);
     return;
   }
   const id = e.target.closest('[id]')?.id;
@@ -1104,9 +1099,8 @@ $('settings').addEventListener('click', async (e) => {
   } else if (id === 'open-trash') {
     location.hash = '#/trash';
   } else if (id === 'sync-retry') {
-    notes.loadNotes();
-    setSyncStatus(navigator.onLine ? 'reconnecting' : 'offline', navigator.onLine ? 'Refreshing…' : 'Offline, changes will sync when reconnected');
-    notes.replayOutbox().catch(() => {});
+    notes.loadNotes().catch(() => {});
+    notes.replayOutbox();
   } else if (id === 'logout') {
     // The next person to sign in on this browser shouldn't get these reminders.
     await setReminders(false).catch(() => {});

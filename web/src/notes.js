@@ -14,6 +14,7 @@ import { registry, onRegistryChange } from './plugin-api.js';
 import { buzz } from './haptics.js';
 import { askConfirm, askText, editTodo, pickFolder, pickFromList, pickVersion, shareNote, viewPdf } from './dialogs.js';
 import { fillTemplate, templatesIn } from './templates.js';
+import { newId, ownEntries, queue, unqueue, waiting } from './outbox.js';
 
 const $ = (id) => document.getElementById(id);
 const ic = (name, slot, more = '') => `<m3e-icon name="${esc(name)}"${slot ? ` slot="${slot}"` : ''}${more}></m3e-icon>`;
@@ -23,8 +24,9 @@ const SAVE_DELAY = 700;
 // The open note is checked this often too, in case the live change stream is down.
 const POLL_MS = 30_000;
 const recentRevisions = new Map();
+const draftPrefix = 'sink:account-unsaved:';
 const draftKey = (path, owner = draftOwner) =>
-  owner == null ? `sink:unsaved:${path}` : 'sink:account-unsaved:' + JSON.stringify([owner, path]);
+  owner == null ? `sink:unsaved:${path}` : draftPrefix + JSON.stringify([owner, path]);
 let draftOwner = null;
 const newDraftPrefix = 'sink:new-draft:';
 const newDraftKey = (id) => newDraftPrefix + JSON.stringify([draftOwner, id]);
@@ -61,7 +63,8 @@ function serializeMeta(task) {
   return run;
 }
 
-const retryableMeta = (err) => err instanceof TypeError || (err instanceof ApiError && (err.status >= 500 || err.status === 409));
+const unreachable = (err) => err instanceof TypeError || (err instanceof ApiError && err.status >= 500);
+const retryableMeta = (err) => unreachable(err) || (err instanceof ApiError && err.status === 409);
 const isQueuedMeta = (changes) => Object.keys(changes).every((key) => key === 'pinned' || key === 'color');
 
 function scheduleMetaRetry() {
@@ -515,26 +518,18 @@ function renderGrid() {
   }
 }
 
+/** New notes this tab is keeping until they have a file, newest first. */
+export const newDrafts = () =>
+  ownEntries(sessionStorage, newDraftPrefix, draftOwner)
+    .filter(([id]) => validDraftId(id) && readNewDraft(id))
+    .map(([id, draft]) => ({ id, ...draft, at: Number(id.split('-')[0]) }))
+    .sort((a, b) => b.at - a.at);
+
 function renderDrafts() {
   const section = $('notes-drafts');
-  const drafts = [];
-  if (draftOwner) {
-    try {
-      // The ID consists of letters, digits and a hyphen, so it needs no JSON escaping.
-      const prefix = newDraftKey('').slice(0, -2);
-      for (let i = 0; i < sessionStorage.length; i++) {
-        const key = sessionStorage.key(i);
-        if (!key?.startsWith(prefix) || !key.endsWith('"]')) continue;
-        const id = key.slice(prefix.length, -2);
-        if (!validDraftId(id)) continue;
-        const draft = readNewDraft(id);
-        if (draft) drafts.push({ id, ...draft });
-      }
-    } catch {}
-  }
+  const drafts = newDrafts();
   section.hidden = !drafts.length;
   $('draft-links').innerHTML = drafts
-    .sort((a, b) => Number(b.id.split('-')[0]) - Number(a.id.split('-')[0]))
     .map(({ id, folder, text }) =>
       `<m3e-button variant="tonal" size="small" data-draft-route="${esc(draftHash(folder, id))}">Resume: ${esc(draftTitle(text).slice(0, 60) || 'Untitled')}</m3e-button>`,
     ).join('');
@@ -744,7 +739,7 @@ export async function quickTodo() {
   const text = await askText({ title: 'New todo', label: 'Todo', action: 'Add' });
   if (!text) return;
   try {
-    toast(addedMessage(await api.addTodo({ text, natural: true })));
+    toast(addedMessage(await addTodo({ text, natural: true })));
     if (!$('todos').hidden) loadTodos();
   } catch (err) {
     toast(err.message);
@@ -1501,13 +1496,32 @@ function readNewDraft(id) {
 
 function clearNewDraft() {
   if (!draftOwner) return;
+  unqueue(draftOwner, screen.draftId);
   try {
     sessionStorage.removeItem(newDraftKey(screen.draftId));
   } catch {}
 }
 
+// An open note's edits reach the server from its editor. The lock keeps every tab's outbox away from its draft
+// meanwhile: sent over REST too, the text would land in the live document twice.
+let held = null;
+const noteLock = (path) => `sink:note:${JSON.stringify([draftOwner, path])}`;
+function holdNote(path) {
+  const name = path && draftOwner != null && navigator.locks ? noteLock(path) : null;
+  if (held?.name === name) return held?.ready;
+  held?.release();
+  held = null;
+  if (!name) return;
+  const ready = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  navigator.locks.request(name, { mode: 'shared' }, () => (ready.resolve(), released.promise)).catch(ready.resolve);
+  held = { name, ready: ready.promise, release: released.resolve };
+  return held.ready;
+}
+
 /** Keeps unsaved text in the browser, so a crash or a dead NAS doesn't lose it. */
 function stashUnsaved() {
+  holdNote(screen.path);
   if (!dirty()) return live() ? clearLiveDraft() : clearUnsaved(screen.path);
   let { hash: base } = screen;
   let text = screen.editor.getText();
@@ -1568,6 +1582,92 @@ function clearLiveDraft() {
   if (!screen.retainedDraft || rawUnsaved(screen.path) !== screen.retainedDraft) clearUnsaved(screen.path);
 }
 
+/** Notes with unsaved edits in this browser, except the one open here (its editor is seeing to them). */
+export const unsavedDrafts = () =>
+  ownEntries(localStorage, draftPrefix, draftOwner)
+    .filter(([path, draft]) => typeof draft?.text === 'string' && !(screen.editor && path === screen.path))
+    .map(([path, draft]) => ({ path, at: draft.at }));
+export const outbox = () => waiting(draftOwner);
+export const discardWaiting = (id) => unqueue(draftOwner, id);
+
+let replaying = null;
+let replayTimer;
+/** Sends what's waiting: todos, new notes, and edits to notes that aren't open anywhere. */
+export function replayOutbox() {
+  replaying ??= sendWaiting()
+    .catch(() => {})
+    .finally(() => {
+      replaying = null;
+      clearTimeout(replayTimer);
+      if (outbox().length || unsavedDrafts().length) replayTimer = setTimeout(replayOutbox, 2 * POLL_MS);
+      document.dispatchEvent(new CustomEvent('sink:outbox'));
+    });
+  return replaying;
+}
+
+async function sendWaiting() {
+  const owner = draftOwner;
+  if (!outbox().length && !unsavedDrafts().length) return;
+  // Another tab may have signed in as someone else since: this is theirs to never see.
+  if ((await api.me()).subject !== owner) return;
+  let sent = 0;
+  // One the server won't take, or can't just now, doesn't hold up the rest.
+  const attempt = async (send) => {
+    if (owner !== draftOwner) return;
+    try {
+      if (await send()) sent++;
+    } catch (err) {
+      if (err instanceof Unauthorized || err instanceof TypeError) throw err;
+    }
+  };
+  try {
+    for (const item of outbox()) await attempt(() => (item.kind === 'todo' ? sendTodo(owner, item) : sendNewNote(owner, item)));
+    for (const { path } of unsavedDrafts()) await attempt(() => sendDraft(owner, path));
+  } finally {
+    if (sent) {
+      loadNotes().catch(() => {});
+      loadTodoBadge();
+      if (!$('todos').hidden) loadTodos();
+    }
+  }
+}
+
+async function sendTodo(owner, item) {
+  await api.addTodo(item.body);
+  unqueue(owner, item.id, item);
+  return true;
+}
+
+async function sendNewNote(owner, item) {
+  // Open here, or about to be: the editor saves it.
+  if ((screen.editor && !screen.path && screen.draftId === item.id) || location.hash.includes(item.id)) return false;
+  await api.createNote({ folder: item.folder, title: draftTitle(item.text), content: item.text, client_id: item.id });
+  unqueue(owner, item.id, item);
+  if (readNewDraft(item.id)?.text === item.text) sessionStorage.removeItem(newDraftKey(item.id));
+  return true;
+}
+
+/** Without locks (plain http) there's no telling whether a tab has the note open: its draft waits for the next open. */
+const sendDraft = (owner, path) =>
+  navigator.locks?.request(noteLock(path), { ifAvailable: true }, async (lock) => {
+    const raw = rawUnsaved(path, owner);
+    const draft = parseUnsaved(raw);
+    if (!lock || !draft) return false;
+    try {
+      // The note can't open until this is done, so it doesn't wait long.
+      await api.saveNote(path, draft.text, draft.base, { signal: AbortSignal.timeout(15_000) });
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 409)) throw err;
+      const current = err.body?.current;
+      if (!current || normalizeLineEndings(current.content) !== normalizeLineEndings(draft.text)) {
+        const copy = await api.createNote({ folder: folderOf(path), title: conflictTitle(path), content: draft.text, client_id: `conflict-${draft.at}` });
+        toast(`${fileName(path)} changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
+      }
+    }
+    if (rawUnsaved(path, owner) === raw) clearUnsaved(path, owner);
+    return true;
+  });
+
 function applyLook() {
   const el = $('note-screen');
   const pinned = pendingLook(screen.path)?.pinned ?? screen.pinned;
@@ -1603,6 +1703,15 @@ export const openNoteInfo = () => ({
   text: screen.editor?.getText() ?? '',
 });
 export const allNotes = () => state.notes;
+const CONFLICT = / \(conflict [^)]+\)( \d+)?(?=(\.excalidraw)?\.md$)/i;
+/** Copies kept when a note had changed elsewhere, each with the note it was a version of (null if that's gone). */
+export const conflictNotes = () =>
+  state.notes
+    .filter((n) => CONFLICT.test(n.path))
+    .map((n) => {
+      const from = n.path.replace(CONFLICT, '').toLowerCase();
+      return { ...n, original: state.notes.find((o) => o.path.toLowerCase() === from)?.path ?? null };
+    });
 export const allFolders = () => state.folders.filter(shownFolder);
 export const currentFolder = () => state.folder;
 export const setOpenMeta = (changes) => setMeta(changes);
@@ -1683,6 +1792,8 @@ export async function openNote(path, { line } = {}) {
     if (!grow) showScreen();
     if (!next && !resume) setStatus('Opening…');
     const note = next ?? await read();
+    if (seq !== openSeq) return;
+    await holdNote(note.path);
     if (seq !== openSeq) return;
     const content = normalizeLineEndings(note.content);
     Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false });
@@ -1885,7 +1996,7 @@ export function newNote() {
   openFromApp(state.folder ? `#/new?folder=${encodeURIComponent(state.folder)}` : '#/new');
 }
 
-function draftHash(folder, id) {
+export function draftHash(folder, id) {
   return `#/new?${folder ? `folder=${encodeURIComponent(folder)}&` : ''}draft=${id}`;
 }
 
@@ -1945,9 +2056,11 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
   await closeEditor();
   if (seq !== openSeq || location.hash !== route) return;
   if (validDraftId(id)) {
-    const draft = readNewDraft(id);
+    const draft = readNewDraft(id) ?? waiting(draftOwner).find((item) => item.id === id);
     if (draft) ({ folder, text } = draft);
-  } else id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // Sent since: a new note under its id would be taken for more of that one.
+    else id = newId();
+  } else id = newId();
   // Clean shared text out of the address once it's in the draft.
   history.replaceState(history.state, '', draftHash(folder, id));
   Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true });
@@ -2033,7 +2146,7 @@ function save() {
 
 /** Nothing written yet: only whitespace, a bare heading mark, or a /command being typed. */
 const blank = (text) => !text.replace(/(^|\s)\/[\w-]*$/, '').replace(/^#+[ \t]*$/gm, '').trim();
-const draftTitle = (text) =>
+export const draftTitle = (text) =>
   /^#\s+(.+)$/m.exec(text)?.[1] ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60);
 
 async function doSave() {
@@ -2054,15 +2167,18 @@ async function doSave() {
   setStatus('Saving…');
   try {
     if (!screen.path) {
-      const created = await api.createNote({ folder: screen.folder, title: draftTitle(text), content: text });
+      const created = await api.createNote({ folder: screen.folder, title: draftTitle(text), content: text, client_id: screen.draftId });
       clearNewDraft();
       renderDrafts();
-      Object.assign(screen, { path: created.path, hash: created.hash, saved: text });
+      // An earlier try had got through: `content` is what it saved, and the rest is still to save.
+      const saved = normalizeLineEndings(created.content ?? text);
+      Object.assign(screen, { path: created.path, hash: created.hash, saved });
+      holdNote(created.path);
       rememberRevision(created.mtime);
       if (location.hash === draftHash(screen.folder, screen.draftId)) history.replaceState(history.state, '', noteHash(created.path));
       applyLook();
       // A file now: open to live editing (anything typed while it was being made is sent along when it connects).
-      screen.live?.start({ text, hash: created.hash });
+      screen.live?.start({ text: saved, hash: created.hash });
     } else {
       const saved = await api.saveNote(screen.path, text, screen.hash);
       Object.assign(screen, { hash: saved.hash, saved: text });
@@ -2077,6 +2193,12 @@ async function doSave() {
     screen.failures++;
     setStatus(navigator.onLine ? "Can't save, retrying" : 'Offline, will save', 'error');
     if (screen.path) stashUnsaved();
+    else if (draftOwner != null && unreachable(err)) {
+      // This tab keeps new drafts too, but only while it's open.
+      try {
+        queue(draftOwner, screen.draftId, { kind: 'note', folder: screen.folder, text });
+      } catch {}
+    }
     screen.timer = setTimeout(save, Math.min(30_000, 2000 * 2 ** Math.min(screen.failures, 4)));
   }
 }
@@ -2182,6 +2304,8 @@ let changes = null;
 export function listenForChanges() {
   if (changes || typeof EventSource === 'undefined') return;
   const source = (changes = new EventSource('/api/events'));
+  const status = (state) => document.dispatchEvent(new CustomEvent('sink:sync', { detail: state }));
+  source.addEventListener('error', () => status('reconnecting'));
   window.addEventListener('online', retryPendingMeta);
   source.addEventListener('change', (e) => {
     let change;
@@ -2207,7 +2331,9 @@ export function listenForChanges() {
   // in between was never sent: catch up on everything shown.
   let connected = false;
   source.addEventListener('ready', () => {
+    status('online');
     retryPendingMeta();
+    replayOutbox();
     if (!connected) return void (connected = true);
     if (screen.path) refreshOpenNote();
     refreshSoon();
@@ -2259,7 +2385,7 @@ async function linkMention(path, { src, hash, start, text }) {
   if (screen.path === path) renderBacklinks(path, { open: true });
 }
 async function closeEditor() {
-  if (!screen.editor) return;
+  if (!screen.editor) return void holdNote(null);
   clearInterval(screen.poll);
   await flush();
   // Another open or close finished it while the save was out.
@@ -2294,6 +2420,8 @@ async function closeEditor() {
   screen.editor.destroy();
   screen.editor = null;
   screen.path = null;
+  holdNote(null);
+  document.dispatchEvent(new CustomEvent('sink:outbox'));
   $('note-links').hidden = true;
   $('note-screen').classList.remove('expanded');
   $('note-expand').querySelector('m3e-icon').setAttribute('name', 'open_in_full');
@@ -2836,7 +2964,22 @@ export function paintTodoBadge() {
 const shortDate = (iso) => new Date(`${iso}T12:00`).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 
 /** "Added for Tue 3 Nov, 6 pm" when quick add read a date off the text. */
-function addedMessage({ path, due, time }) {
+/** Adds a todo, or keeps it to send later if the server can't be reached. */
+async function addTodo(body) {
+  const id = newId();
+  const once = { ...body, client_id: id };
+  try {
+    return await api.addTodo(once);
+  } catch (err) {
+    if (draftOwner == null || !unreachable(err)) throw err;
+    // Sent tomorrow, its "tomorrow" still means the day after today.
+    queue(draftOwner, id, { kind: 'todo', body: { ...once, today: new Date().toLocaleDateString('sv') } });
+    return { queued: true };
+  }
+}
+
+function addedMessage({ path, due, time, queued }) {
+  if (queued) return 'Kept here, and added once the server can be reached';
   const where = path === 'Todo.md' ? '' : ` to ${fileName(path)}`;
   if (!due) return `Added${where || ' to Todo.md'}`;
   const at = time ? `, ${new Date(`${due}T${time.padStart(5, '0')}`).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : '';
@@ -3089,8 +3232,8 @@ function wireTodos() {
     const due = $('todo-date').value || undefined;
     const time = $('todo-time').value || undefined;
     try {
-      const added = await api.addTodo({ text, due, time, natural: true });
-      if (added.due && !due) toast(addedMessage(added));
+      const added = await addTodo({ text, due, time, natural: true });
+      if (added.queued || (added.due && !due)) toast(addedMessage(added));
       $('todo-text').value = '';
       $('todo-date').value = $('todo-time').value = '';
       autoDate = false;

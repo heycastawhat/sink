@@ -73,6 +73,11 @@ database loses nothing a rescan can't rebuild.
   settings page, New menu, keyboard shortcuts (Cmd/Ctrl+K switcher, `n`, `/`).
 - `notes.js` grid, cards (formatted excerpts), Recent row, folders/tree/tags sidebar, search (`#tag` filters
   locally), note screen (editor, autosave, conflicts, history, share, archive, backlinks), todos, trash, live changes.
+- `outbox.js` todos and new notes the server hasn't got yet (localStorage, per account); `replayOutbox` in `notes.js`
+  sends them, plus unsaved drafts of notes no tab has open. A Web Lock per open note (`holdNote`) keeps drafts away from
+  the outbox while a live document may still send the same edits; without it they'd land twice. What it creates carries a
+  `client_id`, which the server (`once.ts`) answers once. Settings → Sync and conflicts lists what's waiting and merges
+  conflict copies.
 - `editor.js` CodeMirror live preview (headings, tasks, callouts, tables, wikilinks, images, plugin code blocks,
   properties widget, slash commands incl. `/table`, `/template`, table editing in `table-edit.js` (Tab/Enter between
   cells with padded columns, a row/column toolbar, Enter after `| a | b |` or a spreadsheet paste makes a table), `![[Note]]`/`![[Note#Heading]]` embeds as nested read-only

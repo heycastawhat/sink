@@ -70,7 +70,7 @@ export const api = {
   moveNote: (from, to) => request('/notes/move', json('POST', { from, to })),
   duplicateNote: (path) => request('/notes/duplicate', json('POST', { path })),
   createFolder: (path) => request('/notes/folders', json('POST', { path })),
-  trashNote: (path) => request(`/notes/file?${p(path)}`, { method: 'DELETE' }),
+  trashNote: (path, baseHash) => request(`/notes/file?${p(path)}${baseHash ? `&base_hash=${baseHash}` : ''}`, { method: 'DELETE' }),
   trash: () => request('/notes/trash'),
   restoreNote: (path) => request('/notes/trash/restore', json('POST', { path })),
   deleteForever: (path) => request(`/notes/trash?${p(path)}`, { method: 'DELETE' }),
