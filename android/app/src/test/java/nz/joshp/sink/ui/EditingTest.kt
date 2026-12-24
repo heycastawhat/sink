@@ -1,6 +1,7 @@
 package nz.joshp.sink.ui
 
 import nz.joshp.sink.data.LiveHandoff
+import nz.joshp.sink.data.LiveState
 import nz.joshp.sink.data.Note
 import nz.joshp.sink.data.NoteMeta
 import nz.joshp.sink.data.PendingEdit
@@ -41,6 +42,22 @@ class EditingTest {
 
         editor.path = "Other.md"
         assertNull(editor.pendingEdit()?.live)
+    }
+
+    @Test
+    fun anUnconfirmedLiveFlushFallsBackEvenWhileTheSocketLooksConnected() {
+        val editor = offlineEditor(edit.text).apply {
+            liveMode = true
+            queued = null
+        }
+        val flush = LiveState(connected = true, bound = true, pending = true)
+
+        assertTrue(editor.needsLiveFallback(flush))
+        assertEquals(edit.copy(at = 0), editor.pendingEdit()?.copy(at = 0))
+        assertFalse(editor.needsLiveFallback(flush.copy(pending = false)))
+
+        editor.liveMode = false
+        assertFalse(editor.needsLiveFallback(flush))
     }
 
     @Test
