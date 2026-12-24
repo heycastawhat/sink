@@ -296,6 +296,15 @@ export function parseLinks(content: string): { target: string; line: string }[] 
       } catch {}
       targets.add(norm(href));
     }
+    // Images embedded by path (`![](attachments/scan.png)`), so a private note's are known to be its own.
+    for (const m of raw.matchAll(/!\[[^\]\n]*\]\((?:<([^>\n]+)>|([^)\s]+))[^)\n]*\)/g)) {
+      let href = (m[1] ?? m[2])!;
+      if (/^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
+      try {
+        href = decodeURIComponent(href);
+      } catch {}
+      targets.add(norm(href));
+    }
     targets.delete("");
     const line = raw.trim().slice(0, 240);
     for (const target of targets) out.push({ target, line });
@@ -448,6 +457,11 @@ export class Vault {
     if (limited() && this.isPrivate(path)) throw new VaultError(404, "note not found");
   }
 
+  /** As `hide`, and when the note is gone too: its history outlives its row, which is what said it was private. */
+  private hideVersions(path: string) {
+    if (limited() && this.row(path)?.private !== 0) throw new VaultError(404, "note not found");
+  }
+
   /** SQL that leaves out private notes (table alias `n`) for a caller that may not see them. */
   private get shown() {
     return limited() ? "n.private = 0" : "1";
@@ -458,10 +472,13 @@ export class Vault {
    * see embeds too stays visible.
    */
   private isPrivateFile(path: string) {
-    const refs = [basename(path).toLowerCase(), path.toLowerCase()];
+    // The full path and every shorter end of it: an embed's path may be relative to its note.
+    const refs = path.toLowerCase().split("/").map((_, i, parts) => parts.slice(i).join("/"));
     const embeds = this.db
-      .query<{ private: number }, [string, string]>("SELECT DISTINCT n.private FROM links l JOIN notes n ON n.path = l.src WHERE l.target IN (?, ?)")
-      .all(...(refs as [string, string]))
+      .query<{ private: number }, string[]>(
+        `SELECT DISTINCT n.private FROM links l JOIN notes n ON n.path = l.src WHERE l.target IN (${refs.map(() => "?").join(", ")})`,
+      )
+      .all(...refs)
       .map((r) => r.private);
     return embeds.includes(1) && !embeds.includes(0);
   }
@@ -1005,7 +1022,7 @@ export class Vault {
   /** A note's earlier versions, newest first: when, how big, and how it starts. */
   versions(path: string): { id: number; at: number; size: number; preview: string }[] {
     path = cleanPath(path, "note");
-    this.hide(path);
+    this.hideVersions(path);
     return this.db
       .query<{ id: number; at: number; size: number; preview: string }, [string]>(
         // Enough to get past long frontmatter before taking the words.
@@ -1027,7 +1044,7 @@ export class Vault {
 
   /** One earlier version's full text. */
   version(path: string, id: number): { id: number; at: number; content: string } {
-    this.hide(cleanPath(path, "note"));
+    this.hideVersions(cleanPath(path, "note"));
     const v = this.db
       .query<{ id: number; at: number; content: string }, [number, string]>("SELECT id, at, content FROM versions WHERE id = ? AND path = ?")
       .get(id, cleanPath(path, "note"));
@@ -1145,6 +1162,8 @@ export class Vault {
       await atomicWrite(abs, content);
       const st = await stat(abs);
       const m = this.index(path, content, st.size, Math.floor(st.mtimeMs));
+      // A share left by a note that went from here outside Sink isn't this new note's.
+      if (current === null) this.db.query("DELETE FROM shares WHERE path = ?").run(path);
       this.emit({ type: current === null ? "note.created" : "note.updated", path, source: "sink" });
       return m;
     } catch (err) {
@@ -1261,6 +1280,8 @@ export class Vault {
    * OR REPLACE: stale state left at the destination gives way.
    */
   private repath(from: string, to: string, folder: boolean, tables = ["versions", "shares", "live_docs"]) {
+    // Nothing was at `to`, so a share there is a stale one: what arrives mustn't be public through it.
+    this.db.query("DELETE FROM shares WHERE path = ? OR substr(path, 1, ?) = ?").run(to, chars(to) + 1, to + "/");
     for (const table of tables) {
       if (!folder) this.db.query(`UPDATE OR REPLACE ${table} SET path = ? WHERE path = ?`).run(to, from);
       else
@@ -1439,6 +1460,14 @@ export class Vault {
     try {
       const src = await this.abs(`${TRASH}/${rel}`);
       if (!(await stat(src)).isDirectory()) throw new VaultError(400, "not a folder");
+      // Restoring a published note publishes it again, which an assistant may not do.
+      if (limited()) {
+        for (const e of await readdir(src, { recursive: true, withFileTypes: true })) {
+          if (!e.isFile() || !e.name.toLowerCase().endsWith(".md")) continue;
+          const was = parseNote(e.name, await readFile(join(e.parentPath, e.name), "utf8"));
+          if (was.publish || was.searchable) throw new VaultError(403, "not allowed with this token");
+        }
+      }
       dest = await this.place(rel, true, (n) => (n ? `${original} ${n}` : original));
       // Notes trashed later into this folder came back with it: their own rows would purge whatever is there next.
       this.db.query("DELETE FROM trash WHERE substr(path, 1, ?) = ?").run(chars(rel) + 1, rel + "/");
@@ -1481,7 +1510,11 @@ export class Vault {
       const from = trashOrigin(this.trashRows(), rel);
       const pdf = /\.pdf$/i.test(from?.original ?? rel);
       if (!pdf) cleanPath(rel, "note");
-      if (!pdf && limited() && parseNote(rel, await readFile(src, "utf8")).private) throw new VaultError(404, "note not found");
+      if (!pdf && limited()) {
+        const was = parseNote(rel, await readFile(src, "utf8"));
+        if (was.private) throw new VaultError(404, "note not found");
+        if (was.publish || was.searchable) throw new VaultError(403, "not allowed with this token");
+      }
       const original = cleanPath(from?.original ?? rel, pdf ? "file" : "note");
       const ext = pdf ? extname(original) : original.toLowerCase().endsWith(".excalidraw.md") ? ".excalidraw.md" : ".md";
       const stem = original.slice(0, -ext.length);

@@ -461,6 +461,10 @@ export const migrations: string[] = [
   `
   CREATE TABLE missing (path TEXT PRIMARY KEY, at INTEGER NOT NULL);
   `,
+  // Notes are read differently now: images embedded by path are links, and code can't open a comment or a fence.
+  `
+  UPDATE notes SET mtime = 0;
+  `,
 ];
 
 export function openDb(path: string): Database {

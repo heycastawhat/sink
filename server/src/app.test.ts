@@ -563,6 +563,18 @@ describe("mcp", () => {
 });
 
 describe("oauth for mcp connectors", () => {
+  test("connecting an app with a long state still gets to sign-in", async () => {
+    const register = await setup.app.request("/oauth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: ["https://c.test/cb"] }),
+    });
+    const { client_id } = (await register.json()) as any;
+    const query = new URLSearchParams({ client_id, response_type: "code", code_challenge: "x".repeat(43), code_challenge_method: "S256", state: "s".repeat(1900) });
+    const authorize = await setup.app.request(`/oauth/authorize?${query}`);
+    expect((await setup.app.request(authorize.headers.get("location")!)).status).toBe(302);
+  });
+
   const verifier = "v".repeat(50);
   const listTools = (token: string) =>
     setup.app.request("/mcp", {
@@ -739,6 +751,79 @@ describe("notes", () => {
     });
   const file = (rel: string) => join(setup.vaultDir, rel);
   const q = (path: string) => `/api/notes/file?path=${encodeURIComponent(path)}`;
+
+  test("private notes: an image embedded by markdown path is hidden from assistants too", async () => {
+    const mcp = setup.auth.issueToken("assistant", "abc123", "mcp");
+    mkdirSync(file("attachments"));
+    writeFileSync(file("attachments/passport.png"), png);
+    writeFileSync(file("Secret.md"), "---\nprivate: true\n---\n![scan](attachments/passport.png)\n");
+    await setup.vault.scan();
+    expect(((await (await get(mcp, "/api/notes/attachments")).json()) as any).items).toEqual([]);
+    expect((await get(mcp, "/api/notes/attachment?name=passport.png")).status).toBe(404);
+    expect((await get(await login(), "/api/notes/attachment?name=passport.png")).status).toBe(200);
+  });
+
+  for (const how of ["created", "moved"]) {
+    test(`a note ${how} where a shared one was removed outside Sink isn't public through the old link`, async () => {
+      const token = await login();
+      await send(token, "POST", "/api/notes", { title: "Untitled", content: "party plan" });
+      const share = (await (await send(token, "POST", "/api/notes/share", { path: "Untitled.md" })).json()) as any;
+      rmSync(file("Untitled.md"));
+      await setup.vault.scan();
+      if (how === "created") await send(token, "POST", "/api/notes", { title: "Untitled", content: "my salary" });
+      else {
+        await send(token, "POST", "/api/notes", { title: "Draft", content: "my salary" });
+        await send(token, "POST", "/api/notes/move", { from: "Draft.md", to: "Untitled.md" });
+      }
+      expect(await (await setup.app.request(`/api/public/share/${share.id}`)).text()).not.toContain("salary");
+    });
+  }
+
+  test("a share link still follows its note when that's renamed", async () => {
+    const token = await login();
+    await send(token, "POST", "/api/notes", { title: "Plan", content: "party plan" });
+    const share = (await (await send(token, "POST", "/api/notes/share", { path: "Plan.md" })).json()) as any;
+    await send(token, "POST", "/api/notes/move", { from: "Plan.md", to: "plan.md" });
+    await send(token, "POST", "/api/notes/move", { from: "plan.md", to: "Party.md" });
+    expect(await (await setup.app.request(`/api/public/share/${share.id}`)).text()).toContain("party plan");
+  });
+
+  test("live events: the stream ends when its token is revoked", async () => {
+    const owner = await login();
+    const phone = setup.auth.issueToken("Lost phone", "abc123");
+    const reader = (await get(phone, "/api/events")).body!.getReader();
+    await reader.read();
+    await send(owner, "DELETE", `/api/auth/tokens/${setup.auth.check(phone)!.id}`);
+    await send(owner, "POST", "/api/notes", { title: "After revoke" });
+    const got = await Promise.race([reader.read().then((r) => new TextDecoder().decode(r.value)), Bun.sleep(300).then(() => "")]);
+    await reader.cancel();
+    expect(got).not.toContain("After revoke");
+  });
+
+  test("private notes: history stays hidden from assistants after the file goes outside Sink", async () => {
+    const owner = await login();
+    const mcp = setup.auth.issueToken("assistant", "abc123", "mcp");
+    const made = (await (await send(owner, "POST", "/api/notes", { title: "Secret", content: "---\nprivate: true\n---\nthe code is 1234\n" })).json()) as any;
+    await send(owner, "PUT", q("Secret.md"), { content: "---\nprivate: true\n---\nnew\n", base_hash: made.hash });
+    rmSync(file("Secret.md"));
+    await setup.vault.scan();
+    const id = ((await (await get(owner, "/api/notes/versions?path=Secret.md")).json()) as any).items[0].id;
+    expect(await (await get(mcp, `/api/notes/versions/${id}?path=Secret.md`)).text()).not.toContain("1234");
+    expect((await get(mcp, "/api/notes/versions?path=Secret.md")).status).toBe(404);
+  });
+
+  test("an assistant can't republish a trashed note by restoring it", async () => {
+    const owner = await login();
+    const mcp = setup.auth.issueToken("assistant", "abc123", "mcp");
+    await send(owner, "PUT", "/api/publish", { handle: "sam" });
+    for (const folder of ["", "Box"]) {
+      await send(owner, "POST", "/api/notes", { folder, title: "Oops", content: "---\npublish: true\n---\nhome address" });
+      await send(owner, "DELETE", q(folder || "Oops.md"));
+      const res = await send(mcp, "POST", "/api/notes/trash/restore", { path: folder || "Oops.md" });
+      const page = await setup.app.request(`/api/public/pages/sam/note?path=${folder ? "Box/" : ""}Oops.md`);
+      expect([res.status, page.status]).toEqual([403, 404]);
+    }
+  });
 
   test("a new note sent again after a lost reply is made once, and never loses newer typing", async () => {
     const token = await login();

@@ -2,7 +2,7 @@ import type { Server, ServerWebSocket } from "bun";
 import diff from "fast-diff";
 import type { Context } from "hono";
 import * as Y from "yjs";
-import { cleanPath, isBoard, MAX_NOTE_BYTES, splitFrontmatter, VaultError, type Note, type NoteMeta, type Vault, type VaultEvent } from "./notes";
+import { assistantWrites, cleanPath, isBoard, MAX_NOTE_BYTES, splitFrontmatter, VaultError, type Note, type NoteMeta, type Vault, type VaultEvent } from "./notes";
 
 /**
  * Live co-editing: everyone with a note open (signed in, or through an editable share link) edits one copy of it held
@@ -570,7 +570,7 @@ export class LiveHub {
     const room = this.rooms.get(e.path);
     if (!room) return;
     if (e.type === "note.deleted") room.gone();
-    else if (e.type === "note.updated" || e.type === "note.created") void room.checkFile();
+    else if (e.type === "note.updated" || e.type === "note.created") void assistantWrites.exit(() => room.checkFile());
   }
 
   store(path: string, guid: string, state: Uint8Array, hash: string) {
@@ -625,10 +625,10 @@ export function liveFor(vault: Vault): LiveHub {
 
 // ---- WebSockets: Bun.serve's `websocket` handlers hand each socket to the room it was opened for
 
-type SocketData = { open(ws: ServerWebSocket<SocketData>): void; message(data: string | Uint8Array): void; close(): void };
+type SocketData = { open(ws: ServerWebSocket<SocketData>): void; message(ws: ServerWebSocket<SocketData>, data: string | Uint8Array): void; close(): void };
 export const liveSocket = {
   open: (ws: ServerWebSocket<SocketData>) => ws.data.open(ws),
-  message: (ws: ServerWebSocket<SocketData>, data: string | Buffer) => ws.data.message(data),
+  message: (ws: ServerWebSocket<SocketData>, data: string | Buffer) => ws.data.message(ws, data),
   close: (ws: ServerWebSocket<SocketData>) => ws.data.close(),
 };
 
@@ -636,7 +636,7 @@ export const liveSocket = {
  * Upgrades the request to a live socket in `room`. A plain GET (no upgrade) gets 426: the client asks that way after a
  * socket fails, to tell "live editing is here, the connection dropped" from a refusal.
  */
-export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, "send" | "close">) {
+export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, "send" | "close">, active: () => boolean = () => true) {
   const server = c.env as Server<SocketData> | undefined;
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket" || typeof server?.upgrade !== "function")
     return c.json({ error: "live editing needs a WebSocket" }, 426);
@@ -644,14 +644,14 @@ export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, 
   const data: SocketData = {
     open(ws) {
       try {
-        peer = room.join({ ...init, send: (d) => void ws.send(d), close: () => ws.close() });
+        peer = room.join({ ...init, send: (d) => void (active() ? ws.send(d) : ws.close()), close: () => ws.close() });
       } catch (err) {
         if (!(err instanceof LiveError)) throw err;
         ws.send(JSON.stringify({ t: "refused", error: err.message, status: err.status }));
         ws.close();
       }
     },
-    message: (d) => peer && room.receive(peer, d),
+    message: (ws, d) => (active() ? peer && room.receive(peer, d) : ws.close()),
     close() {
       if (peer) room.leave(peer.conn);
       peer = null;
@@ -661,7 +661,7 @@ export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, 
 }
 
 /** Signed in: `/api/live?path=…`. Full-scope tokens only (see app.ts). */
-export async function signedInSocket(c: Context, vault: Vault, subject: string, name: string, publicUrls: string[]) {
+export async function signedInSocket(c: Context, vault: Vault, subject: string, name: string, publicUrls: string[], active: () => boolean) {
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket") return c.json({ error: "live editing needs a WebSocket" }, 426);
   // The browser sends the session cookie with a socket from any page, so it must come from Sink's own.
   const origin = c.req.header("origin");
@@ -673,5 +673,5 @@ export async function signedInSocket(c: Context, vault: Vault, subject: string, 
     if (err instanceof LiveError || err instanceof VaultError) return c.json({ error: err.message }, err.status);
     throw err;
   }
-  return liveSocketResponse(c, room, { principal: `owner:${subject}`, name, view: "full", editor: true });
+  return liveSocketResponse(c, room, { principal: `owner:${subject}`, name, view: "full", editor: true }, active);
 }

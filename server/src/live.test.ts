@@ -170,6 +170,38 @@ const write = (path: string, content: string, baseHash: string, doc?: Y.Doc) =>
   });
 
 describe("live editing", () => {
+  test("a revoked sign-in's open socket can't go on editing", async () => {
+    await put("Revoked.md", "hello\n");
+    const phone = s.auth.issueToken("Lost phone", "abc123");
+    const c = new Client().connect(`${s.ws}/api/live?path=Revoked.md`, { authorization: `Bearer ${phone}` });
+    clients.push(c);
+    await until(() => c.synced, "sync");
+    await s.app.request(`/api/auth/tokens/${s.auth.check(phone)!.id}`, { method: "DELETE", headers: { authorization: `Bearer ${s.token}` } });
+    expect(s.auth.check(phone)).toBeNull();
+    c.insert(0, "after revoke ");
+    await Bun.sleep(1500);
+    expect(file("Revoked.md")).toBe("hello\n");
+  });
+
+  for (const [property, theirs] of [["publish", "hello\nfrom assistant\n"], ["private", "---\nprivate: true\n---\nhello\n"]] as const) {
+    test(`an assistant's save doesn't put its limits on the owner's live typing (${property})`, async () => {
+      const note = await put("Both.md", "hello\n");
+      const c = await open("Both.md");
+      const typed = property === "publish" ? "---\npublish: true\n---\n" : " typed";
+      c.insert(property === "publish" ? 0 : 5, typed);
+      await until(() => c.acks > 0, "ack");
+      const res = await s.app.request("/api/notes/file?path=Both.md", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${s.auth.issueToken("assistant", "abc123", "mcp")}`, "content-type": "application/json" },
+        body: JSON.stringify({ content: theirs, base_hash: note.hash }),
+      });
+      expect(res.status).toBe(200);
+      await Bun.sleep(2500);
+      expect(file("Both.md")).toContain(typed);
+      expect(c.closed).toBe(false);
+    });
+  }
+
   for (const delivery of ["discarded", "after fallback", "before fallback"]) {
     test(`a live fallback writes one insertion when socket delivery is ${delivery}`, async () => {
       const initial = await put("Handoff.md", "Hello\n");

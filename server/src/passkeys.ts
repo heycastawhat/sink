@@ -78,7 +78,7 @@ const signInFields = {
   client: z.enum(["web", "android"]).default("web"),
   device: z.string().max(100).optional(),
   challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
-  next: z.string().max(2000).regex(/^\/(?![\/\\])/).optional(),
+  next: z.string().max(8000).regex(/^\/(?![\/\\])/).optional(),
 };
 const registerBody = z.object({ flow: z.string(), invite: z.string(), response: z.any(), device: z.string().max(100).optional() });
 const loginBody = z.object({ flow: z.string(), response: z.any(), ...signInFields });

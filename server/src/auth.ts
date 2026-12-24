@@ -75,6 +75,11 @@ export class Auth {
     return this.issueToken("Calendar feed", subject, "calendar");
   }
 
+  /** Whether a token still works, for connections that outlive the request that opened them. */
+  active(tokenId: string): boolean {
+    return !!this.db.query("SELECT 1 FROM tokens WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)").get(tokenId, now());
+  }
+
   verify(token: string): string | null {
     return this.check(token)?.id ?? null;
   }
@@ -181,7 +186,7 @@ const startQuery = z.object({
   // Apps: S256 of a verifier only the app holds, so an intercepted hand-back code is useless.
   challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
   // A local path only: "/x", never "//host" or "/\host", so it can't become an open redirect.
-  next: z.string().max(2000).regex(/^\/(?![\/\\])/).optional(),
+  next: z.string().max(8000).regex(/^\/(?![\/\\])/).optional(),
 });
 
 const exchangeBody = z.object({

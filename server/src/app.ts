@@ -97,7 +97,7 @@ export function createApp(deps: {
     api.route("/", clipRoutes(space.vault, config.timeZone ?? "UTC", deps.clipAllowHost));
     api.route("/", todoRoutes(space.db, space.vault, config.timeZone ?? "UTC"));
     api.route("/", shareRoutes(space.db, space.vault));
-    api.route("/", eventRoutes(space.vault));
+    api.route("/", eventRoutes(space.vault, (id) => auth.active(id)));
     api.route("/", pushRoutes(space.db, vapid.publicKey));
     api.route("/", prefRoutes(space.db));
     api.notFound((c) => c.json({ error: "not found" }, 404));
@@ -144,7 +144,8 @@ export function createApp(deps: {
   // Live editing's socket needs the Bun server (the request's env), which the per-account API below doesn't get.
   api.get("/live", (c) => {
     const subject = c.get("subject");
-    return signedInSocket(c, spaceOf(subject).vault, subject, users?.nameOf(subject) ?? "You", config.publicUrls);
+    const tokenId = c.get("tokenId");
+    return signedInSocket(c, spaceOf(subject).vault, subject, users?.nameOf(subject) ?? "You", config.publicUrls, () => auth.active(tokenId));
   });
   api.all("*", (c) =>
     spaceApi(spaceOf(c.get("subject"))).fetch(c.req.raw, { tokenId: c.get("tokenId"), scope: c.get("scope"), subject: c.get("subject") }),
