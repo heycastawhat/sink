@@ -36,10 +36,10 @@ internal class TokenStore(context: Context) {
         String(cipher.doFinal(packed.copyOfRange(IV_BYTES, packed.size)), StandardCharsets.UTF_8)
     }.getOrNull()
 
-    private fun key(): SecretKey {
+    // One at a time: two threads each making the key would leave a token nothing can decrypt.
+    private fun key(): SecretKey = synchronized(KEY_LOCK) {
         val store = java.security.KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (store.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).run {
+        (store.getKey(KEY_ALIAS, null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).run {
             init(KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -49,6 +49,7 @@ internal class TokenStore(context: Context) {
     }
 
     private companion object {
+        val KEY_LOCK = Any()
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val KEY_ALIAS = "sink_session_token"
         const val KEY_VALUE = "token"

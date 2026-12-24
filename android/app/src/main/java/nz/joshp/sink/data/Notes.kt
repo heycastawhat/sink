@@ -129,6 +129,7 @@ private val REMINDER_TIME = Regex("""\(@\d{4}-\d{2}-\d{2}[ T](\d{1,2}):(\d{2})\)
 /** A todo's reminder time as HH:mm, if its line has one (a due date alone has none). */
 fun reminderTime(raw: String): String? =
     REMINDER_TIME.find(raw)?.let { "${it.groupValues[1].padStart(2, '0')}:${it.groupValues[2]}" }
+        ?.takeIf { runCatching { java.time.LocalTime.parse(it) }.isSuccess }
 
 /** Where quick todos go (server/src/todos.ts TODO_FILE). */
 const val TODO_NOTE = "Todo.md"
@@ -195,8 +196,10 @@ suspend fun Api.versions(path: String): List<Version> =
 suspend fun Api.versionText(path: String, id: Long): String =
     call(authed(pathUrl("/api/notes/versions/$id", path)).build()) { json.decodeFromString<VersionText>(it).content }
 
-suspend fun Api.createNote(folder: String, title: String, content: String): NoteMeta {
+/** [clientId] is the same on every try, so one whose answer was lost doesn't leave a second note. */
+suspend fun Api.createNote(folder: String, title: String, content: String, clientId: String? = null): NoteMeta {
     val body = buildJsonObject {
+        clientId?.let { put("client_id", it) }
         put("folder", folder)
         put("title", title)
         put("content", content)
@@ -467,8 +470,9 @@ suspend fun Api.editTodo(
 @Serializable
 data class Added(val path: String = TODO_NOTE, val due: String? = null, val time: String? = null)
 
-suspend fun Api.addTodo(text: String, due: String?, time: String?): Added {
+suspend fun Api.addTodo(text: String, due: String?, time: String?, clientId: String): Added {
     val body = buildJsonObject {
+        put("client_id", clientId)
         put("text", text)
         due?.let { put("due", it) }
         if (due != null) time?.let { put("time", it) }
@@ -746,7 +750,9 @@ object NoteSaver {
             if (edit.conflictCopy && edit.path != null) return resolveConflict(context, api, edit, null)
             val meta = if (edit.path == null) {
                 if (edit.text.isBlank()) return SaveResult.Saved(NoteMeta("", ""))
-                api.createNote(edit.folder, titleFor(edit.text), edit.text)
+                val made = api.createNote(edit.folder, titleFor(edit.text), edit.text, edit.key)
+                // An earlier try had got through, with less typed: this text goes over it.
+                if (made.hash == edit.text.encodeUtf8().sha256().hex()) made else api.saveNote(made.path, edit.text, made.hash)
             } else {
                 api.saveNote(edit.path, edit.text, edit.baseHash, live = edit.live)
             }
@@ -791,7 +797,7 @@ object NoteSaver {
         val path = edit.path!!
         val name = path.substringAfterLast('/').removeSuffix(".md")
         val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.US).format(Date())
-        val copy = api.createNote(path.substringBeforeLast('/', ""), "$name (conflict $stamp)", edit.text)
+        val copy = api.createNote(path.substringBeforeLast('/', ""), "$name (conflict $stamp)", edit.text, "copy:" + "$path\n${edit.at}\n${edit.text}".encodeUtf8().sha256().hex())
         store.clearPending(edit.key)
         if (theirs != null) store.saveNote(theirs) else if (!edit.conflictCopy) store.forget(path)
         return SaveResult.Conflict(theirs, copy, edit.text)

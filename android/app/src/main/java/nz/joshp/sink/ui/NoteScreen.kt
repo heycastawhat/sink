@@ -318,7 +318,8 @@ fun NoteScreen(
     // Known from the list already, so the page opens in its card's colour rather than changing once loaded.
     var color by remember { mutableStateOf(vm.state.value.notes.find { it.path == path }?.color) }
     // Where the note is now (it moves when a new one is first saved, renamed or filed), for the toolbar's name and folder.
-    var shownPath by remember { mutableStateOf(path) }
+    // Kept through a rotation, so a new note's screen carries on in its file.
+    var shownPath by rememberSaveable { mutableStateOf(path) }
     var menu by remember { mutableStateOf(false) }
     var moving by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
@@ -788,6 +789,27 @@ fun NoteScreen(
     // Load: the phone's copy first (works offline), then the server's.
     LaunchedEffect(path) {
         if (path == null) {
+            // Rebuilt (a rotation, or back from another note) after this draft was saved or queued: starting blank again
+            // under the same key would write over it.
+            val made = (shownPath ?: store.takeCreated(draftKey))?.let(store::note)
+            val queued = store.pending(draftKey)
+            if (made != null || queued != null) {
+                if (made != null) {
+                    ed.path = made.path
+                    ed.hash = made.hash
+                    ed.saved = made.content
+                    ed.queued = store.pending(made.path)
+                    applyMeta(made)
+                } else {
+                    ed.queued = queued
+                    status = "Offline, will save"
+                }
+                ed.current = ed.queued?.text ?: ed.saved
+                ed.loaded = true
+                loadedNote = ed.current
+                if (ed.dirty) scheduleSave()
+                return@LaunchedEffect
+            }
             val embeds = mutableListOf<String>()
             val failed = mutableListOf<String>()
             if (sharedFiles.isNotEmpty()) status = "Uploading…"
@@ -976,7 +998,25 @@ fun NoteScreen(
         NoteSaver.metaCompleted.collect { note ->
             if (note.path != ed.path || !ed.loaded) return@collect
             ed.pendingMeta = null
-            if (ed.liveMode) applyMeta(note) else refreshOpen()
+            if (ed.liveMode) {
+                applyMeta(note)
+                return@collect
+            }
+            // Only the frontmatter moved: carry on from the new hash, or the next save of what's being typed would conflict.
+            val rebased = saveLock.withLock {
+                readEditor(flush = false)
+                if (ed.queued != null || textAfterMeta(note.content, "", ed.saved) != ed.saved) return@withLock false
+                val text = textAfterMeta(ed.current, ed.saved, note.content)
+                ed.hash = note.hash
+                ed.saved = note.content
+                if (text != ed.current) {
+                    ed.current = text
+                    setEditorText(text)
+                }
+                applyMeta(note)
+                true
+            }
+            if (!rebased) refreshOpen() else if (ed.dirty) scheduleSave()
         }
     }
 
@@ -1399,6 +1439,7 @@ fun NoteScreen(
             if (dest == from) return@launch
             runCatching { api()!!.moveNote(from, dest) }
                 .onSuccess {
+                    store.note(from)?.let { store.saveNote(it.copy(path = dest)) }
                     store.forget(from)
                     vm.renameOpened(from, dest)
                     ed.path = dest

@@ -1,5 +1,6 @@
 package nz.joshp.sink.ui
 
+import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -12,7 +13,9 @@ import androidx.annotation.RequiresApi
 import androidx.compose.ui.graphics.graphicsLayer
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -103,6 +106,8 @@ import nz.joshp.sink.data.Updates
 import nz.joshp.sink.data.Session
 import nz.joshp.sink.data.clipUrl
 import nz.joshp.sink.data.SignIn
+import nz.joshp.sink.reminders.ReminderSync
+import nz.joshp.sink.reminders.Reminders
 import nz.joshp.sink.ui.theme.SinkTheme
 import java.io.File
 
@@ -151,11 +156,11 @@ class MainActivity : ComponentActivity() {
         val openSettings = intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false)
         handleSignIn(intent)
         handleDebugSignIn(intent)
-        openNote.value = noteTarget(intent)
-        // Not on recreation either, or the dialog would come back after a rotation.
-        addingTodo.value = savedInstanceState == null && intent.getBooleanExtra(EXTRA_NEW_TODO, false)
-        // Not again when the activity is recreated (rotation): the files were already copied and opened.
-        if (savedInstanceState == null) {
+        // Only once: a rotation recreates the activity, and Recents relaunches it, with the same intent.
+        val fresh = savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        if (fresh) openNote.value = noteTarget(intent)
+        addingTodo.value = fresh && intent.getBooleanExtra(EXTRA_NEW_TODO, false)
+        if (fresh) {
             handleSharedFiles(intent)
             handleSharedLink(intent)
         }
@@ -358,6 +363,17 @@ class MainActivity : ComponentActivity() {
     private fun LoggedIn(session: Session, openSettings: Boolean) {
         val settings = (application as SinkApp).settings
         val notesVm: NotesViewModel = viewModel(key = "notes:" + session.token)
+        // Android 13+ drops every reminder until this is granted.
+        val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+        var askedNotify by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            if (Build.VERSION.SDK_INT >= 33 && !askedNotify && !Reminders.canNotify(this@MainActivity)) {
+                askedNotify = true
+                askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        // Signing out took the alarms down, and the next periodic sync may be a while.
+        LaunchedEffect(session) { ReminderSync.now(this@MainActivity) }
         val nav = rememberNavController()
         ClearFocusOnNavigation(nav)
         // Settings is a page over Notes (from its menu), so back from it lands there.

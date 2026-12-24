@@ -9,6 +9,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import nz.joshp.sink.reminders.TodoReminders
 
 private val Context.dataStore by preferencesDataStore("settings")
 
@@ -19,6 +20,9 @@ class Settings(private val context: Context) {
     private object Keys {
         val server = stringPreferencesKey("server_url")
         val token = stringPreferencesKey("token")
+
+        /** The token isn't in DataStore, so changing it must change something here or [session] never re-emits. */
+        val sessionRevision = longPreferencesKey("session_revision")
         val dynamicColor = booleanPreferencesKey("dynamic_color")
         val themeMode = stringPreferencesKey("theme_mode")
         val hideFoldered = booleanPreferencesKey("hide_foldered")
@@ -54,6 +58,7 @@ class Settings(private val context: Context) {
         context.dataStore.edit {
             it[Keys.server] = serverUrl
             it.remove(Keys.token)
+            it[Keys.sessionRevision] = (it[Keys.sessionRevision] ?: 0L) + 1
         }
     }
 
@@ -79,8 +84,19 @@ class Settings(private val context: Context) {
     }
 
     suspend fun clearToken() {
-        tokenStore.clear()
+        // The legacy copy first, or a session read meanwhile could migrate it back in.
         context.dataStore.edit { it.remove(Keys.token) }
+        tokenStore.clear()
+        TodoReminders.clear(context)
+        // Last: it takes down the signed-in screen, and with it a caller there.
+        context.dataStore.edit { it[Keys.sessionRevision] = (it[Keys.sessionRevision] ?: 0L) + 1 }
+    }
+
+    /** Drops the plaintext token older versions kept, once the encrypted copy is known to read back. */
+    suspend fun migrateToken() {
+        val old = context.dataStore.data.first()[Keys.token] ?: return
+        val moved = runCatching { (tokenStore.get() ?: old.also(tokenStore::put)) == tokenStore.get() }.getOrDefault(false)
+        if (moved) context.dataStore.edit { it.remove(Keys.token) }
     }
 
     /** Home shows only notes that aren't in a folder; the rest are reached through their folders. */

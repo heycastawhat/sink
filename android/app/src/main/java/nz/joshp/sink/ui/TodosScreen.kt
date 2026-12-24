@@ -217,7 +217,9 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
         ) {
             AddTodo { text, due, time ->
                 haptics.confirm()
-                vm.addTodo(text, due, time)?.let { snackbar.showSnackbar(it) }
+                val added = vm.tryAddTodo(text, due, time)
+                scope.launch { added.fold({ it }, { it.message })?.let { snackbar.showSnackbar(it) } }
+                added.isSuccess
             }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = toolbarClearance(extra = 76.dp)))
@@ -403,7 +405,7 @@ private fun TodoRow(t: Todo, today: String, actions: TodoActions, modifier: Modi
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Outlined.Flag, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.width(3.dp))
-                            Text("Starts " + dayLabel(LocalDate.parse(t.start), today), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Starts " + dayLabel(t.start, today), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     if (t.due != null) {
@@ -514,7 +516,7 @@ private fun EditTodoDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(text.trim(), due, time?.let { "%02d:%02d".format(it.hour, it.minute) }) },
+                onClick = { onSave(text.trim(), due, time?.let { "%02d:%02d".format(java.util.Locale.ROOT, it.hour, it.minute) }) },
                 enabled = text.isNotBlank(),
             ) { Text("Save") }
         },
@@ -543,17 +545,20 @@ private fun EditTodoDialog(
 
 private val HAS_TIME = Regex("""\(@\d{4}-\d{2}-\d{2}[ T]\d""")
 
-private fun dayLabel(date: LocalDate, today: String): String =
-    when (runCatching { ChronoUnit.DAYS.between(LocalDate.parse(today), date) }.getOrDefault(99)) {
+/** [day] as written if the calendar doesn't have it: the server passes on whatever is in the note. */
+internal fun dayLabel(day: String, today: String): String {
+    val date = runCatching { LocalDate.parse(day) }.getOrNull() ?: return day
+    return when (runCatching { ChronoUnit.DAYS.between(LocalDate.parse(today), date) }.getOrDefault(99)) {
         0L -> "today"
         1L -> "tomorrow"
         -1L -> "yesterday"
         in 2..6 -> date.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.getDefault())
         else -> date.format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM))
     }
+}
 
 private fun dueLabel(t: Todo, today: String): String {
-    val day = dayLabel(LocalDate.parse(t.due), today).replaceFirstChar { it.uppercase() }
+    val day = dayLabel(t.due.orEmpty(), today).replaceFirstChar { it.uppercase() }
     val time = t.remindAt?.takeIf { HAS_TIME.containsMatchIn(t.raw) }?.let {
         java.time.Instant.ofEpochMilli(it).atZone(java.time.ZoneId.systemDefault()).toLocalTime()
             .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
@@ -564,7 +569,7 @@ private fun dueLabel(t: Todo, today: String): String {
 /** Text, and optionally a date and a reminder time. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun AddTodo(onAdd: suspend (String, String?, String?) -> Unit) {
+private fun AddTodo(onAdd: suspend (String, String?, String?) -> Boolean) {
     val motion = MaterialTheme.motionScheme
     val scope = rememberCoroutineScope()
     var pickDate by remember { mutableStateOf(false) }
@@ -580,7 +585,15 @@ private fun AddTodo(onAdd: suspend (String, String?, String?) -> Unit) {
             text = ""
             due = null
             time = null
-            scope.launch { onAdd(t, d?.toString(), tm?.let { "%02d:%02d".format(it.hour, it.minute) }) }
+            scope.launch {
+                val added = onAdd(t, d?.toString(), tm?.let { "%02d:%02d".format(java.util.Locale.ROOT, it.hour, it.minute) })
+                // Back in the field to try again, unless something else is being typed there.
+                if (!added && text.isEmpty()) {
+                    text = t
+                    due = d
+                    time = tm
+                }
+            }
         }
     }
     Column(
@@ -615,7 +628,7 @@ private fun AddTodo(onAdd: suspend (String, String?, String?) -> Unit) {
                 time ?: LocalTime.of(9, 0),
                 onPick = {
                     time = it
-                    if (due == null) due = LocalDate.now()
+                    if (due == null) due = LocalDate.now().plusDays(if (it.isAfter(LocalTime.now())) 0 else 1)
                     pickTime = false
                 },
                 onDismiss = { pickTime = false },

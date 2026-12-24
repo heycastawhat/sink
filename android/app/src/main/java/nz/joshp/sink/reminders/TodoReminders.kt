@@ -12,15 +12,33 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import nz.joshp.sink.R
 import nz.joshp.sink.data.Api
+import nz.joshp.sink.data.ApiException
 import nz.joshp.sink.data.Settings
 import nz.joshp.sink.data.Todo
 import nz.joshp.sink.data.todos
 import nz.joshp.sink.data.toggleTodo
 import nz.joshp.sink.data.editTodo
 import nz.joshp.sink.data.reminderTime
-import java.time.LocalDate
+import java.time.Duration
 import java.time.LocalDateTime
+import java.util.Locale
 import nz.joshp.sink.ui.MainActivity
+
+private val REMINDER_DAY = Regex("""\(@(\d{4}-\d{2}-\d{2})""")
+private val DUE_DAY = Regex("""📅\uFE0F?\s*(\d{4}-\d{2}-\d{2})""")
+
+/**
+ * The server's wall clock now, which its times are in (the phone may be in another zone): what the line says, plus the
+ * time since the moment the server said that was.
+ */
+internal fun serverNow(raw: String, remindAt: Long, now: Long): LocalDateTime? = runCatching {
+    val day = (REMINDER_DAY.find(raw) ?: DUE_DAY.find(raw))!!.groupValues[1]
+    LocalDateTime.parse("${day}T${reminderTime(raw) ?: "09:00"}").plus(Duration.ofMillis(now - remindAt))
+}.getOrNull()
+
+/** Alarms to leave alone: those to come, and those due but perhaps not delivered yet (Android may run them late). */
+internal fun trackedReminders(before: Set<String>, upcoming: Set<String>, open: Set<String>): Set<String> =
+    upcoming + (before intersect open)
 
 /**
  * Alarms for todos with a due date or reminder time (`📅 2026-11-02`, `(@2026-11-02 18:00)`). The server works out
@@ -43,7 +61,8 @@ object TodoReminders {
                 .putExtra(TodoReminderReceiver.EXTRA_LINE, t.line)
                 .putExtra(TodoReminderReceiver.EXTRA_RAW, t.raw)
                 .putExtra(TodoReminderReceiver.EXTRA_TEXT, t.text)
-                .putExtra(TodoReminderReceiver.EXTRA_NOTE, t.noteTitle),
+                .putExtra(TodoReminderReceiver.EXTRA_NOTE, t.noteTitle)
+                .putExtra(TodoReminderReceiver.EXTRA_AT, t.remindAt ?: 0L),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
@@ -56,17 +75,28 @@ object TodoReminders {
         val before = prefs.getStringSet(SCHEDULED, emptySet())!!
         val upcoming = todos.filter { (it.remindAt ?: 0) > now }
         for (t in upcoming) am.setWindow(AlarmManager.RTC_WAKEUP, t.remindAt!!, WINDOW_MS, fireIntent(context, t))
-        val keep = upcoming.map { "${id(it)}" }.toSet()
-        for (gone in before - keep) {
-            val request = gone.toIntOrNull() ?: continue
-            PendingIntent.getBroadcast(
-                context,
-                request,
-                Intent(context, TodoReminderReceiver::class.java).setAction(TodoReminderReceiver.ACTION_FIRE),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
-            )?.let { am.cancel(it); it.cancel() }
-        }
+        val open = todos.filter { it.remindAt != null }.map { "${id(it)}" }.toSet()
+        val keep = trackedReminders(before, upcoming.map { "${id(it)}" }.toSet(), open)
+        for (gone in before - keep) cancel(context, am, gone)
         prefs.edit().putStringSet(SCHEDULED, keep).apply()
+    }
+
+    private fun cancel(context: Context, am: AlarmManager, scheduled: String) {
+        PendingIntent.getBroadcast(
+            context,
+            scheduled.toIntOrNull() ?: return,
+            Intent(context, TodoReminderReceiver::class.java).setAction(TodoReminderReceiver.ACTION_FIRE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
+        )?.let { am.cancel(it); it.cancel() }
+    }
+
+    /** Signed out: no more of that account's todos on this phone's screen. */
+    fun clear(context: Context) {
+        val am = context.getSystemService(AlarmManager::class.java)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        for (scheduled in prefs.getStringSet(SCHEDULED, emptySet())!!) cancel(context, am, scheduled)
+        prefs.edit().remove(SCHEDULED).apply()
+        NotificationManagerCompat.from(context).cancelAll()
     }
 
     fun fire(context: Context, intent: Intent) {
@@ -124,18 +154,20 @@ class TodoReminderReceiver : BroadcastReceiver() {
                 val raw = intent.getStringExtra(EXTRA_RAW) ?: return
                 NotificationManagerCompat.from(context).cancel((path + raw).hashCode())
                 // In an hour: that day and time. Tomorrow: same reminder time (or the 9am default) a day later.
+                val firedFor = intent.getLongExtra(EXTRA_AT, 0L)
+                val clock = (if (firedFor > 0) serverNow(raw, firedFor, System.currentTimeMillis()) else null) ?: LocalDateTime.now()
                 val (due, time) = if (intent.getStringExtra(EXTRA_UNTIL) == UNTIL_HOUR) {
-                    val at = LocalDateTime.now().plusHours(1)
-                    at.toLocalDate().toString() to "%02d:%02d".format(at.hour, at.minute)
+                    val at = clock.plusHours(1)
+                    at.toLocalDate().toString() to "%02d:%02d".format(Locale.ROOT, at.hour, at.minute)
                 } else {
-                    LocalDate.now().plusDays(1).toString() to reminderTime(raw)
+                    clock.toLocalDate().plusDays(1).toString() to reminderTime(raw)
                 }
                 val pending = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         val api = Settings(context).session()?.let(::Api) ?: return@launch
                         val todo = Todo(path, intent.getIntExtra(EXTRA_LINE, 0), raw, intent.getStringExtra(EXTRA_TEXT) ?: "", "open")
-                        runCatching { api.editTodo(todo, setDate = true, due = due, time = time) }
+                        runCatching { api.editTodo(todo, setDate = true, due = due, time = time) }.onFailure { putBack(context, intent, it) }
                         ReminderSync.now(context)
                     } finally {
                         pending.finish()
@@ -151,13 +183,18 @@ class TodoReminderReceiver : BroadcastReceiver() {
                     try {
                         val api = Settings(context).session()?.let(::Api) ?: return@launch
                         val todo = Todo(path, intent.getIntExtra(EXTRA_LINE, 0), raw, intent.getStringExtra(EXTRA_TEXT) ?: "", "open")
-                        runCatching { api.toggleTodo(todo, true) }
+                        runCatching { api.toggleTodo(todo, true) }.onFailure { putBack(context, intent, it) }
                     } finally {
                         pending.finish()
                     }
                 }
             }
         }
+    }
+
+    /** It didn't save, so show the reminder again. Not if the todo has changed or gone: this one is out of date. */
+    private fun putBack(context: Context, intent: Intent, e: Throwable) {
+        if ((e as? ApiException)?.code !in setOf(404, 409)) TodoReminders.fire(context, intent)
     }
 
     companion object {
@@ -172,5 +209,6 @@ class TodoReminderReceiver : BroadcastReceiver() {
         const val EXTRA_RAW = "raw"
         const val EXTRA_TEXT = "text"
         const val EXTRA_NOTE = "note"
+        const val EXTRA_AT = "at"
     }
 }

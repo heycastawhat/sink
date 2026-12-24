@@ -43,7 +43,6 @@ import nz.joshp.sink.data.duplicateNote
 import nz.joshp.sink.data.moveNote
 import nz.joshp.sink.data.MetaChange
 import nz.joshp.sink.data.MetaResult
-import nz.joshp.sink.data.NoteSaver
 import nz.joshp.sink.data.restoreFolder
 import nz.joshp.sink.data.trashNote
 import nz.joshp.sink.data.notes
@@ -521,10 +520,16 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun addTodo(text: String, due: String?, time: String?): String? =
         tryAddTodo(text, due, time).fold({ it }, { it.message })
 
+    /** The last todo that failed, and its id: trying it again mustn't add it twice if only the answer was lost. */
+    private var unsentTodo: Pair<Triple<String, String?, String?>, String>? = null
+
     /** [addTodo] with failure told apart from success: the error, or the note to show (null when there's nothing to add to "Added"). */
     suspend fun tryAddTodo(text: String, due: String?, time: String?): Result<String?> {
         val api = api() ?: return Result.failure(Exception("Signed out"))
-        val added = runCatching { api.addTodo(text, due, time) }
+        val todo = Triple(text, due, time)
+        val id = unsentTodo?.takeIf { it.first == todo }?.second ?: java.util.UUID.randomUUID().toString()
+        val added = runCatching { api.addTodo(text, due, time, id) }
+        unsentTodo = if (added.isFailure) todo to id else null
         loadTodos()
         if (added.getOrNull()?.due != null) ReminderSync.now(getApplication())
         return added.fold(

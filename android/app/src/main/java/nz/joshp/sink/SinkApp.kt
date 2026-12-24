@@ -4,6 +4,7 @@ import android.app.Application
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import nz.joshp.sink.data.Settings
 import nz.joshp.sink.reminders.ReminderSync
 import nz.joshp.sink.reminders.Reminders
@@ -18,5 +19,6 @@ class SinkApp : Application() {
         super.onCreate()
         Reminders.createChannels(this)
         ReminderSync.schedulePeriodic(this)
+        appScope.launch(Dispatchers.IO) { settings.migrateToken() }
     }
 }

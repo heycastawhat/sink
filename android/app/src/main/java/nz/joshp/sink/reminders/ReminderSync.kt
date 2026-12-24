@@ -34,7 +34,8 @@ object ReminderSync {
 
 class ReminderSyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        val session = Settings(applicationContext).session() ?: return Result.success()
+        val session = Settings(applicationContext).session()
+            ?: return Result.success().also { TodoReminders.clear(applicationContext) }
         return runCatching { TodoReminders.sync(applicationContext, Api(session)) }.fold({ Result.success() }, { Result.retry() })
     }
 }

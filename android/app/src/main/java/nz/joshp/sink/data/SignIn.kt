@@ -30,7 +30,8 @@ object SignIn {
     /** Signs in with a QR code from Settings on a signed-in browser: <server>/?login=<code>. Null on success, or an error. */
     suspend fun fromQr(settings: Settings, scanned: String): String? {
         val uri = Uri.parse(scanned)
-        val code = uri.getQueryParameter("login")
+        // An opaque address (WIFI:…, mailto:…) throws when asked for a parameter.
+        val code = if (uri.isHierarchical) uri.getQueryParameter("login") else null
         if (uri.scheme !in setOf("http", "https") || uri.host == null || code == null) return "That isn't a Sink sign-in code"
         val server = "${uri.scheme}://${uri.encodedAuthority}"
         return try {
