@@ -3,6 +3,8 @@ import { history, undo } from '@codemirror/commands';
 import { EditorState, Facet, Transaction } from '@codemirror/state';
 import * as Y from 'yjs';
 
+globalThis.window ??= new EventTarget();
+
 const realLiveSession = (await import('./live.js?notes-test')).liveSession;
 let useLive;
 let livePlugin;

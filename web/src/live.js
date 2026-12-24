@@ -606,6 +606,10 @@ export function liveSession(opts) {
     get hash() {
       return hash;
     },
+    /** The document without what was typed since the connection dropped: what the server may hold already. */
+    get sent() {
+      return bound && !destroyed ? ytext().toString() : undefined;
+    },
     get guid() {
       return everConnected ? doc.guid : null;
     },

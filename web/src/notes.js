@@ -853,7 +853,7 @@ async function moveNoteTo(path, folder) {
   try {
     const moved = await api.moveNote(path, to);
     repathRevision(path, moved.path);
-    clearUnsaved(path);
+    moveUnsaved(path, moved.path);
     opened.rename(path, moved.path);
     return moved.path;
   } catch (err) {
@@ -1512,10 +1512,10 @@ function holdNote(path) {
   held?.release();
   held = null;
   if (!name) return;
-  const ready = Promise.withResolvers();
-  const released = Promise.withResolvers();
-  navigator.locks.request(name, { mode: 'shared' }, () => (ready.resolve(), released.promise)).catch(ready.resolve);
-  held = { name, ready: ready.promise, release: released.resolve };
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  const ready = new Promise((resolve) => navigator.locks.request(name, { mode: 'shared' }, () => (resolve(), released)).catch(resolve));
+  held = { name, ready, release };
   return held.ready;
 }
 
@@ -1534,7 +1534,7 @@ function stashUnsaved() {
     text = frontmatterOf(revision.content) + bodyOf(text);
   }
   try {
-    const draft = JSON.stringify({ base, text, at: Date.now() });
+    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now() });
     localStorage.setItem(draftKey(screen.path), draft);
     if (live() && screen.restoredLiveDraft !== undefined) screen.restoredLiveDraft = draft;
   } catch {}
@@ -1544,6 +1544,14 @@ function clearUnsaved(path, owner = draftOwner) {
     const hadDraft = rawUnsaved(path, owner) != null;
     localStorage.removeItem(draftKey(path, owner));
     if (hadDraft && owner != null && owner === draftOwner && pendingMeta(owner).has(path)) retryPendingMeta();
+  } catch {}
+}
+function moveUnsaved(from, to) {
+  const raw = rawUnsaved(from);
+  if (raw == null) return;
+  try {
+    localStorage.setItem(draftKey(to), raw);
+    clearUnsaved(from);
   } catch {}
 }
 function parseUnsaved(raw) {
@@ -1599,10 +1607,14 @@ export function replayOutbox() {
     .finally(() => {
       replaying = null;
       clearTimeout(replayTimer);
-      if (outbox().length || unsavedDrafts().length) replayTimer = setTimeout(replayOutbox, 2 * POLL_MS);
+      replayTimer = null;
       document.dispatchEvent(new CustomEvent('sink:outbox'));
     });
   return replaying;
+}
+
+function replayLater() {
+  if (!replaying && !replayTimer && (outbox().length || unsavedDrafts().length)) replayTimer = setTimeout(replayOutbox, 2 * POLL_MS);
 }
 
 async function sendWaiting() {
@@ -1641,7 +1653,9 @@ async function sendTodo(owner, item) {
 async function sendNewNote(owner, item) {
   // Open here, or about to be: the editor saves it.
   if ((screen.editor && !screen.path && screen.draftId === item.id) || location.hash.includes(item.id)) return false;
-  await api.createNote({ folder: item.folder, title: draftTitle(item.text), content: item.text, client_id: item.id });
+  const made = await api.createNote({ folder: item.folder, title: draftTitle(item.text), content: item.text, client_id: item.id });
+  // An earlier try had got through: `content` is what it saved.
+  if (made.content != null && normalizeLineEndings(made.content) !== item.text) await api.saveNote(made.path, item.text, made.hash);
   unqueue(owner, item.id, item);
   if (readNewDraft(item.id)?.text === item.text) sessionStorage.removeItem(newDraftKey(item.id));
   return true;
@@ -1659,7 +1673,9 @@ const sendDraft = (owner, path) =>
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 409)) throw err;
       const current = err.body?.current;
-      if (!current || normalizeLineEndings(current.content) !== normalizeLineEndings(draft.text)) {
+      // What this tab had sent before its connection dropped, and nothing else: no conflict.
+      if (current && normalizeLineEndings(current.content) === draft.sent) await api.saveNote(path, draft.text, current.hash);
+      else if (!current || normalizeLineEndings(current.content) !== normalizeLineEndings(draft.text)) {
         const copy = await api.createNote({ folder: folderOf(path), title: conflictTitle(path), content: draft.text, client_id: `conflict-${draft.at}` });
         toast(`${fileName(path)} changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
       }
@@ -1769,6 +1785,7 @@ export async function openNote(path, { line } = {}) {
   opening = true;
   const switching = tabbed() && screen.editor && screen.path !== path;
   let offline = false;
+  const draft = rawUnsaved(path);
   // Offline, a note opened lately in this tab still opens, from the copy kept then.
   const read = async () => {
     try {
@@ -1791,9 +1808,11 @@ export async function openNote(path, { line } = {}) {
     const grow = noteHidden() && desk() && !resume;
     if (!grow) showScreen();
     if (!next && !resume) setStatus('Opening…');
-    const note = next ?? await read();
+    let note = next ?? await read();
     if (seq !== openSeq) return;
     await holdNote(note.path);
+    // The outbox sent its draft while the lock was awaited: what was read is from before that.
+    if (draft && !rawUnsaved(note.path)) note = await read();
     if (seq !== openSeq) return;
     const content = normalizeLineEndings(note.content);
     Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false });
@@ -1808,7 +1827,7 @@ export async function openNote(path, { line } = {}) {
     if (stash) {
       const draftText = normalizeLineEndings(stash.text);
       const matchingSnapshot = liveDraft && liveDraft.stash === rawUnsaved(note.path);
-      let matchingBase = stash.base === note.hash;
+      let matchingBase = stash.base === note.hash || stash.sent === content;
       if (offline && !matchingBase && matchingSnapshot && stash.base === liveDraft.base.hash) {
         // The cache may know a metadata save this live document hasn't seen. Keep the draft's actual
         // base and Yjs identities until it syncs; the cached pin and colour still apply to the editor.
@@ -2218,7 +2237,7 @@ function afterSave() {
 
 function conflictTitle(path) {
   const stamp = new Date().toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).replace(/[/:,]/g, '-');
-  return `${fileName(path)} (conflict ${stamp})`;
+  return `${fileName(path)} (conflict ${stamp})${isBoardPath(path) ? '.excalidraw' : ''}`;
 }
 
 /**
@@ -3274,6 +3293,7 @@ function wireGridActions() {
 }
 
 export function wireNotes() {
+  document.addEventListener('sink:outbox', replayLater);
   wireGrid();
   wireGridActions();
   wireScreen();

@@ -1,12 +1,13 @@
 import { expect } from "bun:test";
-import type { BrowserContext, WebSocketRoute } from "playwright-core";
+import type { BrowserContext, Page, WebSocketRoute } from "playwright-core";
 import { eventually, suite } from "./harness";
 
 const s = suite();
 
 /** A profile whose link to the server can be cut (requests fail, the live socket drops) and brought back. */
-async function profile() {
+async function profile(init?: () => void) {
   const context: BrowserContext = await s.browser.profile();
+  if (init) await context.addInitScript(init);
   let cut = false;
   const sockets = new Set<WebSocketRoute>();
   await context.route("**/api/**", (route) => (cut ? route.abort() : route.continue()));
@@ -16,6 +17,7 @@ async function profile() {
     sockets.add(ws);
   });
   return {
+    context,
     async open(hash: string) {
       const page = await s.browser.page(context);
       await page.goto(`${s.sink.url}/${hash}`);
@@ -124,4 +126,150 @@ s.it("offline edits to a note changed elsewhere become a conflict copy, merged f
   await eventually(async () => expect(copies()).toHaveLength(0));
   expect(s.sink.read(path)).toBe("# Clash\n\nStart theirs and mine");
   await page.locator("#sync-center", { hasText: "Nothing waiting" }).waitFor();
+});
+
+const stored = (page: Page, word: string) => page.evaluate((w) => JSON.stringify({ ...localStorage }).includes(w), word);
+const home = async (page: Page) => {
+  await page.evaluate(() => void (location.hash = "#/notes"));
+  await page.locator("#note-screen").waitFor({ state: "hidden" });
+};
+const board = (elements: object[] = []) =>
+  `---\n\nexcalidraw-plugin: parsed\ntags: [excalidraw]\n\n---\n\n# Excalidraw Data\n\n## Text Elements\n\n%%\n## Drawing\n\`\`\`json\n${JSON.stringify({ elements, appState: {}, files: {} }, null, "\t")}\n\`\`\`\n%%\n`;
+
+s.it("what's typed after a new note's save lost its reply is sent too", async () => {
+  const p = await profile();
+  let lose = true;
+  await p.context.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() !== "POST" || !lose) return route.fallback();
+    lose = false;
+    await route.fetch();
+    await p.cut();
+    await route.abort();
+  });
+  const page = await p.open("#/new?folder=Lost");
+  await page.locator(editor).waitFor();
+  await page.keyboard.type("# Lost reply");
+  await eventually(() => expect(s.sink.read("Lost/Lost reply.md")).toBe("# Lost reply"));
+  await page.keyboard.type(" and the important rest");
+  await eventually(async () => expect(await stored(page, "important rest")).toBe(true));
+  await page.close();
+  await p.restore();
+  await p.open("#/notes");
+  await eventually(() => expect(s.sink.read("Lost/Lost reply.md")).toBe("# Lost reply and the important rest"));
+  expect(s.sink.files().filter((f) => f.startsWith("Lost/"))).toHaveLength(1);
+});
+
+s.it("a todo the server failed on is tried again without the connection dropping", async () => {
+  const p = await profile();
+  let bad = true;
+  await p.context.route(/\/api\/todos$/, (route) => {
+    if (route.request().method() !== "POST" || !bad) return route.fallback();
+    bad = false;
+    return route.fulfill({ status: 502, body: "" });
+  });
+  const page = await s.browser.page(p.context);
+  await page.clock.install();
+  await page.goto(`${s.sink.url}/#/todos`);
+  await page.locator("#todo-text").fill("retry me");
+  await page.locator("#todo-add").click();
+  await eventually(async () => expect(await page.locator("#sync-status").innerText()).toContain("waiting"));
+  await eventually(async () => {
+    await page.clock.runFor(60_000);
+    expect(s.sink.read("Todo.md") ?? "").toContain("retry me");
+  });
+});
+
+s.it("a connection lost mid-sentence doesn't make a conflict copy of your own note", async () => {
+  await s.sink.note("Mid/Mid.md", "# Mid\n\nStart");
+  const p = await profile();
+  const page = await p.open("#/n/Mid/Mid.md");
+  await page.locator(editor).click();
+  await Bun.sleep(800);
+  await page.keyboard.press("Control+End");
+  // Sent, but the server hasn't written it yet when the connection goes.
+  await page.keyboard.type(" one");
+  await Bun.sleep(300);
+  await p.cut();
+  await page.keyboard.type(" two");
+  await home(page);
+  await eventually(() => expect(s.sink.read("Mid/Mid.md")).toContain("one"));
+  await p.restore(page);
+  await eventually(() => expect(s.sink.read("Mid/Mid.md")).toBe("# Mid\n\nStart one two"));
+  expect(s.sink.files().filter((f) => f.startsWith("Mid/"))).toHaveLength(1);
+});
+
+s.it("a board's conflict copy is a board, and one opened while its draft is sent shows the draft", async () => {
+  const draft = (path: string, base: string, text: string) =>
+    [`sink:account-unsaved:${JSON.stringify(["e2e-user", path])}`, JSON.stringify({ base, text, at: 1 })] as const;
+  const p = await profile();
+  const page = await p.open("#/todos");
+  await page.locator("#todo-text").waitFor();
+  await s.sink.note("Boards/Plan.excalidraw.md", board());
+  await page.evaluate(([k, v]) => localStorage.setItem(k, v), draft("Boards/Plan.excalidraw.md", "old", board([{ id: "mine" }])));
+  await page.reload();
+  await eventually(() => expect(s.sink.files().filter((f) => /^Boards\/Plan \(conflict.*\.excalidraw\.md$/.test(f))).toHaveLength(1));
+
+  const path = "Boards/Race.excalidraw.md";
+  await s.sink.note(path, board());
+  const { hash } = (await s.sink.api(`/notes/file?path=${path}`)) as { hash: string };
+  const text = { id: "abcdefgh", type: "text", x: 0, y: 0, width: 90, height: 25, text: "DRAFTED", originalText: "DRAFTED", fontSize: 20, fontFamily: 1, version: 1, versionNonce: 1, isDeleted: false, groupIds: [], boundElements: null, seed: 1, angle: 0, strokeColor: "#000", backgroundColor: "transparent", fillStyle: "solid", strokeWidth: 1, strokeStyle: "solid", roughness: 1, opacity: 100, textAlign: "left", verticalAlign: "top", containerId: null, lineHeight: 1.25 };
+  await page.evaluate(([k, v]) => localStorage.setItem(k, v), draft(path, hash, board([text])));
+  await page.close();
+  await p.context.route(/\/api\/notes\/file/, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const response = await route.fetch();
+    await Bun.sleep(1200);
+    await route.fulfill({ response });
+  });
+  const open = await p.open(`#/n/${path}`);
+  await open.locator(".excalidraw canvas").first().waitFor();
+  await Bun.sleep(1500);
+  const [download] = await Promise.all([open.waitForEvent("download"), open.evaluate(() => document.getElementById("note-download")!.click())]);
+  expect(await Bun.file((await download.path())!).text()).toContain("DRAFTED");
+});
+
+s.it("without Web Locks or Promise.withResolvers, a closed note's edit is kept when it moves", async () => {
+  await s.sink.note("Moveme.md", "# M\n\nStart");
+  await s.sink.note("Moved/Other.md", "x");
+  const p = await profile(() => {
+    Object.defineProperty(navigator, "locks", { value: undefined });
+  });
+  const page = await p.open("#/n/Moveme.md");
+  await page.locator(editor).click();
+  await Bun.sleep(800);
+  await p.cut();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" EDIT");
+  await home(page);
+  await p.restore(page);
+  await Bun.sleep(1000);
+  expect(await stored(page, "EDIT")).toBe(true);
+  await page.evaluate(() => {
+    const dataTransfer = new DataTransfer();
+    const fire = (el: Element, type: string) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }));
+    const folder = document.querySelector('[data-drop-folder="Moved"]')!;
+    fire(document.querySelector('.note-card[data-path="Moveme.md"]')!, "dragstart");
+    fire(folder, "dragover");
+    fire(folder, "drop");
+  });
+  await eventually(() => expect(s.sink.files()).toContain("Moved/Moveme.md"));
+  await Bun.sleep(300);
+  expect(await stored(page, "EDIT")).toBe(true);
+
+  const old = await profile(() => {
+    delete (Promise as { withResolvers?: unknown }).withResolvers;
+  });
+  await (await old.open("#/n/Moved/Other.md")).locator(editor).waitFor();
+});
+
+s.it("the todos badge stays when the list refreshes", async () => {
+  await s.sink.api("/todos", { method: "POST", json: { text: "due", due: new Date().toLocaleDateString("sv") } });
+  const p = await profile();
+  const page = await p.open("#/settings");
+  const badge = page.locator("#nav-views .tab-badge");
+  await badge.waitFor({ state: "attached" });
+  await Bun.sleep(1000);
+  await page.locator("#sync-retry").click();
+  await Bun.sleep(1500);
+  expect(await badge.count()).toBe(1);
 });

@@ -345,6 +345,7 @@ function renderNav() {
   $('nav-views').innerHTML = VIEWS.map(
     (v) => `<a class="nav-item${on(v) ? ' active' : ''}${v.desk ? ' desk-only' : ''}" href="${v.hash}" title="${v.label}">${ic(v.icon)}<span>${v.label}</span>${v.id === 'inbox' && inboxCount ? `<b class="count">${inboxCount}</b>` : ''}</a>`,
   ).join('');
+  notes.paintTodoBadge();
 }
 
 /** Sidebar, tab bar, page title and which sections show, for the current route. */
