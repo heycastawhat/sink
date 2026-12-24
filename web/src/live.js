@@ -159,6 +159,7 @@ export function renderPeople(el, people) {
  * - socket(url): makes the socket, if not a browser WebSocket (the Android app's goes through its bridge). Something
  *   WebSocket-like: readyState, send, close, onmessage, onclose; on close, `status` is the HTTP status if it never opened.
  * - base: { text, hash }: what the editor was loaded with, so typing before the socket is up isn't lost
+ * - resume: the live document snapshot for a restored draft from this tab
  * - onStatus(text, kind), onPeople(people), onSaved(hash), onGone(), onMoved(path), onReadOnly(), onRefused(message)
  * - onUnavailable(): live editing can't be had here (an older server); the caller saves the old way
  * - expectedGuid: only reconnect to this document; another document at the path is treated as gone
@@ -185,6 +186,7 @@ export function liveSession(opts) {
   /** The editor and the document hold the same text (once the first sync has settled what that is). */
   let bound = false;
   let offlineChanges = null;
+  let resuming = false;
   /** On the first sync: the text the editor started from, so what was typed before it can be worked out and kept. */
   let base = opts.base.text;
   /** Our changes made and those the server has confirmed (in order: one ack per update it took). */
@@ -278,6 +280,15 @@ export function liveSession(opts) {
         shift += inserted.length - (toA - fromA);
       }, individual);
     }, LOCAL);
+  }
+
+  /** Edits made while disconnected go into the document as one net change, so an undone edit leaves its text alone. */
+  function commitOffline() {
+    const edits = offlineChanges;
+    offlineChanges = null;
+    if (!edits) return;
+    const changes = netOfflineChanges(edits, ytext().toString(), view.state.doc.toString());
+    if (!changes.empty) editorToDoc(changes, true);
   }
 
   /**
@@ -376,7 +387,16 @@ export function liveSession(opts) {
     if (d.t === 'hello') hello(d);
     else if (d.t === 'ack') {
       if (inFlight.length) confirmed = Math.max(confirmed, inFlight.shift());
-      if (!unconfirmed()) schedulePresence();
+      if (!unconfirmed()) {
+        schedulePresence();
+        if (resuming) {
+          resuming = false;
+          if (!serverDirty) {
+            lastSaved = ytext().toString();
+            opts.onSaved?.(hash);
+          }
+        }
+      }
       status();
       wake();
     } else if (d.t === 'presence') showPeople(d.people);
@@ -407,19 +427,16 @@ export function liveSession(opts) {
     if (opts.expectedGuid && d.guid !== opts.expectedGuid) return gone();
     serverDirty = d.dirty;
     hash = d.hash;
-    const edits = offlineChanges;
-    offlineChanges = null;
     if (d.guid !== doc.guid) {
       // Not the server's document: ours is from before it lost track (or this is the first connection). Start from
       // the server's, keeping what we have that it may not: the next sync puts it back on top (see bind).
       if (bound) base = lastSaved;
       bound = false;
+      resuming = false;
+      offlineChanges = null;
       made = confirmed = 0;
       useDoc(new Y.Doc({ guid: d.guid }));
-    } else if (edits) {
-      const changes = netOfflineChanges(edits, ytext().toString(), view.state.doc.toString());
-      if (!changes.empty) editorToDoc(changes, true);
-    }
+    } else commitOffline();
     send(frame(SYNC_STEP1, Y.encodeStateVector(doc)));
     if (keepNext) send(JSON.stringify({ t: 'keep' }));
     keepNext = false;
@@ -527,6 +544,15 @@ export function liveSession(opts) {
   let started = opts.start !== false;
   const plugin = ViewPlugin.define((v) => {
     view = v;
+    if (opts.resume) {
+      const restored = new Y.Doc({ guid: opts.resume.guid });
+      Y.applyUpdate(restored, opts.resume.state);
+      if (restored.getText('t').toString() === view.state.doc.toString()) {
+        useDoc(restored);
+        bound = resuming = true;
+        made = 1;
+      } else restored.destroy();
+    }
     if (started) queueMicrotask(connect);
     return {
       update(u) {
@@ -552,6 +578,12 @@ export function liveSession(opts) {
 
   return {
     extension: [peopleField, remoteSelections, remoteCarets, editable.of([]), plugin],
+    /** The document as it stands, offline edits included, to `resume` from when the note is opened again. */
+    snapshot() {
+      if (!bound || destroyed) return null;
+      commitOffline();
+      return { guid: doc.guid, state: Y.encodeStateAsUpdate(doc) };
+    },
     /** Connects now (with `start: false`): `base` is the file as it was just saved. */
     start(next) {
       if (started) return;
