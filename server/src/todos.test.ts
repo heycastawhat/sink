@@ -123,3 +123,34 @@ test("a todo sent again after a lost reply is added once, dated from the day it 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("reminder times follow a changed time zone after a restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sink-todos-"));
+  const db = openDb(":memory:");
+  try {
+    await new Vault(db, dir, "UTC").write("A.md", "- [ ] Call mum (@2026-12-26 18:00)\n", null);
+    // Same database and files, started again with SINK_TIMEZONE set.
+    await new Vault(db, dir, "Pacific/Auckland").scan();
+    const { remind_at } = db.query<{ remind_at: number }, []>("SELECT remind_at FROM todos").get()!;
+    expect(new Date(remind_at).toISOString()).toBe("2026-12-26T05:00:00.000Z");
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("inline code can't open a fence or a comment", () => {
+  const texts = (md: string) => parseTodos(md, "UTC").map((t) => t.text);
+  expect(texts("```npm install```\n\n- [ ] after inline code")).toEqual(["after inline code"]);
+  expect(texts("Comments open with `<!--` in HTML.\n\n- [ ] after a mention")).toEqual(["after a mention"]);
+  expect(texts("```\n- [ ] in a fence\n```\n<!--\n- [ ] in a comment\n-->\n- [ ] out")).toEqual(["out"]);
+});
+
+test("a todo keeps repeating when another Tasks field follows the rule", () => {
+  expect(nextOccurrence("- [ ] Bins 🔁 every week 🏁 keep 📅 2026-12-01", "2026-12-01")).toBe("- [ ] Bins 🔁 every week 🏁 keep 📅 2026-12-08");
+  expect(nextOccurrence("- [ ] Bins 📅 2026-12-01 🔁 every week 🆔 abc123", "2026-12-01")).toBe("- [ ] Bins 📅 2026-12-08 🔁 every week 🆔 abc123");
+});
+
+test("quick add finds the repeat after an earlier 'every'", () => {
+  expect(parseQuick("check every log every friday", "2026-12-22")).toEqual({ text: "check every log", every: "every friday", due: "2026-12-25", time: undefined });
+});

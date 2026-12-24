@@ -35,9 +35,11 @@ function fold(line: string) {
 }
 
 /** A Tasks rule as an RRULE, or null for the ones that can't be written as one ("when done", the 31st of each month). */
-function rrule(raw: string, due: string): string | null {
+function rrule(raw: string, due: string, date: string): string | null {
   const r = parseRule(repeatRule(raw) ?? "");
   if (!r) return null;
+  // The rule is about the due date; a reminder on another day keeps its distance from that, which an RRULE can't say.
+  if (date !== due && (r.weekdays || r.unit === "month" || r.unit === "year")) return null;
   const freq = `FREQ=${FREQ[r.unit]}${r.every > 1 ? `;INTERVAL=${r.every}` : ""}`;
   if (r.weekdays) return `${freq};BYDAY=${r.weekdays.map((d) => DAYS[d]).join(",")}`;
   if (r.monthDays) {
@@ -45,7 +47,7 @@ function rrule(raw: string, due: string): string | null {
     return `${freq};${byDay ? "BYDAY" : "BYMONTHDAY"}=${r.monthDays.map((d) => `${d.nth}${byDay ? DAYS[d.weekday!] : ""}`).join(",")}`;
   }
   // Tasks clamps to the month's last day; RRULE would skip short months.
-  if ((r.unit === "month" || r.unit === "year") && Number(due.slice(8)) > 28) return null;
+  if ((r.unit === "month" && Number(due.slice(8)) > 28) || (r.unit === "year" && due.endsWith("-02-29"))) return null;
   return freq;
 }
 
@@ -72,7 +74,7 @@ export function icsFeed(rows: Row[], timeZone: string): string {
       `SUMMARY:${escape(t.text)}`,
       `DESCRIPTION:${escape(`From ${t.note_title}`)}`,
     );
-    const rule = rrule(t.raw, timed ? reminder![1]! : t.due!);
+    const rule = rrule(t.raw, t.due!, timed ? reminder![1]! : t.due!);
     if (rule) lines.push(`RRULE:${rule}`);
     if (timed) lines.push("BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${escape(t.text)}`, "TRIGGER:PT0S", "END:VALARM");
     lines.push("END:VEVENT");

@@ -200,6 +200,21 @@ describe("clip safety", () => {
 describe("page text as markdown", () => {
   const md = (html: string) => htmlToMarkdown(parseHTML(`<html><body>${html}</body></html>`).document.body as any, "https://example.com/a/");
 
+  test("code blocks keep blank lines and <br> line breaks", () => {
+    expect(md("<pre>def a():\n    pass\n\n\ndef b():\n    pass</pre>")).toBe("```\ndef a():\n    pass\n\n\ndef b():\n    pass\n```");
+    expect(md("<pre><code>npm install<br>npm start</code></pre>")).toBe("```\nnpm install\nnpm start\n```");
+  });
+
+  test("a nested table's cells appear once", () => {
+    const out = md("<table><tr><td><table><tr><td>inner</td></tr></table></td><td>outer</td></tr></table>");
+    expect(out.match(/inner/g)).toHaveLength(1);
+    expect(md("<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>")).toBe("| A |\n| --- |\n| 1 |");
+  });
+
+  test("a link around blocks stays a link", () => {
+    expect(md('<a href="/x"><h3>Title</h3><p>Summary</p></a>')).toBe("[Title Summary](https://example.com/x)");
+  });
+
   test("text that looks like markup stays text", () => {
     expect(md("<p>See [[Wiki]], 50%% off, #sale and *stars*.</p>")).toBe(String.raw`See \[\[Wiki\]\], 50%\% off, \#sale and \*stars\*.`);
     expect(md("<p>- [ ] not a todo</p><p># not a heading</p><p>1. not a list</p><p>snake_case</p>")).toBe(
@@ -218,4 +233,14 @@ describe("page text as markdown", () => {
     expect(md("<pre>```\nx\n```</pre>")).toBe("````\n```\nx\n```\n````");
     expect(md("<p><code>[[x]] %%</code></p>")).toBe("`[[x]] %%`");
   });
+});
+
+test("a page that declares its charset in a meta tag is decoded with it", async () => {
+  const page = Buffer.concat([Buffer.from('<html><head><meta charset="windows-1252"><title>Menu</title></head><body><p>Caf'), Buffer.from([0xe9]), Buffer.from("</p></body></html>")]);
+  const old = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(page, { headers: { "content-type": "text/html" } }) });
+  try {
+    expect((await fetchPage(`http://127.0.0.1:${old.port}/`, "127.0.0.1")).html).toContain("Café");
+  } finally {
+    old.stop(true);
+  }
 });

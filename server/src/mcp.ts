@@ -121,7 +121,11 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
       const newest = (a: NoteMeta, b: NoteMeta) => b.mtime - a.mtime;
       if (query?.trim()) {
         // Search wide, then filter, so the filters don't eat the limit.
-        const { items } = await json<{ items: NoteMeta[] }>(await api(`/api/notes?q=${encodeURIComponent(query)}&limit=100`));
+        // The API filters by folder and tag before its limit, for names its filters can hold.
+        let q = query;
+        for (const f of [base && !base.includes('"') && `in:"${base}"`, want && /^[\p{L}\p{N}_/-]+$/u.test(want) && `#${want}`])
+          if (f && q.length + f.length < 200) q += ` ${f}`;
+        const { items } = await json<{ items: NoteMeta[] }>(await api(`/api/notes?q=${encodeURIComponent(q)}&limit=100`));
         const results = items.filter(keep);
         if (sort === "modified") results.sort(newest);
         return text({ results: results.slice(0, limit ?? 20).map(noteBrief) });

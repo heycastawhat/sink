@@ -44,6 +44,18 @@ export const daily: BuiltinPlugin = {
   },
 };
 
+/** The formats web/src/templates.js knows, for a local ISO time. */
+function format(iso: string, fmt: string): string {
+  const [y, mo, d, h, mi] = iso.split(/[-T:+]/) as [string, string, string, string, string];
+  const name = (o: Intl.DateTimeFormatOptions) => new Date(`${iso.slice(0, 10)}T00:00:00Z`).toLocaleDateString("en", { ...o, timeZone: "UTC" });
+  const parts: Record<string, () => string> = {
+    YYYY: () => y, MMMM: () => name({ month: "long" }), MMM: () => name({ month: "short" }), MM: () => mo, M: () => String(Number(mo)),
+    DD: () => d, D: () => String(Number(d)), dddd: () => name({ weekday: "long" }), ddd: () => name({ weekday: "short" }),
+    HH: () => h, H: () => String(Number(h)), mm: () => mi,
+  };
+  return fmt.replace(/YYYY|MMMM|MMM|MM|M|DD|D|dddd|ddd|HH|H|mm/g, (t) => parts[t]!());
+}
+
 /** Path of today's note, creating it if it doesn't exist yet. */
 export async function todaysNote(sink: Pick<PluginContext, "vault" | "timeZone">, folder: string, template: string): Promise<string> {
   const now = localIso(new Date(), sink.timeZone);
@@ -58,8 +70,8 @@ export async function todaysNote(sink: Pick<PluginContext, "vault" | "timeZone">
   let content = `# ${date}\n\n`;
   try {
     const t = await sink.vault.read(template);
-    content = t.content.replace(/\{\{\s*(date|time|title)(?::[^}]*)?\s*\}\}/g, (_, key: string) =>
-      key === "time" ? now.slice(11, 16) : date,
+    content = t.content.replace(/\{\{\s*(date|time|title)(?::([^}]*))?\s*\}\}/g, (_, key: string, fmt?: string) =>
+      key === "title" ? date : fmt ? format(now, fmt.trim()) : key === "time" ? now.slice(11, 16) : date,
     );
   } catch (err) {
     if (!(err instanceof VaultError && err.status === 404)) throw err;

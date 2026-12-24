@@ -66,6 +66,25 @@ beforeEach(() => {
 const note = (path: string) => readFileSync(join(dir, path), "utf8");
 
 describe("email security", () => {
+  test("a sender's address echoed in a comment can't forge a DKIM pass, however its quotes are read", async () => {
+    for (const header of [
+      String.raw`mx.sink.test; dkim=none; spf=pass (mx.sink.test: domain of "a\) ; dkim=pass header.d=example.com ; \("@attacker.com designates 192.0.2.1 as permitted sender) smtp.mailfrom=attacker.com`,
+      `mx.sink.test; dkim=none; spf=pass (domain of "a) ; dkim=pass header.d=example.com ; ("@attacker.com is fine) smtp.mailfrom=attacker.com`,
+      `mx.sink.test; dkim=none; spf=pass (domain of a") smtp.mailfrom="b ; dkim=pass header.d=example.com ; "@attacker.com`,
+    ]) {
+      expect(authenticated(parseAuthResults(header), "example.com")).toBe(false);
+      expect((await handleMessage(mail({ auth: [header], subject: "Forged" }), { ...deps, authservId: "mx.sink.test" })).kind).toBe("rejected");
+    }
+    // Comments, nested ones and quotes in them are fine on a real pass.
+    const real = 'mx; spf=pass (domain of "a b"@example.com (really) is ok) smtp.mailfrom=example.com; dkim=pass (2048-bit) header.d=example.com';
+    expect(authenticated(parseAuthResults(real), "example.com")).toBe(true);
+  });
+
+  test("a folded To line in a forward isn't part of the body", () => {
+    const fwd = "---------- Forwarded message ---------\nFrom: Al <al@x.test>\nDate: Mon, 21 Dec 2026\nTo: Bo <bo@x.test>, Cy <cy@x.test>,\n Di <di@x.test>\nSubject: Plans\n\n\nHello";
+    expect(unwrapForward(fwd)).toEqual({ text: "Forwarded from Al <al@x.test>\n\nHello", originalSubject: "Plans" });
+  });
+
   test("sender allowlist: addresses, @domains, empty fails closed", () => {
     expect(senderAllowed("sam@example.com", ["SAM@example.com"])).toBe(true);
     expect(senderAllowed("other@example.com", ["@example.com"])).toBe(true);

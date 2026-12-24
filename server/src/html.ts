@@ -115,12 +115,16 @@ export function htmlToMarkdown(root: Dom, base: string): string {
         return `${fence}${pad}${code}${pad}${fence}`;
       }
       case "pre": {
-        const code = (n.textContent ?? "").replace(/\n$/, "");
+        const lines = (d: Dom): string => (d.nodeType === 3 ? (d.nodeValue ?? "") : d.nodeName.toLowerCase() === "br" ? "\n" : Array.from(d.childNodes ?? [], lines).join(""));
+        const code = lines(n).replace(/\n$/, "");
         const fence = ticks(code, 3);
-        return `\n\n${fence}\n${code}\n${fence}\n\n`;
+        // Line ends are marked so the tidying of blank lines and trailing spaces at the end leaves code alone.
+        return `\n\n${fence}\n${code.replace(/\n/g, "\0\n")}\n${fence}\n\n`;
       }
       case "a": {
-        const text = kids(n);
+        // A link can't hold blocks in markdown: a card's heading and text become one line.
+        const inner = kids(n);
+        const text = inner.includes("\n\n") ? inner.replace(/^#{1,6} /gm, "").replace(/\s*\n\s*/g, " ") : inner;
         const href = absolute(n.getAttribute("href"));
         return href && text.trim() ? text.replace(/^(\s*)(.*?)(\s*)$/s, `$1[$2](${href})$3`) : text;
       }
@@ -146,7 +150,10 @@ export function htmlToMarkdown(root: Dom, base: string): string {
         return `\n\n${lines.join("\n")}\n\n`;
       }
       case "table": {
-        const rows = Array.from(n.querySelectorAll("tr"), (tr) => Array.from(tr.querySelectorAll("th,td"), cell));
+        // Only this table's own rows and cells: a nested table's are part of the cell that holds it.
+        const inside = (d: Dom, names: RegExp) => Array.from(d.childNodes).filter((k) => names.test(k.nodeName));
+        const trs = Array.from(n.childNodes).flatMap((k) => (/^tr$/i.test(k.nodeName) ? [k] : /^(thead|tbody|tfoot)$/i.test(k.nodeName) ? inside(k, /^tr$/i) : []));
+        const rows = trs.map((tr) => inside(tr, /^t[hd]$/i).map(cell));
         const width = Math.max(0, ...rows.map((r) => r.length));
         if (!width) return "";
         const line = (r: string[]) => `| ${Array.from({ length: width }, (_, i) => r[i] ?? "").join(" | ")} |`;
@@ -157,5 +164,5 @@ export function htmlToMarkdown(root: Dom, base: string): string {
     }
   }
 
-  return walk(root).replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+  return walk(root).replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").replaceAll("\0", "").trim();
 }

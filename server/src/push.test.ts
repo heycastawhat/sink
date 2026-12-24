@@ -84,6 +84,16 @@ describe("push routes", () => {
 });
 
 describe("reminders", () => {
+  test("renaming a note doesn't send its reminders again", async () => {
+    subscribe(T("2026-11-01T00:00:00Z"));
+    await s.vault.write("A.md", "- [ ] Call mum (@2026-11-06 18:00)\n", null);
+    const { sent, send } = fakeSender();
+    await sendReminders([s.db], send, T("2026-11-06T18:00:00Z"));
+    await s.vault.move("A.md", "B.md");
+    await sendReminders([s.db], send, T("2026-11-06T18:05:00Z"));
+    expect(sent.map((x) => x.payload.path)).toEqual(["A.md"]);
+  });
+
   test("sends each reminder once, when it's due", async () => {
     subscribe(T("2026-11-01T00:00:00Z"));
     await s.vault.write("Jobs.md", "# Jobs\n\n- [ ] Call mum (@2026-11-06 18:00)\n- [ ] Pay rates 📅 2026-11-07\n- [x] Done (@2026-11-06 18:00)\n", null);

@@ -89,7 +89,8 @@ export async function fetchPage(input: string, allowHost?: string): Promise<{ ht
         if (size > MAX_BYTES) throw new ClipError(413, "that page is too large");
         chunks.push(chunk);
       }
-      const charset = /charset=["']?([\w-]+)/i.exec(type)?.[1];
+      const body = Buffer.concat(chunks);
+      const charset = (/charset=["']?([\w-]+)/i.exec(type) ?? /<meta[^>]+charset=["']?([\w-]+)/i.exec(body.toString("latin1", 0, 1024)))?.[1];
       const decoder = (() => {
         try {
           return new TextDecoder(charset as "utf-8");
@@ -97,7 +98,7 @@ export async function fetchPage(input: string, allowHost?: string): Promise<{ ht
           return new TextDecoder();
         }
       })();
-      return { html: decoder.decode(Buffer.concat(chunks)), url: url.href };
+      return { html: decoder.decode(body), url: url.href };
     }
   } catch (err) {
     if (err instanceof ClipError) throw err;

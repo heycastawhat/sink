@@ -64,13 +64,36 @@ export type AuthResult = { method: string; result: string; domain: string | null
  * Comments in parentheses and quoting are tolerated; unknown methods are kept but never trusted.
  */
 export function parseAuthResults(header: string): AuthResult[] {
-  // Quoted strings emptied too: a quoted local part (`smtp.mailfrom="x;dkim=pass header.d=you.com"@evil.com`) is
-  // the sender's own text, and its `;` would otherwise start a result of its own.
-  const unfolded = header
-    .replace(/\r?\n[ \t]+/g, " ")
-    .replace(/\([^()]*\)/g, " ")
-    .replace(/"(?:[^"\\]|\\.)*"/g, "q");
-  const [, ...parts] = unfolded.split(";");
+  // The sender's address can be echoed in a comment, and mail servers differ on whether a quote in there is a quoted
+  // string. Whichever way it's read, the sender could write text that reads as a result, so only what both ways see counts.
+  const other = results(withoutQuoted(header, true)).map((r) => JSON.stringify(r));
+  return results(withoutQuoted(header, false)).filter((r) => other.includes(JSON.stringify(r)));
+}
+
+/**
+ * The header without its comments, and with quoted strings emptied: a quoted local part
+ * (`smtp.mailfrom="x;dkim=pass header.d=you.com"@evil.com`) is the sender's own text, and its `;` would otherwise start
+ * a result of its own.
+ */
+function withoutQuoted(header: string, quotesInComments: boolean): string {
+  const s = header.replace(/\r?\n[ \t]+/g, " ");
+  let out = "";
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "\\") i++;
+    else if (ch === '"' && (!depth || quotesInComments)) {
+      while (++i < s.length && s[i] !== '"') if (s[i] === "\\") i++;
+      if (!depth) out += "q";
+    } else if (ch === "(") depth++;
+    else if (ch === ")" && depth) out += --depth ? "" : " ";
+    else if (!depth) out += ch;
+  }
+  return out;
+}
+
+function results(header: string): AuthResult[] {
+  const [, ...parts] = header.split(";");
   const out: AuthResult[] = [];
   for (const part of parts) {
     const m = /^\s*([a-z0-9-]+)\s*=\s*([a-z]+)/i.exec(part);
@@ -145,7 +168,10 @@ export function unwrapForward(text: string): { text: string; originalSubject: st
     else if (lines[i]!.trim() === "" && Object.keys(header).length) {
       i++;
       break;
-    } else if (lines[i]!.trim() !== "") break;
+    }
+    // A long To or Cc line wraps after a comma, or onto an indented line.
+    else if (Object.keys(header).length && (/^[ \t]+\S/.test(lines[i]!) || /,\s*$/.test(lines[i - 1]!))) continue;
+    else if (lines[i]!.trim() !== "") break;
   }
   const body = lines.slice(i).join("\n").trim();
   const parts = [before, header.from ? `Forwarded from ${header.from}` : "", body].filter(Boolean);

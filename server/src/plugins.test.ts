@@ -152,6 +152,13 @@ describe("plugin host", () => {
 });
 
 describe("built-in plugins", () => {
+  test("daily notes fill in a template's date format", async () => {
+    const s = await setup({ builtins: [daily] });
+    await s.vault.write("Templates/Daily.md", "# {{date:YYYY}} week\n", null);
+    const { path } = (await (await s.req("POST", "/api/plugins/daily/today")).json()) as any;
+    expect((await s.vault.read(path)).content).toBe(`# ${localIso(new Date(), "UTC").slice(0, 4)} week\n`);
+  });
+
   test("daily notes: today's note from the template, Today route, assistant tool", async () => {
     const s = await setup({ builtins: [daily] });
     await s.vault.write("Templates/Daily.md", "# {{date}}\n\nStarted at {{time}}\n\n## Todo\n", null);

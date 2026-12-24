@@ -494,6 +494,14 @@ export class Vault {
   ) {
     this.dir = resolve(dir);
     mkdirSync(this.dir, { recursive: true });
+    // Reminders are indexed as instants and a scan skips unchanged notes, so a changed time zone has to be applied here.
+    const update = db.query("UPDATE todos SET remind_at = ? WHERE path = ? AND line = ?");
+    db.transaction(() => {
+      for (const t of db.query<{ path: string; line: number; raw: string; remind_at: number }, []>("SELECT path, line, raw, remind_at FROM todos WHERE remind_at IS NOT NULL").all()) {
+        const at = parseTodos(t.raw.trimStart(), timeZone)[0]?.remind_at ?? null;
+        if (at !== t.remind_at) update.run(at, t.path, t.line);
+      }
+    })();
   }
 
   private realDir: Promise<string> | null = null;
@@ -1242,6 +1250,12 @@ export class Vault {
           // the trigger that takes its words out of the search index.
           this.db.query("DELETE FROM notes WHERE path = ? OR substr(path, 1, ?) = ?").run(to, chars(to) + 1, to + "/");
           this.repath(from, to, !isNote, ["notes", "versions", "shares"]);
+          // Reminders already sent stay sent under the new name (push.ts keys start with the path and a newline).
+          for (const { key } of this.db.query<{ key: string }, []>("SELECT key FROM push_sent").all()) {
+            const old = key.slice(0, key.indexOf("\n"));
+            if (moved.includes(old))
+              this.db.query("UPDATE OR REPLACE push_sent SET key = ? WHERE key = ?").run((isNote ? to : to + old.slice(from.length)) + key.slice(old.length), key);
+          }
         })();
       });
     } catch (err) {

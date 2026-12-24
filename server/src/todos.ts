@@ -62,7 +62,7 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
     // A fence in a comment or indented code is literal, just as a comment in a fence is.
     const indent = /^[ \t]*/.exec(line)![0].replaceAll("\t", "    ").length;
     if (!fence && !comment && indent >= 4 && listAt < 0) continue;
-    const f = !comment && /^\s*(```+|~~~+)/.exec(line);
+    const f = !comment && /^\s*(`{3,}(?!.*`)|~~~+)/.exec(line);
     if (f) {
       if (!fence) {
         fence = f[1]!;
@@ -73,8 +73,8 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
       continue;
     }
     if (fence) continue;
-    const inComment = comment;
-    for (const mark of line.matchAll(/<!--|-->/g)) comment = mark[0] === "<!--";
+    const inComment: boolean = comment;
+    for (const mark of (inComment ? line : line.replace(/(`+).*?\1/g, "")).matchAll(/<!--|-->/g)) comment = mark[0] === "<!--";
     if (inComment) continue;
     const item = LIST_ITEM.test(line);
     if (item) listAt = indent;
@@ -186,7 +186,7 @@ const TAIL_DATE = new RegExp(
   String.raw`\s+(?:on\s+|by\s+|due\s+)?(today|tonight|tomorrow|tmrw|next week|in \d+ (?:days?|weeks?|months?)|(?:next\s+)?${DAY_NAMES}|\d{4}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)?\s+${MONTH_NAMES}|${MONTH_NAMES}\s+\d{1,2}(?:st|nd|rd|th)?)$`,
   "i",
 );
-const TAIL_EVERY = /\s+(every\s+.+)$/i;
+const TAIL_EVERY = /\s+(every\s+(?:(?!\bevery\b).)+)$/i;
 
 function clock(word: string): string | null {
   const w = word.toLowerCase().replace(/\s+/g, "");
@@ -386,7 +386,7 @@ function nextByRule({ unit, every, weekdays, monthDays }: Rule, from: string): s
 }
 
 /** The Tasks rule on a task line ("every week"), if it has one. */
-export const repeatRule = (raw: string) => /🔁\uFE0F?\s*([^📅⏳🛫✅➕❌⏫🔼🔽🔺⏬(^#]*)/u.exec(raw)?.[1]?.trim() || null;
+export const repeatRule = (raw: string) => /🔁\uFE0F?\s*([^📅⏳🛫✅➕❌⏫🔼🔽🔺⏬🏁🆔⛔(^#]*)/u.exec(raw)?.[1]?.trim() || null;
 
 /**
  * The next copy of a recurring task (`🔁 every week`), open again with its dates moved on, or null if it doesn't

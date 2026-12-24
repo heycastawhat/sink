@@ -2909,3 +2909,29 @@ describe("calendar feed", () => {
     expect((await setup.app.request(feedUrl(second))).status).toBe(404);
   });
 });
+
+describe("calendar repeats", () => {
+  const feed = (raw: string) => {
+    const [t] = parseTodos(raw, "UTC");
+    return icsFeed([{ path: "Plan.md", raw, text: t!.text, due: t!.due, remind_at: t!.remind_at, note_title: "Plan", mtime: 0 }], "UTC").match(/^(?:DTSTART|RRULE).*$/gm);
+  };
+  test("a reminder before the due date doesn't repeat on the due date", () => {
+    expect(feed("- [ ] Bins 🔁 every Tuesday 📅 2026-12-29 (@2026-12-28 18:00)")).toEqual(["DTSTART:20261228T180000Z"]);
+  });
+  test("a yearly todo late in a month still repeats", () => {
+    expect(feed("- [ ] Birthday 🔁 every year 📅 2026-12-31")).toEqual(["DTSTART;VALUE=DATE:20261231", "RRULE:FREQ=YEARLY"]);
+    expect(feed("- [ ] Leap 🔁 every year 📅 2028-02-29")).toEqual(["DTSTART;VALUE=DATE:20280229"]);
+  });
+});
+
+test("MCP search_notes finds a match in a folder behind 100 better matches elsewhere", async () => {
+  for (let i = 0; i < 100; i++) await setup.vault.write(`Log/invoice ${i}.md`, "# invoice\n\ninvoice invoice invoice\n", null);
+  await setup.vault.write("Projects/Plan.md", "# Plan\n\n" + "filler words here ".repeat(50) + "invoice\n", null);
+  const res = await setup.app.request("/mcp", {
+    method: "POST",
+    headers: { authorization: `Bearer ${setup.auth.issueToken("assistant", "abc123", "mcp")}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_notes", arguments: { query: "invoice", folder: "Projects" } } }),
+  });
+  const { results } = JSON.parse(((await res.json()) as any).result.content[0].text);
+  expect(results.map((r: any) => r.path)).toEqual(["Projects/Plan.md"]);
+});
