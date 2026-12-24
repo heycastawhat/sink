@@ -15,7 +15,7 @@ chrome.runtime.onInstalled.addListener(() => {
 // storage, as it may only now be opening.
 async function send(kind, tab) {
   const page = await grab(tab.id);
-  await chrome.storage.session.set({ job: page ? { kind, ...page, at: Date.now() } : { kind: 'unreadable', at: Date.now() } });
+  await chrome.storage.session.set({ job: { ...(page ? { kind, ...page } : { kind: 'unreadable' }), windowId: tab.windowId, at: Date.now() } });
 }
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {

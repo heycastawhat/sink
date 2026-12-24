@@ -124,7 +124,7 @@ async function signOut(expired = false) {
   if (!expired && cfg.token && !cfg.demo) fetch(`${cfg.server}/api/auth/logout`, { method: 'POST', headers: { authorization: `Bearer ${cfg.token}` } }).catch(() => {});
   cfg = { ...cfg, token: '', demo: false };
   show();
-  await chrome.storage.local.set({ cfg, last: null });
+  await chrome.storage.local.set({ cfg, last: null, draft: null });
 }
 
 // ---------- notes ----------
@@ -213,7 +213,7 @@ async function openNote(path) {
 async function newNote() {
   const id = ++navigation;
   if (!(await flush()) || id !== navigation) return;
-  note = { path: null, hash: null, saved: '' };
+  note = { path: null, hash: null, saved: '', id: crypto.randomUUID() };
   mount('', null);
   setStatus('');
   await chrome.storage.local.set({ last: null });
@@ -248,9 +248,11 @@ async function doSave() {
     if (!note.path) {
       const heading = /^#\s+(.+)$/m.exec(text)?.[1];
       const title = heading ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60);
-      const created = await api('/notes', { method: 'POST', body: { folder: cfg.folder, title: title.slice(0, 200), content: text } });
+      const created = await api('/notes', { method: 'POST', body: { folder: cfg.folder, title: title.slice(0, 200), content: text, client_id: note.id } });
       if (source !== editor) return;
-      note = { path: created.path, hash: created.hash, saved: text };
+      // An earlier try had got through: `content` is what it saved, and the rest is still to save.
+      note = { path: created.path, hash: created.hash, saved: normalizeLineEndings(created.content ?? text) };
+      if (created.content != null && !timer) timer = setTimeout(save, SAVE_DELAY);
       $('note-name').textContent = fileName(created.path);
       notes.push(created);
       await chrome.storage.local.set({ last: created.path });
@@ -340,8 +342,15 @@ async function addSelection(page) {
 }
 
 // A right-click or the shortcut, sent over by the background worker.
+let ready = false;
+let lastJob = 0;
 async function runJob(job) {
-  if (!job || Date.now() - job.at > 60_000 || !(cfg.token || cfg.demo)) return;
+  // Until a note is open there's nothing to add to; show() picks the job up once there is.
+  if (!ready || !job || Date.now() - job.at > 60_000 || !(cfg.token || cfg.demo)) return;
+  // Every window has its own panel, and all of them hear about the job.
+  if (job.windowId !== undefined && job.windowId !== (await chrome.windows.getCurrent()).id) return;
+  if (job.at === lastJob) return;
+  lastJob = job.at;
   await chrome.storage.session.remove('job');
   if (job.kind === 'unreadable') return toast("Sink can't read this page (browser pages and the Web Store are off limits).");
   if (job.kind === 'page') return clipPage(job);
@@ -401,7 +410,10 @@ function toast(text) {
   bar.open = true;
 }
 
+const draftOf = () => (cfg.demo ? 'demo' : cfg.server);
+
 async function show() {
+  ready = false;
   const signedIn = !!cfg.token || cfg.demo;
   $('setup').hidden = signedIn;
   $('main').hidden = !signedIn;
@@ -420,9 +432,15 @@ async function show() {
     if (err.status === 401) return;
     toast(`Can't reach ${cfg.server}: ${err.message}`);
   }
-  const { last } = await chrome.storage.local.get('last');
-  if (last && notes.some((n) => n.path === last)) await openNote(last);
+  const { last, draft } = await chrome.storage.local.get(['last', 'draft']);
+  if (draft?.server === draftOf()) {
+    await chrome.storage.local.remove('draft');
+    ({ path: note.path, hash: note.hash, saved: note.saved, id: note.id } = draft);
+    mount(draft.text, draft.path);
+    await save();
+  } else if (last && notes.some((n) => n.path === last)) await openNote(last);
   else await newNote();
+  ready = true;
   runJob((await chrome.storage.session.get('job')).job);
 }
 
@@ -520,9 +538,12 @@ $('todo-form').addEventListener('submit', async (e) => {
   const text = $('todo').value.trim();
   if (!text) return;
   try {
+    // The todo may go into the open note: save it first, and show it with the todo after.
+    await flush();
     const added = await api('/todos', { method: 'POST', body: { text, natural: true } });
     $('todo').value = '';
     toast(`Todo added${added.due ? ` for ${added.due}${added.time ? ` ${added.time}` : ''}` : ''}.`);
+    if (note.path && added.path === note.path) await openNote(note.path);
   } catch (err) {
     toast(err.message);
   }
@@ -530,7 +551,14 @@ $('todo-form').addEventListener('submit', async (e) => {
 
 chrome.storage.session.onChanged.addListener((changes) => changes.job?.newValue && runJob(changes.job.newValue));
 // Closing the panel mid-edit: save what's there.
-addEventListener('pagehide', () => flush());
+addEventListener('pagehide', () => {
+  const text = editor?.getText();
+  // A save can't finish in time if the last one failed, or in the demo (its storage has to be read first): keep the
+  // text for the next time the panel opens.
+  if (editor && text !== note.saved && (note.path || !blank(text)) && (cfg.demo || $('status').dataset.kind === 'error'))
+    chrome.storage.local.set({ draft: { ...note, text, server: draftOf() } });
+  flush();
+});
 
 const stored = (await chrome.storage.local.get('cfg')).cfg;
 if (stored) cfg = { ...cfg, ...stored };
