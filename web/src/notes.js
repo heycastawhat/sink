@@ -2147,7 +2147,7 @@ function save() {
 /** Nothing written yet: only whitespace, a bare heading mark, or a /command being typed. */
 const blank = (text) => !text.replace(/(^|\s)\/[\w-]*$/, '').replace(/^#+[ \t]*$/gm, '').trim();
 export const draftTitle = (text) =>
-  /^#\s+(.+)$/m.exec(text)?.[1] ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60);
+  /^#\s+(.+)$/m.exec(text)?.[1] ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60).replace(/[\ud800-\udbff]$/, '');
 
 async function doSave() {
   if (!screen.editor) return;

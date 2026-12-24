@@ -81,6 +81,8 @@ export function fileNameFor(title) {
     .trim()
     .replace(/^\.+/, '')
     .slice(0, 100)
+    // Never half an emoji.
+    .replace(/[\ud800-\udbff]$/, '')
     .trim();
   return name || 'Untitled';
 }
@@ -111,7 +113,7 @@ export function keepToMarkdown(k) {
   const content = (front.length ? `---\n${front.join('\n')}\n---\n` : '') + body.join('\n\n') + '\n';
   // Keep notes often have no title: name the file after the first line, as Sink does for its own notes.
   const firstLine = (text || k.listContent?.[0]?.text || 'Untitled').split('\n')[0];
-  const name = (title || firstLine).replace(/^[-*+#>\s]+/, '').slice(0, 60).trim() || 'Untitled';
+  const name = (title || firstLine).replace(/^[-*+#>\s]+/, '').slice(0, 60).replace(/[\ud800-\udbff]$/, '').trim() || 'Untitled';
   return { title: name, folder: k.isArchived ? 'Keep/Archive' : 'Keep', content };
 }
 

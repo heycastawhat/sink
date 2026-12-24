@@ -88,7 +88,7 @@ export function parseCsv(text) {
  * `files(src)` (which returns the embed for an uploaded file, or null). Web links stay as they are.
  */
 export function rewriteLinks(text, src, targets, files) {
-  return text.replace(/(!?)\[([^\]]*)\]\(([^)\s]+)\)/g, (all, bang, label, href) => {
+  return text.replace(/(!?)\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (all, bang, label, href, at) => {
     if (/^[a-z][\w+.-]*:/i.test(href) || href.startsWith('#')) return all;
     let target;
     try {
@@ -98,7 +98,9 @@ export function rewriteLinks(text, src, targets, files) {
     }
     const page = targets.get(target) ?? targets.get(target.replace(/\.csv$/i, '_all.csv'));
     // With the path, so it can't mean another note of the same name; the link text stays what Notion showed.
-    if (page) return `[[${page.path}|${label.replace(/[[\]|]/g, '') || page.name}]]`;
+    // In a table row a bare pipe would end the cell.
+    const bar = /^\s*\|/.test(text.slice(text.lastIndexOf('\n', at) + 1, at)) ? '\\|' : '|';
+    if (page) return `[[${page.path}${bar}${label.replace(/[[\]|]/g, '') || page.name}]]`;
     return files(target) ?? all;
   });
 }
@@ -174,7 +176,7 @@ export async function importNotion(files, progress = () => {}) {
       if (csvSources.has(src)) content = csvToMarkdown(raw, src, targets);
       else {
         // Upload what the page links to first, so the rewrite below can swap in the embeds.
-        for (const m of raw.matchAll(/\]\(([^)\s]+)\)/g)) {
+        for (const m of raw.matchAll(/\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g)) {
           let file;
           try {
             file = resolvePath(dirOf(src), decodeURIComponent(m[1]));
@@ -186,7 +188,7 @@ export async function importNotion(files, progress = () => {}) {
           uploaded.set(file, (await api.attach(new File([bytes], file.split('/').pop()))).embed);
         }
         content = rewriteLinks(raw, src, targets, (file) => uploaded.get(file) ?? null);
-        if (rowDirs.some((d) => src.startsWith(d))) content = propertiesToFrontmatter(content);
+        if (rowDirs.some((d) => src.startsWith(d) && !src.slice(d.length).includes('/'))) content = propertiesToFrontmatter(content);
       }
       await api.createNote({ folder: t.folder, title: t.name, content });
       result.imported++;
