@@ -218,6 +218,8 @@ export function readFrontmatter(yaml: string): {
 
 /** Fenced blocks and inline code. (A line like "```npm install```" is inline code, not an opening fence.) */
 const CODE = /^[ \t]*(?<fence>`{3,}(?![^\n]*`)|~{3,})[\s\S]*?(?:\n[ \t]*\k<fence>[^\n]*|(?![\s\S]))|`[^`\n]*`/gm;
+/** A wikilink's alias may hold code (``[[run|`run()`]]``): it's still a link. */
+const LINK_OR_CODE = new RegExp(`\\[\\[[^\\[\\]\\n]*\\]\\]|${CODE.source}`, "gm");
 const CODE_OR_COMMENT = new RegExp(`(?<code>${CODE.source})|%%[\\s\\S]*?(?:%%|(?![\\s\\S]))`, "gm");
 
 /** `#tags` in the text, Obsidian rules: not in code, not all digits, may nest with `/`. */
@@ -283,12 +285,13 @@ export function parseLinks(content: string): { target: string; line: string }[] 
   const out: { target: string; line: string }[] = [];
   const norm = (ref: string) =>
     ref.trim().replace(/\\$/, "").replace(/#.*$/, "").replace(/^(\.{1,2}\/|\/)+/, "").replace(/\.md$/i, "").toLowerCase();
+  // The lengths are capped (a path has at most 1024) so that a line of unclosed brackets can't take minutes.
   for (const raw of content.split("\n")) {
     if (!raw.includes("[[") && !raw.includes("](")) continue;
     const targets = new Set<string>();
-    for (const m of raw.matchAll(/!?\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/g)) targets.add(norm(m[1]!));
+    for (const m of raw.matchAll(/!?\[\[(?!\[)([^\]|]{1,1100})(?:\|[^\]]{0,1100})?\]\]/g)) targets.add(norm(m[1]!));
     // `<…>` is how a markdown link holds a path with spaces.
-    for (const m of raw.matchAll(/\]\((?:<([^>\n]+?\.md)(?:#[^>\n]*)?>|([^)>\s]+\.md)(?:#[^)>]*)?)\)/gi)) {
+    for (const m of raw.matchAll(/\]\((?:<([^>\n]{1,1100}?\.md)(?:#[^>\n]{0,1100})?>|([^)>\s]{1,1100}\.md)(?:#[^)>]{0,1100})?)\)/gi)) {
       let href = (m[1] ?? m[2])!;
       if (/^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
       try {
@@ -297,7 +300,7 @@ export function parseLinks(content: string): { target: string; line: string }[] 
       targets.add(norm(href));
     }
     // Images embedded by path (`![](attachments/scan.png)`), so a private note's are known to be its own.
-    for (const m of raw.matchAll(/!\[[^\]\n]*\]\((?:<([^>\n]+)>|([^)\s]+))[^)\n]*\)/g)) {
+    for (const m of raw.matchAll(/!\[[^[\]\n]*\]\((?:<([^<>\n]+)>|([^)\s<][^)\s]{0,1100}))/g)) {
       let href = (m[1] ?? m[2])!;
       if (/^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
       try {
@@ -359,7 +362,8 @@ type Renamed = { oldFull: string; oldName: string; newFull: string; newName: str
 export function rewriteLinks(content: string, m: Renamed): string {
   let out = "";
   let at = 0;
-  for (const code of content.matchAll(CODE)) {
+  for (const code of content.matchAll(LINK_OR_CODE)) {
+    if (code[0].startsWith("[[")) continue;
     out += rewriteProse(content.slice(at, code.index), m) + code[0];
     at = code.index + code[0].length;
   }
@@ -371,13 +375,13 @@ function rewriteProse(content: string, m: Renamed): string {
   const ours = (n: string) => n === m.oldFull || (m.oldFull.endsWith("/" + n) && !m.others?.some((o) => o === n || o.endsWith("/" + n)));
   const norm = (t: string) => t.trim().replace(/^(\.{1,2}\/|\/)+/, "").replace(/\.md$/i, "").toLowerCase();
   // A table cell escapes the alias's pipe (`[[target\|alias]]`): the backslash belongs with the alias, not the target.
-  const wiki = content.replace(/(!?\[\[)([^\]|#\\]+)((?:#[^\]|\\]*)?(?:\\?\|[^\]]*)?\]\])/g, (all, open: string, t: string, rest: string) => {
+  const wiki = content.replace(/(!?\[\[)(?!\[)([^\]|#\\]{1,1100})((?:#[^\]|\\]{0,1100})?(?:\\?\|[^\]]{0,1100})?\]\])/g, (all, open: string, t: string, rest: string) => {
     const n = norm(t);
     const ext = /\.md\s*$/i.test(t) ? ".md" : "";
     if (t.includes("/")) return ours(n) ? `${open}${m.newFull}${ext}${rest}` : all;
     return m.byName && n === m.oldName ? `${open}${m.newName}${ext}${rest}` : all;
   });
-  return wiki.replace(/\]\((?:<([^>\n]+?\.md)(#[^>\n]*)?>|([^)>\s]+\.md)(#[^)>]*)?)\)/gi, (all, angled?: string, angledAnchor?: string, bare?: string, bareAnchor?: string) => {
+  return wiki.replace(/\]\((?:<([^>\n]{1,1100}?\.md)(#[^>\n]{0,1100})?>|([^)>\s]{1,1100}\.md)(#[^)>]{0,1100})?)\)/gi, (all, angled?: string, angledAnchor?: string, bare?: string, bareAnchor?: string) => {
     const href = (angled ?? bare)!;
     const anchor = (angled ? angledAnchor : bareAnchor) ?? "";
     const close = angled ? ">" : "";
@@ -636,7 +640,7 @@ export class Vault {
     // unmounted share.)
     if (await exists(join(this.dir, TRASH)))
       for (const { path } of this.trashRows())
-        if (!(await exists(join(this.dir, TRASH, path)))) this.db.query("DELETE FROM trash WHERE path = ?").run(path);
+        if (!(await exists(join(this.dir, TRASH, path)).catch(() => true))) this.db.query("DELETE FROM trash WHERE path = ?").run(path);
     this.folders = folders;
     const before = new Set([...this.files.values()].flat().filter(isDocument));
     const after = new Set([...files.values()].flat().filter(isDocument));
@@ -1037,6 +1041,7 @@ export class Vault {
         "SELECT id, at, length(content) AS size, substr(content, 1, 4000) AS preview FROM versions WHERE path = ? ORDER BY at DESC, id DESC",
       )
       .all(path)
+      .filter((v) => !limited() || !this.versionPrivate(v.id))
       .map((v) => ({
         ...v,
         // Its words, not its title (which every version shares): body lines without headings or list, task,
@@ -1050,13 +1055,19 @@ export class Vault {
       }));
   }
 
+  /** History outlives its note, so a new note at a private one's path mustn't open that one's to assistants. */
+  private versionPrivate(id: number) {
+    const v = this.db.query<{ path: string; content: string }, [number]>("SELECT path, content FROM versions WHERE id = ?").get(id);
+    return !!v && parseNote(v.path, v.content).private;
+  }
+
   /** One earlier version's full text. */
   version(path: string, id: number): { id: number; at: number; content: string } {
     this.hideVersions(cleanPath(path, "note"));
     const v = this.db
       .query<{ id: number; at: number; content: string }, [number, string]>("SELECT id, at, content FROM versions WHERE id = ? AND path = ?")
       .get(id, cleanPath(path, "note"));
-    if (!v) throw new VaultError(404, "no such version");
+    if (!v || (limited() && this.versionPrivate(v.id))) throw new VaultError(404, "no such version");
     return v;
   }
 
@@ -1257,28 +1268,28 @@ export class Vault {
               this.db.query("UPDATE OR REPLACE push_sent SET key = ? WHERE key = ?").run((isNote ? to : to + old.slice(from.length)) + key.slice(old.length), key);
           }
         })();
+        // A note with no heading is titled by its file name, and nothing else would notice: the file itself didn't change.
+        if (isNote) {
+          const row = this.db.query<{ title: string }, [string]>("SELECT title FROM notes WHERE path = ?").get(to);
+          const was = basename(from).replace(/(\.excalidraw)?\.md$/i, "");
+          if (row && row.title === was) {
+            try {
+              const abs = await this.abs(to);
+              const st = await stat(abs);
+              this.index(to, await readFile(abs, "utf8"), st.size, Math.floor(st.mtimeMs));
+            } catch {}
+          }
+        }
+        if (!isNote) {
+          this.folders = new Set([...this.folders].map((f) => (f === from ? to : f.startsWith(from + "/") ? to + f.slice(from.length) : f)));
+        }
+        for (let d = dirname(to); d !== "."; d = dirname(d)) this.folders.add(d);
+        this.refile(from, to);
+        for (const old of moved) this.emit({ type: "note.moved", path: isNote ? to : to + old.slice(from.length), from: old, source: "sink" });
       });
     } catch (err) {
       fsError(err, isNote ? "note" : "folder");
     }
-    // A note with no heading is titled by its file name, and nothing else would notice: the file itself didn't change.
-    if (isNote) {
-      const row = this.db.query<{ title: string }, [string]>("SELECT title FROM notes WHERE path = ?").get(to);
-      const was = basename(from).replace(/(\.excalidraw)?\.md$/i, "");
-      if (row && row.title === was) {
-        try {
-          const abs = await this.abs(to);
-          const st = await stat(abs);
-          this.index(to, await readFile(abs, "utf8"), st.size, Math.floor(st.mtimeMs));
-        } catch {}
-      }
-    }
-    if (!isNote) {
-      this.folders = new Set([...this.folders].map((f) => (f === from ? to : f.startsWith(from + "/") ? to + f.slice(from.length) : f)));
-    }
-    for (let d = dirname(to); d !== "."; d = dirname(d)) this.folders.add(d);
-    this.refile(from, to);
-    for (const old of moved) this.emit({ type: "note.moved", path: isNote ? to : to + old.slice(from.length), from: old, source: "sink" });
     // Links to what moved follow it, as in Obsidian. A failure here leaves a link stale, never the move undone.
     // Private notes that link here are kept up to date too, whoever moved it: the caller never sees them.
     for (const old of moved) {

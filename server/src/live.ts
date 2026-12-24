@@ -413,6 +413,7 @@ export class Room {
   }
 
   private async write() {
+    const path = this.path;
     const text = this.str;
     const state = Y.encodeStateAsUpdate(this.doc);
     if (text === this.savedText) {
@@ -424,7 +425,7 @@ export class Room {
     // version, so the owner can undo it. One person typing on their own gets the usual one version per sitting.
     const fresh = [...this.editors].some((e) => !this.lastEditors.has(e) && (this.lastEditors.size > 0 || e.startsWith("share:")));
     try {
-      const saved = await this.hub.vault.write(this.path, text, this.savedHash, { keepVersion: this.keepVersion || fresh });
+      const saved = await this.hub.vault.write(path, text, this.savedHash, { keepVersion: this.keepVersion || fresh });
       this.savedText = text;
       this.savedHash = saved.hash;
       this.savedState = state;
@@ -441,10 +442,11 @@ export class Room {
         // Changed elsewhere since the room last wrote it: take that in, then write again on top of it.
         this.absorb(err.current);
         this.scheduleSave(0);
-      } else if (err.status === 404 || err.status === 409) this.gone();
+      } else if (this.path !== path) this.scheduleSave(0);
+      else if (err.status === 404 || err.status === 409) this.gone();
       else {
         this.failures++;
-        for (const peer of this.peers.values()) peer.send(JSON.stringify({ t: "status", error: "Can't save, retrying" }));
+        for (const peer of this.peers.values()) peer.send(JSON.stringify({ t: "status", error: err.status === 400 ? err.message : "Can't save, retrying" }));
         this.scheduleSave(Math.min(30_000, 2000 * 2 ** Math.min(this.failures, 4)));
       }
     }

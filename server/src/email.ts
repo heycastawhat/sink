@@ -162,15 +162,16 @@ export function unwrapForward(text: string): { text: string; originalSubject: st
   const lines = text.slice(m.index + m[0].length).replace(/^\r?\n/, "").split(/\r?\n/);
   const header: Record<string, string> = {};
   let i = 0;
+  let last = "";
   for (; i < lines.length; i++) {
     const h = /^[ \t>]*(From|Date|Sent|Subject|To|Cc|Reply-To)\s*:\s*(.*)$/i.exec(lines[i]!);
-    if (h) header[h[1]!.toLowerCase()] = h[2]!.trim();
+    if (h) header[(last = h[1]!.toLowerCase())] = h[2]!.trim();
     else if (lines[i]!.trim() === "" && Object.keys(header).length) {
       i++;
       break;
     }
     // A long To or Cc line wraps after a comma, or onto an indented line.
-    else if (Object.keys(header).length && (/^[ \t]+\S/.test(lines[i]!) || /,\s*$/.test(lines[i - 1]!))) continue;
+    else if (Object.keys(header).length && (/^[ \t]+\S/.test(lines[i]!) || ((last === "to" || last === "cc") && /,\s*$/.test(lines[i - 1]!)))) continue;
     else if (lines[i]!.trim() !== "") break;
   }
   const body = lines.slice(i).join("\n").trim();
