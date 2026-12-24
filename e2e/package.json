@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "fail=0; for f in *.test.ts; do bun test \"$f\" || fail=1; done; exit $fail",
+    "test": "fail=0; for f in *.test.ts; do bun test \"./$f\" || fail=1; done; exit $fail",
     "browsers": "bunx playwright-core install --with-deps chromium"
   },
   "devDependencies": {
