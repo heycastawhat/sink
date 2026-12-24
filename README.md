@@ -37,6 +37,8 @@ app, and an MCP server so AI assistants can read and write your notes.
 - **Calendar feed:** Settings makes a private link that Google or Apple Calendar can subscribe to: open todos with a date
   or reminder show up as all-day or timed events (repeats included), and the link can't open anything else. Revoke it any time.
 - **Boards:** Excalidraw whiteboards, saved in the Obsidian Excalidraw plugin's format.
+- **Offline in the browser:** todos, new notes and edits made while the server is out of reach are kept in that browser
+  and sent when it's back. Settings → Sync and conflicts shows what's waiting.
 - **Android app:** the same grid and editor, works offline and syncs when you're back.
 - **Obsidian plugin:** keeps a local Obsidian vault (desktop or mobile) in sync with Sink over the internet.
 - **Chrome extension:** a side panel with the same editor for quick notes and todos, and a web clipper that saves pages
