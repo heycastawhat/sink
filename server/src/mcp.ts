@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { COLORS, parseLinks } from "./notes";
-import type { McpToolDef, McpToolHandler } from "./plugins";
+import { messageOf, type McpToolDef, type McpToolHandler } from "./plugins";
 import { localTime } from "./time";
 
 /** Calls Sink's own REST API as the MCP caller, so tools share its auth, filters and validation. */
@@ -573,23 +573,28 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
 
   // Tools added by plugins. Their errors go back to the model as text, like ours.
   for (const tool of extra) {
-    server.registerTool(
-      tool.name,
-      {
-        title: tool.def.title ?? tool.name,
-        description: tool.def.description,
-        inputSchema: tool.def.inputSchema,
-        annotations: { readOnlyHint: tool.def.readOnly ?? false },
-      },
-      async (args: unknown) => {
-        try {
-          const out = await tool.handler(args);
-          return { content: [{ type: "text" as const, text: typeof out === "string" ? out : JSON.stringify(out, null, 2) }] };
-        } catch (err) {
-          return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
-        }
-      },
-    );
+    try {
+      server.registerTool(
+        tool.name,
+        {
+          title: tool.def.title ?? tool.name,
+          description: tool.def.description,
+          inputSchema: tool.def.inputSchema,
+          annotations: { readOnlyHint: tool.def.readOnly ?? false },
+        },
+        async (args: unknown) => {
+          try {
+            const out = await tool.handler(args);
+            return { content: [{ type: "text" as const, text: typeof out === "string" ? out : (JSON.stringify(out, null, 2) ?? "done") }] };
+          } catch (err) {
+            return { content: [{ type: "text" as const, text: messageOf(err) }], isError: true };
+          }
+        },
+      );
+    } catch (err) {
+      // A name already taken or a schema that isn't one: leave out that tool, not every tool there is.
+      console.warn(`[plugins] tool ${tool.name} left out: ${messageOf(err)}`);
+    }
   }
 
   return server;

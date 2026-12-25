@@ -122,6 +122,67 @@ describe("plugin host", () => {
     expect(s.host.list().map((p) => p.id)).toEqual(["fine"]);
   });
 
+  test("a plugin whose setup fails leaves nothing running", async () => {
+    const s = await setup({
+      plugins: (dir) => {
+        writePlugin(dir, "half", {
+          "plugin.json": JSON.stringify({ id: "half", server: "server.ts" }),
+          "server.ts": `export default function setup(sink) {
+            sink.mcpTool("x", { description: "x", inputSchema: {} }, async () => "x");
+            sink.on(() => { globalThis.halfPluginRan = true; });
+            throw new Error("no settings");
+          }`,
+        });
+        // What's thrown needn't be an Error.
+        writePlugin(dir, "nothing", { "plugin.json": JSON.stringify({ id: "nothing", server: "server.ts" }), "server.ts": "export default () => { throw undefined; };" });
+      },
+    });
+    await s.vault.write("One.md", "# One", null);
+    await Bun.sleep(5);
+    expect(s.host.plugins).toEqual([]);
+    expect(s.host.tools).toEqual([]);
+    expect((globalThis as any).halfPluginRan).toBeUndefined();
+  });
+
+  test("a plugin's bad tool is left out, and the other tools still work", async () => {
+    const s = await setup({
+      plugins: (dir) =>
+        writePlugin(dir, "search", {
+          "plugin.json": JSON.stringify({ id: "search", server: "server.ts" }),
+          "server.ts": `export default function setup(sink) {
+            const def = { description: "x", inputSchema: {} };
+            sink.mcpTool("notes", def, async () => "taken: Sink has a search_notes");
+            sink.mcpTool("json", { description: "x", inputSchema: { type: "object" } }, async () => "not a zod schema");
+            sink.mcpTool("quiet", def, async () => {});
+            sink.mcpTool("fails", def, async () => { throw "boom"; });
+            sink.mcpTool("greet", { description: "x", inputSchema: { name: sink.z.string() } }, async ({ name }) => "Hi " + name);
+          }`,
+        }),
+    });
+    const rpc = async (method: string, params: object) => {
+      const res = await s.app.request("/mcp", {
+        method: "POST",
+        headers: { authorization: `Bearer ${s.token}`, "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      return ((await res.json()) as any).result;
+    };
+    const names = (await rpc("tools/list", {})).tools.map((t: any) => t.name);
+    expect(names).toContain("read_note");
+    expect(names.filter((n: string) => n.startsWith("search_"))).toEqual(["search_notes", "search_quiet", "search_fails", "search_greet"]);
+    expect((await rpc("tools/call", { name: "search_quiet", arguments: {} })).content[0].text).toBe("done");
+    expect(await rpc("tools/call", { name: "search_fails", arguments: {} })).toEqual({ content: [{ type: "text", text: "boom" }], isError: true });
+    expect((await rpc("tools/call", { name: "search_greet", arguments: { name: "Sam" } })).content[0].text).toBe("Hi Sam");
+  });
+
+  test("a monthly job doesn't run at once", async () => {
+    let runs = 0;
+    const s = await setup({ builtins: [{ id: "monthly", name: "Monthly", setup: (sink) => sink.every(30 * 24 * 60 * 60 * 1000, () => void runs++) }] });
+    await Bun.sleep(30);
+    s.host.stop();
+    expect(runs).toBe(0);
+  });
+
   test("the vault reports every kind of change", async () => {
     const s = await setup();
     const events: VaultEvent[] = [];
