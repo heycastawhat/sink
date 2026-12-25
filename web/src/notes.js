@@ -1304,9 +1304,12 @@ function linkTargets() {
 /** The note a [[link]] means, as Obsidian finds it: by path, then file name, then title. */
 function findLinked(target) {
   const lower = target.split('#')[0].replace(/\.md$/i, '').trim().toLowerCase();
+  const name = lower.split('/').pop();
   return (
     state.notes.find((n) => n.path.toLowerCase() === `${lower}.md`) ??
-    state.notes.find((n) => fileName(n.path).toLowerCase() === lower.split('/').pop()) ??
+    state.notes.find((n) => fileName(n.path).toLowerCase() === name) ??
+    // A board's link has its `.excalidraw`.
+    state.notes.find((n) => n.path.split('/').pop().toLowerCase() === `${name}.md`) ??
     state.notes.find((n) => n.title.toLowerCase() === lower)
   );
 }
@@ -1314,6 +1317,17 @@ function findLinked(target) {
 async function openLink(target, { external } = {}) {
   if (external) return window.open(target, '_blank', 'noopener');
   const name = target.split('#')[0].replace(/\.md$/i, '').trim();
+  // [[#Heading]]: further up or down this note.
+  if (!name) {
+    const heading = target.split('#').pop().trim().toLowerCase();
+    const line = screen.editor.getText().split('\n').findIndex((l) => /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(l)?.[1].toLowerCase() === heading);
+    if (line >= 0) screen.editor.goToLine(line);
+    return;
+  }
+  if (isPdf(name)) return viewPdf({ title: name.split('/').pop(), url: api.attachmentUrl(name), name: name.split('/').pop() });
+  // Before the list is in, every link looks like one to a note that doesn't exist yet.
+  if (!state.loaded) await loadNotes();
+  if (!state.loaded) return;
   const hit = findLinked(target);
   await flush();
   if (hit) return navigate(noteHash(hit.path));

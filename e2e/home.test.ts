@@ -207,3 +207,41 @@ s.it("a slow refresh of the list doesn't take away a note that's in a later one"
   await Bun.sleep(2300);
   expect(await paths(page)).toEqual(["Late/New.md"]);
 });
+
+s.it("links to a heading, a board, a PDF or a note not listed yet open it, and make no new note", async () => {
+  await s.sink.note("Links/Target.md", "# Target\n\nx");
+  await s.sink.note("Links/Draw.excalidraw.md", "---\nexcalidraw-plugin: parsed\n---\n## Drawing\n```json\n{\"elements\":[]}\n```\n");
+  const pdfForm = new FormData();
+  pdfForm.set("file", new File(["%PDF-1.4"], "Manual.pdf"));
+  pdfForm.set("folder", "Links");
+  await s.sink.api("/notes/attachments", { method: "POST", body: pdfForm });
+  await s.sink.note("Links/From.md", "# From\n\n[[#Later on]]\n\n[[Draw.excalidraw]]\n\n[[Manual.pdf]]\n\n[[Target]]\n\n## Later on\n\nend");
+  const context = await s.browser.profile();
+  let listed = true;
+  await context.route(/\/api\/notes$/, async (route) => {
+    if (!listed) await Bun.sleep(1500);
+    await route.continue();
+  });
+  const page = await s.browser.page(context);
+  const follow = async (text: string) => {
+    await page.goto("about:blank");
+    await page.goto(`${s.sink.url}/#/n/Links/From.md`);
+    await page.locator("#note-status", { hasText: /Edited|Saved/ }).waitFor();
+    if (listed) await page.locator("#sync-status", { hasText: "Synced" }).waitFor({ state: "attached" });
+    await page.locator(".cm-wikilink", { hasText: text }).click();
+  };
+  const hash = () => page.evaluate(() => location.hash);
+  const before = s.sink.files();
+
+  await follow("Later on");
+  // The caret is on that line now, so its markup shows.
+  await page.locator(".cm-line", { hasText: /^## Later on$/ }).waitFor();
+  await follow("Draw");
+  await eventually(async () => expect(await hash()).toBe("#/n/Links/Draw.excalidraw.md"));
+  const [pdf] = await Promise.all([page.waitForResponse(/\/api\/notes\/attachment/), follow("Manual")]);
+  expect(pdf.status()).toBe(200);
+  listed = false;
+  await follow("Target");
+  await eventually(async () => expect(await hash()).toBe("#/n/Links/Target.md"));
+  expect(s.sink.files()).toEqual(before);
+});
