@@ -466,3 +466,27 @@ s.it("another tab sending a new note's older text doesn't write over what its ow
   expect(texts("Race")).toEqual(["# Race and the rest"]);
   expect(await a.locator(editor).innerText()).toContain("and the rest");
 }, 60_000);
+
+s.it("a new note typed after the session ended is kept when its tab closes", async () => {
+  const p = await profile();
+  const a = await p.open("#/new?folder=Ended");
+  await a.locator(editor).waitFor();
+  const cookies = await p.context.cookies();
+  await p.context.clearCookies();
+  await a.keyboard.type("# Written signed out");
+  await a.locator("#login").waitFor();
+  await a.close();
+  await p.context.addCookies(cookies);
+  await p.open("#/notes");
+  await eventually(() => expect(texts("Ended")).toEqual(["# Written signed out"]));
+});
+
+s.it("a new note's last words are kept when its tab closes right after them", async () => {
+  const p = await profile();
+  const a = await p.open("#/new?folder=Gone");
+  await a.locator(editor).waitFor();
+  await a.keyboard.type("# Typed and gone");
+  await a.goto("about:blank");
+  await p.open("#/notes");
+  await eventually(() => expect(texts("Gone")).toEqual(["# Typed and gone"]));
+});

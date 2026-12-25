@@ -1546,6 +1546,14 @@ function readNewDraft(id) {
   return null;
 }
 
+/** This tab keeps new drafts too, but only while it's open. */
+function queueNewDraft() {
+  if (draftOwner == null) return;
+  try {
+    queue(draftOwner, screen.draftId, { kind: 'note', folder: screen.folder, text: screen.editor.getText() });
+  } catch {}
+}
+
 function clearNewDraft() {
   if (!draftOwner) return;
   unqueue(draftOwner, screen.draftId);
@@ -2332,6 +2340,7 @@ async function doSave() {
     }
     afterSave();
   } catch (err) {
+    if (!screen.path && (err instanceof Unauthorized || unreachable(err))) queueNewDraft();
     if (err instanceof Unauthorized) throw err;
     if (err instanceof ApiError && err.status === 409 && err.body?.current) return resolveConflict(text, err.body.current);
     if (err instanceof ApiError && err.status === 409 && screen.path) return resolveConflict(text, null);
@@ -2339,12 +2348,6 @@ async function doSave() {
     screen.failures++;
     setStatus(navigator.onLine ? "Can't save, retrying" : 'Offline, will save', 'error');
     if (screen.path) stashUnsaved();
-    else if (draftOwner != null && unreachable(err)) {
-      // This tab keeps new drafts too, but only while it's open.
-      try {
-        queue(draftOwner, screen.draftId, { kind: 'note', folder: screen.folder, text });
-      } catch {}
-    }
     screen.timer = setTimeout(save, Math.min(30_000, 2000 * 2 ** Math.min(screen.failures, 4)));
   }
 }
@@ -2992,7 +2995,8 @@ function wireScreen() {
 
   // Last chance for unsaved text when the tab closes: a keepalive request outlives the page.
   window.addEventListener('pagehide', () => {
-    if (!dirty() || !screen.path) return;
+    if (!dirty()) return;
+    if (!screen.path) return void (blank(screen.editor.getText()) || queueNewDraft());
     if (live()) {
       if (screen.live.connected) return screen.live.sendNow();
       return stashUnsaved(true);
