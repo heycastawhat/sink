@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
@@ -94,18 +95,24 @@ fun PdfScreen(vm: NotesViewModel, path: String, onBack: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun Pages(file: File) {
     val renderer = remember(file) { runCatching { PdfRenderer(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)) }.getOrNull() }
     // PdfRenderer allows one open page at a time, so every use (sizes, drawing, closing) holds its lock.
     DisposableEffect(renderer) { onDispose { renderer?.let { synchronized(it) { it.close() } } } }
     if (renderer == null) return EmptyState("Can't read this PDF", "It may be damaged or need a password. Try opening it in another app.", Icons.Outlined.PictureAsPdf)
-    val sizes = remember(renderer) {
-        synchronized(renderer) {
+    // Off the main thread: a book has thousands. Locked a page at a time, so leaving meanwhile doesn't wait for them all.
+    val sizes = produceState<List<Float>?>(null, renderer) {
+        value = withContext(Dispatchers.IO) {
+            val pages = synchronized(renderer) { runCatching { renderer.pageCount }.getOrDefault(0) }
             // A damaged page throws when opened. It stays blank, at the size of an A4 one, and the rest still show.
-            (0 until renderer.pageCount).map { i -> runCatching { renderer.openPage(i).use { it.width.toFloat() / it.height } }.getOrDefault(0.707f) }
+            List(pages) { i ->
+                ensureActive()
+                synchronized(renderer) { runCatching { renderer.openPage(i).use { it.width.toFloat() / it.height } } }.getOrDefault(0.707f)
+            }
         }
-    }
+    }.value ?: return Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
     BoxWithConstraints(Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 12.dp).clipToBounds()) {
         val width = constraints.maxWidth.coerceAtLeast(1)
         val list = rememberLazyListState()
