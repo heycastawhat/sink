@@ -174,6 +174,13 @@ async function showInvite(token) {
   showLogin();
   $('login-submit').hidden = true;
   $('login-passkey').hidden = true;
+  // Used already, perhaps by this very person: the usual ways to sign in come back.
+  const failed = (err) => {
+    loginError(err.message);
+    params.delete('invite');
+    $('login-submit').hidden = false;
+    showLogin();
+  };
   try {
     const name = await inviteName(token);
     $('login-tagline').textContent = `${name}, you're invited to keep your notes here. Make a passkey to sign in with: your phone, computer or password manager keeps it, so there's no password.`;
@@ -184,11 +191,11 @@ async function showInvite(token) {
       try {
         location.replace(await acceptInvite(token));
       } catch (err) {
-        if (err.name !== 'NotAllowedError') loginError(err.message);
+        if (err.name !== 'NotAllowedError') failed(err);
       }
     };
   } catch (err) {
-    loginError(err.message);
+    failed(err);
   }
 }
 

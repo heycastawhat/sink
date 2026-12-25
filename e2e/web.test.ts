@@ -166,3 +166,13 @@ s.it("a search with a note open in Tabs shows its results, and Split keeps the n
     await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
   }
 });
+
+s.it("a used invite link still offers the ways to sign in", async () => {
+  const page = await s.browser.page(await s.browser.profile(false));
+  await page.route("**/api/auth/info", (route) => route.fulfill({ json: { provider: "Acme", passkeys: true } }));
+  await page.goto(`${s.sink.url}/?invite=gone`);
+  await page.locator("#login-error", { hasText: "expired or was already used" }).waitFor();
+  await page.locator("#login-submit").waitFor();
+  await page.locator("#login-passkey").waitFor();
+  expect(await page.locator("#invite-accept").isVisible()).toBe(false);
+});
