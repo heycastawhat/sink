@@ -116,6 +116,11 @@
   color: var(--md-sys-color-primary);
 }
 
+/* `list[0]`, `[sic]`: brackets that are only text. */
+.cm-not-link .cm-link {
+  color: inherit;
+}
+
 .cm-link-text,
 .cm-wikilink {
   text-decoration: underline;

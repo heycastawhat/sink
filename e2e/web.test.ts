@@ -76,6 +76,24 @@ s.it("plain text pasted under a table stays out of it, and pasted rows go in", a
   expect(await text(page)).toBe(`${TABLE}\n\n| x   | y   |\n| --- | --- |\n| 1   | 2   |\n`);
 });
 
+s.it("brackets that aren't a link aren't coloured as one", async () => {
+  const page = await editor("plain list[0] and [real][r] and [web](https://x.nz)\n\n[r]: https://y.nz\n\nend");
+  await atEnd(page);
+  const colour = (t: string) =>
+    page.evaluate((t) => {
+      const w = document.createTreeWalker(document.querySelector(".cm-content")!, NodeFilter.SHOW_TEXT);
+      while (w.nextNode()) if (w.currentNode.textContent!.includes(t)) return getComputedStyle(w.currentNode.parentElement!).color;
+    }, t);
+  const body = await colour("plain");
+  expect(await colour("0")).toBe(body);
+  expect(await colour("real")).not.toBe(body);
+  expect(await colour("web")).not.toBe(body);
+  // On the caret's line too.
+  await page.locator(".cm-line").first().click();
+  expect(await colour("0")).toBe(body);
+  expect(await colour("real")).not.toBe(body);
+});
+
 s.it("a relative markdown link opens the note it points at", async () => {
   await s.sink.note("Other.md", "# Top other");
   await s.sink.note("Links/Other.md", "# Near other");

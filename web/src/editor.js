@@ -794,6 +794,13 @@ function livePreview(opts) {
       labels ??= new Set([...state.doc.toString().matchAll(/^ {0,3}\[([^\]\n]+)\]:/gm)].map((m) => m[1].trim().toLowerCase()));
       return labels.has(label.trim().toLowerCase());
     };
+    const plainBrackets = (link) => {
+      if (link.getChild('URL') || state.sliceDoc(link.from - 1, link.from) === '[') return false;
+      const ref = link.getChild('LinkLabel');
+      const [open, close] = link.getChildren('LinkMark');
+      const label = ref && ref.to - ref.from > 2 ? state.sliceDoc(ref.from + 1, ref.to - 1) : state.sliceDoc(open.to, close.from);
+      return !/^!\w+$/.test(label) && !defined(label);
+    };
 
     // YAML frontmatter isn't markdown (its closing --- would read as a heading underline): show it as quiet properties.
     const fmEnd = frontmatterEnd(state);
@@ -862,6 +869,10 @@ function livePreview(opts) {
             }
             return;
           }
+          if (name === 'Link' && plainBrackets(node.node)) {
+            add(node.from, node.to, Decoration.mark({ class: 'cm-not-link' }));
+            return;
+          }
           if (onActive) return;
           if (name === 'HorizontalRule') {
             add(node.from, node.to, Decoration.replace({ widget: new RuleWidget() }));
@@ -892,14 +903,12 @@ function livePreview(opts) {
             // [text](url): keep the text, hide the brackets and url.
             const marks = [];
             let url = null;
-            let label = '';
             const c = node.node.cursor();
             if (c.firstChild()) {
               do {
                 if (c.name === 'LinkMark') marks.push([c.from, c.to]);
                 // `<…>` around an address (one with spaces, say) isn't part of it.
                 if (c.name === 'URL') url = state.sliceDoc(c.from, c.to).replace(/^<(.*)>$/, '$1');
-                if (c.name === 'LinkLabel') label = state.sliceDoc(c.from + 1, c.to - 1);
               } while (c.nextSibling());
             }
             if (name === 'Image' && url) {
@@ -909,7 +918,6 @@ function livePreview(opts) {
               add(node.from, node.to, Decoration.replace({ widget: new ImageWidget(resolved, '', href) }));
               return false;
             }
-            if (marks.length >= 2 && !url && !defined(label || state.sliceDoc(marks[0][1], marks[1][0]))) return;
             if (marks.length >= 2) {
               add(marks[0][0], marks[0][1], Decoration.replace({}));
               add(marks[1][0], node.to, Decoration.replace({}));
