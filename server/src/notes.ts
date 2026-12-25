@@ -918,17 +918,27 @@ export class Vault {
     // Filtering happens after the query, so with filters it isn't cut to the limit first (a vault's matches are few).
     const sqlLimit = filters ? -1 : limit;
     const keep = this.keeper(filters);
-    const items: (NoteMeta & { snippet: string; attachment?: string })[] = this.db
-      .query<Row & { snippet: string }, [string, number]>(
-        `SELECT n.path, n.title, n.tags, n.mtime, n.size, n.hash, n.pinned, n.color, n.publish, n.searchable, n.private,
-           snippet(notes_fts, 2, '[', ']', '…', 16) AS snippet
+    const ranked = this.db
+      .query<Row & { id: number }, [string, number]>(
+        `SELECT n.rowid AS id, n.path, n.title, n.tags, n.mtime, n.size, n.hash, n.pinned, n.color, n.publish, n.searchable, n.private
          FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid
          WHERE notes_fts MATCH ? AND ${this.shown} ORDER BY bm25(notes_fts, 2.0, 5.0, 1.0, 3.0) LIMIT ?`,
       )
       .all(fts, sqlLimit)
       .filter(keep)
-      .slice(0, limit)
-      .map((r) => ({ ...meta(r), snippet: r.snippet }));
+      .slice(0, limit);
+    // Asked for with the ranking, SQLite would make a snippet for every match and then throw most of them away. The
+    // unary + has it run the search once and pick these rows out, rather than run it again for each.
+    const snippets = new Map(
+      this.db
+        .query<{ id: number; snippet: string }, [string, string]>(
+          `SELECT rowid AS id, snippet(notes_fts, 2, '[', ']', '…', 16) AS snippet FROM notes_fts
+           WHERE notes_fts MATCH ? AND +rowid IN (SELECT value FROM json_each(?))`,
+        )
+        .all(fts, JSON.stringify(ranked.map((r) => r.id)))
+        .map((r) => [r.id, r.snippet]),
+    );
+    const items: (NoteMeta & { snippet: string; attachment?: string })[] = ranked.map(({ id, ...r }) => ({ ...meta(r), snippet: snippets.get(id)! }));
     const seen = new Set(items.map((i) => i.path));
     const hits = this.db
       .query<Row & { snippet: string; attachment: string }, [string, number]>(

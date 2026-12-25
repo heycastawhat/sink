@@ -195,3 +195,16 @@ test("a note is indexed in one transaction, however many links and todos it has"
   expect(db.query<{ text: string }, []>("SELECT text FROM todos").all().map((t) => t.text)).toEqual(["first"]);
   expect(db.query<{ target: string }, []>("SELECT target FROM links").all().map((l) => l.target)).toEqual(["b"]);
 });
+
+test("search ranks first and gives each note its own snippet, filtered or not", async () => {
+  await vault.create("Work", "Plan", "walrus walrus walrus #big");
+  await vault.create("Work", "Log", `${"filler words here ".repeat(40)} a walrus at the end`);
+  await vault.create("", "Loose", `the walrus outside ${"and much more ".repeat(10)}`);
+  const hits = (limit: number, folders?: string[]) =>
+    vault.search(toFtsQuery("walr")!, limit, folders && { folders, tags: [], todo: false }).map((n) => [n.path, n.snippet.includes("at the end") ? "end" : n.snippet.slice(0, 12)]);
+  const all = [["Work/Plan.md", "[walrus] [wa"], ["Loose.md", "the [walrus]"], ["Work/Log.md", "end"]];
+  expect(hits(10)).toEqual(all);
+  expect(hits(2)).toEqual(all.slice(0, 2));
+  expect(hits(10, ["work"])).toEqual([all[0]!, all[2]!]);
+  expect(Object.keys(vault.search(toFtsQuery("walrus")!, 1)[0]!)).not.toContain("id");
+});
