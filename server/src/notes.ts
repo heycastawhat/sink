@@ -1140,7 +1140,10 @@ export class Vault {
       const path = cleanPath(direct, "file");
       if (this.files.get(fileKey(path))?.includes(path)) return path;
     } catch {}
-    return this.files.get(fileKey(ref))?.[0] ?? null;
+    const named = this.files.get(fileKey(ref)) ?? [];
+    // `../img/plan.png` and `img/plan.png` are relative to a note: not just any other picture of that name.
+    const end = `/${ref.replace(/^(\.{0,2}\/)+/, "").toLowerCase().normalize()}`;
+    return named.find((p) => `/${p}`.toLowerCase().normalize().endsWith(end)) ?? named[0] ?? null;
   }
 
   // ---- writing

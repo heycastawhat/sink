@@ -323,6 +323,18 @@ test("todos leave the list when their note moves into Templates, and come back w
   expect(listed()).toEqual(["Lists/Shop.md", "Trip.md"]);
 });
 
+test("a picture embedded by a relative path isn't swapped for another of the same name", async () => {
+  for (const folder of ["attachments", "A/img", "B/img"]) {
+    mkdirSync(file(folder), { recursive: true });
+    writeFileSync(file(`${folder}/image.png`), folder);
+  }
+  await vault.scan();
+  expect(vault.resolveFile("../B/img/image.png")).toBe("B/img/image.png");
+  expect(vault.resolveFile("b/img/Image.png", { exact: true })).toBe("B/img/image.png");
+  expect(vault.resolveFile("image.png")).toBe("attachments/image.png");
+  expect(vault.resolveFile("gone/image.png")).not.toBeNull();
+});
+
 test("a # in any kind of code block isn't a tag", () => {
   expect(inlineTags("~~~\n#one\n~~~\n````\n```\n#two\n````\n> ```\n> #three\n> ```\n#four\n\n```\n#five")).toEqual(["four"]);
 });
