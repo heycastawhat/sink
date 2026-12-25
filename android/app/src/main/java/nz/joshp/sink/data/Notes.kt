@@ -806,6 +806,40 @@ object NoteSaver {
         lock.withLock { store.follow(from, to) }
     }
 
+    /**
+     * Puts the [embed] of a file that finished uploading after its note was left at the end of that note: [path], or the
+     * new note [draftKey], which may have been saved since or never written at all.
+     */
+    internal suspend fun addLateEmbed(context: Context, api: Api, draftKey: String, path: String?, folder: String, embed: String) = embedLock.withLock {
+        val store = NoteStore(context)
+        val edit = withContext(Dispatchers.IO) { lock.withLock { withLateEmbed(store, api, draftKey, path, folder, embed) } }
+        if (edit != null) save(context, api, edit, queued = null, kept = true)
+    }
+    // Of two for one note, the second has to start from the first's save.
+    private val embedLock = Mutex()
+
+    /** The edit that adds it, kept on the phone already; null if the note is gone. */
+    internal suspend fun withLateEmbed(store: NoteStore, api: Api, draftKey: String, path: String?, folder: String, embed: String): PendingEdit? {
+        val at = path ?: store.created(draftKey)
+        val waiting = store.pending(at ?: draftKey)
+        val edit = when {
+            waiting != null -> waiting
+            at == null -> PendingEdit(draftKey, null, folder, null, "")
+            else -> {
+                // The phone's copy can be behind what live editing wrote.
+                val now = try {
+                    following(at) { api.note(it) }
+                } catch (e: IOException) {
+                    if ((e as? ApiException)?.code == 404) return null
+                    store.note(at) ?: return null
+                }
+                PendingEdit(now.path, now.path, baseHash = now.hash, text = now.content)
+            }
+        }
+        val before = edit.text.trimEnd()
+        return edit.copy(text = if (before.isEmpty()) "$embed\n" else "$before\n\n$embed\n", at = System.currentTimeMillis()).also(store::putPending)
+    }
+
     internal suspend fun lastOutcome(path: String): QueuedSave? = lock.withLock { outcomes[path] }
 
     fun titleFor(text: String): String {

@@ -247,6 +247,31 @@ class NoteSaveTest {
         withMoved { api, _ -> assertEquals("Copy.md", (NoteSaver.saveLocked(store, api, edit) {} as SaveResult.Conflict).copy?.path) }
     }
 
+    @Test fun `an image uploaded after its note was left still goes into it`() = runBlocking {
+        val embed = "![[Photo.png]]"
+        withMoved { api, _ ->
+            // Saved, and moved since; the phone's copy is behind.
+            val store = NoteStore(files.newFolder())
+            store.saveNote(Note("Old.md", hash = "older", content = "Tex"))
+            val edit = NoteSaver.withLateEmbed(store, api, "draft:1", "Old.md", "", embed)!!
+            assertEquals(listOf("Work/New.md", "h0", "Text\n\n$embed\n"), listOf(edit.path, edit.baseHash, edit.text))
+            assertEquals(edit, store.pending("Work/New.md"))
+            assertTrue(NoteSaver.saveLocked(store, api, edit) {} is SaveResult.Saved)
+            assertEquals(null, NoteSaver.withLateEmbed(store, api, "draft:1", "Gone.md", "", embed))
+
+            // Typing left with it hasn't been sent yet.
+            val typed = PendingEdit("Gone.md", "Gone.md", baseHash = "h", text = "Typed", at = 1)
+            store.putPending(typed)
+            assertEquals("Typed\n\n$embed\n" to "h", NoteSaver.withLateEmbed(store, api, "draft:1", "Gone.md", "", embed)!!.let { it.text to it.baseHash })
+
+            // A new note: nothing written, then written and saved behind the closed screen.
+            assertEquals(PendingEdit("draft:2", null, "Work", null, "$embed\n"), NoteSaver.withLateEmbed(store, api, "draft:2", null, "Work", embed)!!.copy(at = 0))
+            store.clearPending("draft:2")
+            store.rememberCreated("draft:2", "Work/New.md")
+            assertEquals("Work/New.md", NoteSaver.withLateEmbed(store, api, "draft:2", null, "Work", embed)!!.path)
+        }
+    }
+
     @Test fun `a pin and a tick follow a note that was moved`() = runBlocking {
         withMoved { api, seen ->
             assertEquals("Work/New.md", api.noteMeta("Old.md", pinned = true).path)

@@ -1093,36 +1093,47 @@ fun NoteScreen(
         }
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
+    /** Uploads a file for this note; [insert] has the page add its embed. Carries on if the note is left meanwhile. */
+    fun upload(read: suspend () -> Triple<String, String, ByteArray>, insert: (String) -> Unit, failed: (Throwable) -> Unit = {}) {
+        val app = context.applicationContext
+        NoteSaver.scope.launch(Dispatchers.Main.immediate) {
             status = "Uploading…"
             val result = runCatching {
-                val (name, mime, bytes) = withContext(Dispatchers.IO) { readPicked(context, uri) }
-                api()!!.attach(name, mime, bytes)
+                val (name, mime, bytes) = withContext(Dispatchers.IO) { read() }
+                val api = api()!!
+                api to api.attach(name, mime, bytes).embed
             }
-            result.onSuccess { js("window.sink.insert(${JsonPrimitive(it.embed)})") }
-                .onFailure { snackbar.showSnackbar("Upload failed: ${it.message}") }
+            if (ed.closed) {
+                result.onSuccess { (api, embed) ->
+                    // After what was typed: leaving may still be reading and saving that.
+                    Leaving.settle(ed.key)
+                    saveLock.withLock { }
+                    // Deleted before it was ever saved.
+                    if (ed.path != null || ed.loaded) runCatching { NoteSaver.addLateEmbed(app, api, ed.draftKey, ed.path, ed.folder, embed) }
+                    vm.refresh()
+                }.onFailure { Toast.makeText(app, "Upload failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                return@launch
+            }
             status = ""
+            result.onSuccess { insert(it.second) }.onFailure {
+                failed(it)
+                scope.launch { snackbar.showSnackbar("Upload failed: ${it.message}") }
+            }
         }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) upload({ readPicked(context, uri) }, { js("window.sink.insert(${JsonPrimitive(it)})") })
     }
 
     // An image pasted into the page (it can't reach the server itself; its fetches stay in the app): upload it and
     // hand the embed back for the page to put at the cursor.
     fun uploadPasted(id: Int, name: String, mime: String, base64: String) {
-        scope.launch {
-            status = "Uploading…"
-            val result = runCatching {
-                val bytes = withContext(Dispatchers.IO) { base64.decodeBase64()?.toByteArray() } ?: error("not an image")
-                api()!!.attach(name, mime, bytes)
-            }
-            result.onSuccess { js("window.sink.uploaded($id, ${JsonPrimitive(it.embed)})") }
-                .onFailure {
-                    js("window.sink.uploaded($id, null, ${JsonPrimitive(it.message ?: "it could not be uploaded")})")
-                    snackbar.showSnackbar("Upload failed: ${it.message}")
-                }
-            status = ""
-        }
+        upload(
+            { Triple(name, mime, base64.decodeBase64()?.toByteArray() ?: error("not an image")) },
+            { js("window.sink.uploaded($id, ${JsonPrimitive(it)})") },
+            { js("window.sink.uploaded($id, null, ${JsonPrimitive(it.message ?: "it could not be uploaded")})") },
+        )
     }
 
     fun linkMention(src: String, hash: String, start: Int, text: String) {
