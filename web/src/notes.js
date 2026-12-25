@@ -1667,16 +1667,17 @@ const sendDraft = (owner, path) =>
     const raw = rawUnsaved(path, owner);
     const draft = parseUnsaved(raw);
     if (!lock || !draft) return false;
+    // The note can't open until this is done, so it doesn't wait long.
+    const init = { signal: AbortSignal.timeout(15_000) };
     try {
-      // The note can't open until this is done, so it doesn't wait long.
-      await api.saveNote(path, draft.text, draft.base, { signal: AbortSignal.timeout(15_000) });
+      await api.saveNote(path, draft.text, draft.base, init);
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 409)) throw err;
       const current = err.body?.current;
       // What this tab had sent before its connection dropped, and nothing else: no conflict.
-      if (current && normalizeLineEndings(current.content) === draft.sent) await api.saveNote(path, draft.text, current.hash);
+      if (current && normalizeLineEndings(current.content) === draft.sent) await api.saveNote(path, draft.text, current.hash, init);
       else if (!current || normalizeLineEndings(current.content) !== normalizeLineEndings(draft.text)) {
-        const copy = await api.createNote({ folder: folderOf(path), title: conflictTitle(path), content: draft.text, client_id: `conflict-${draft.at}` });
+        const copy = await api.createNote({ folder: folderOf(path), title: conflictTitle(path), content: draft.text, client_id: `conflict-${draft.at}` }, init);
         toast(`${fileName(path)} changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
       }
     }
