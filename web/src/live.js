@@ -447,6 +447,8 @@ export function liveSession(opts) {
     everConnected = true;
     retries = 0;
     lastPresence = '';
+    // Turned off while we were away: what's typed from here would be ignored, and called saved.
+    if (d.editor === false && !view.state.readOnly) readOnly();
     status();
   }
 
@@ -519,6 +521,8 @@ export function liveSession(opts) {
   });
 
   function readOnly() {
+    // For good: "Saved" mustn't replace the reason.
+    holdStatus = Infinity;
     view?.dispatch({ effects: editable.reconfigure([EditorState.readOnly.of(true), EditorView.editable.of(false)]) });
     opts.onReadOnly?.();
   }
