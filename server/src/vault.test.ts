@@ -379,3 +379,23 @@ test("a name too long for the disk is refused, not taken for storage being down"
   await expect(vault.createFolder(long)).rejects.toMatchObject({ status: 400 });
   expect(text("Ideas.md")).toBe("text");
 });
+
+test("a PDF is still found by its text when its folder moves, without reading it again", async () => {
+  let reads = 0;
+  vault.extractor = async () => (reads++, "walrus");
+  mkdirSync(file("Work"));
+  writeFileSync(file("Work/Plan.pdf"), "x");
+  await vault.create("", "Note", "![[Plan.pdf]]");
+  await vault.scan();
+  await vault.indexAttachments();
+  await vault.move("Work", "Été/Job");
+  expect(vault.searchDocuments('"walrus"', 5).map((d) => d.path)).toEqual(["Été/Job/Plan.pdf"]);
+  expect((await vault.documents())[0]!.excerpt).toBe("walrus");
+  await vault.move("Été/Job/Plan.pdf", "Été/Job/Other.pdf");
+  expect(vault.searchDocuments('"walrus"', 5).map((d) => d.path)).toEqual(["Été/Job/Other.pdf"]);
+  // The note's embed has the old name.
+  expect(found("walrus")).toEqual([]);
+  await vault.scan();
+  await vault.indexAttachments();
+  expect(reads).toBe(1);
+});

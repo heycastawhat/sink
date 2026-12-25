@@ -1753,6 +1753,7 @@ export class Vault {
     // The next scan sees the new paths as already indexed. Notify other devices here, even for
     // folders containing only PDFs, where there won't be any note events to refresh the grid.
     const documents = new Set<string>();
+    const moved: [from: string, to: string, name: string][] = [];
     if (isDocument(from) || (to && isDocument(to))) documents.add(to ?? from);
     for (const p of [...this.files.values()].flat()) {
       const next = p === from || p.startsWith(from + "/") ? (to === undefined ? null : to + p.slice(from.length)) : p;
@@ -1760,7 +1761,15 @@ export class Vault {
       if (next === null) continue;
       const key = fileKey(next);
       files.set(key, [...(files.get(key) ?? []), next]);
+      if (next !== p) moved.push([p, next, key]);
     }
+    // Its text goes with it: reading it again waits for a scan, and takes seconds a photo.
+    this.db.transaction(() => {
+      for (const [old, path, name] of moved) {
+        this.db.query("DELETE FROM attachment_text WHERE path = ?").run(path);
+        this.db.query("UPDATE attachment_text SET path = ?, name = ?, lpath = ? WHERE path = ?").run(path, name, path.toLowerCase().normalize(), old);
+      }
+    })();
     this.files = files;
     this.docStats.clear();
     for (const path of documents) this.emit({ type: "file.changed", path, source: "sink" });
