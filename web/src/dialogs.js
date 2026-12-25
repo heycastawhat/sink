@@ -1,7 +1,7 @@
 // Small modal dialogs on the native <dialog> element: a text prompt and a folder picker.
 
 import { renderSVG } from 'uqr';
-import { esc, inlineHtml } from './util.js';
+import { copyText, esc, inlineHtml } from './util.js';
 
 const ic = (name, slot) => `<m3e-icon name="${esc(name)}"${slot ? ` slot="${slot}"` : ''}></m3e-icon>`;
 
@@ -260,7 +260,7 @@ export function shareNote({ title, shared, share, unshare, published, publish })
           });
       });
       dlg.querySelector('[data-copy]').addEventListener('click', () =>
-        navigator.clipboard?.writeText(dlg.querySelector('.share-url').textContent).catch(fail),
+        copyText(dlg.querySelector('.share-url').textContent).catch(() => fail(new Error("Couldn't copy: select the link instead"))),
       );
       dlg.querySelector('[data-stop]').addEventListener('click', async () => {
         try {
