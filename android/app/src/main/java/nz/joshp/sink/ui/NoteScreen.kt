@@ -454,16 +454,7 @@ fun NoteScreen(
      */
     suspend fun saveNow(saveContext: Context = context) {
         if (ed.liveMode) return
-        // A new note queued offline that the sync worker has since created: carry on in that file, not a second one.
-        if (ed.path == null && ed.queued != null) {
-            store.takeCreated(ed.key)?.let(store::note)?.let { n ->
-                ed.path = n.path
-                ed.hash = n.hash
-                if (n.content == ed.queued?.text) ed.saved = n.content
-                ed.queued = null
-                shownPath = n.path
-            }
-        }
+        if (ed.path == null && ed.queued != null && ed.adoptCreated(store)) shownPath = ed.path
         // With nothing to send, there is no save call to return the worker's outcome.
         val p = ed.path
         if (p != null && ed.queued != null && !ed.dirty) {
@@ -495,6 +486,7 @@ fun NoteScreen(
                     if (ed.path == null) {
                         ed.path = result.meta.path
                         shownPath = result.meta.path
+                        store.clearPending(ed.draftKey)
                     }
                     ed.hash = result.meta.hash
                     ed.saved = edit.text
@@ -544,7 +536,8 @@ fun NoteScreen(
             store.putPending(it)
             ed.kept = it
         }
-        if (ed.dirty || ed.queued != null) {
+        // Undone while a save of it is on its way, it only differs from the saved text once that's done.
+        if (ed.dirty || ed.queued != null || saveLock.isLocked) {
             val app = context.applicationContext
             NoteSaver.scope.launch(Dispatchers.Main.immediate) {
                 // After any save still in flight, so the hash is the one it got back.
@@ -811,7 +804,7 @@ fun NoteScreen(
         if (path == null) {
             // Rebuilt (a rotation, or back from another note) after this draft was saved or queued: starting blank again
             // under the same key would write over it.
-            val made = (shownPath ?: store.takeCreated(draftKey))?.let(store::note)
+            val made = (shownPath ?: store.created(draftKey))?.let(store::note)
             val queued = store.pending(draftKey)
             if (made != null || queued != null) {
                 if (made != null) {

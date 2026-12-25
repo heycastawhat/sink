@@ -628,11 +628,8 @@ class NoteStore internal constructor(private val filesDir: File) {
     /** A new note's draft [key] became [path], so its screen can carry on in that file, even rebuilt after it was closed. */
     fun rememberCreated(key: String, path: String) = atomic(File(createdDir, id(key)), path)
 
-    /** Where the draft [key] was saved, once; null if it hasn't been. */
-    fun takeCreated(key: String): String? {
-        val f = File(createdDir, id(key))
-        return f.takeIf { it.isFile }?.readText()?.also { f.delete() }
-    }
+    /** Where the draft [key] was saved; null if it hasn't been. */
+    fun created(key: String): String? = File(createdDir, id(key)).takeIf { it.isFile }?.readText()
 
     fun putPending(p: PendingEdit) = atomic(File(pendingDir, id(p.key)), json.encodeToString(PendingEdit.serializer(), p))
     fun clearPending(key: String) {

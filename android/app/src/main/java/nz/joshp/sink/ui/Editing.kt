@@ -4,6 +4,7 @@ import nz.joshp.sink.data.LiveHandoff
 import nz.joshp.sink.data.LiveState
 import nz.joshp.sink.data.MetaChange
 import nz.joshp.sink.data.Note
+import nz.joshp.sink.data.NoteStore
 import nz.joshp.sink.data.PendingEdit
 import nz.joshp.sink.data.QueuedSave
 import nz.joshp.sink.data.SaveResult
@@ -52,6 +53,19 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
 
     fun retireLive(path: String, baseHash: String, snapshot: LiveHandoff) {
         retiredLive = Triple(path, baseHash, snapshot)
+    }
+
+    /** A new note queued offline that the sync worker has since created: carry on in that file, not a second one. */
+    fun adoptCreated(store: NoteStore): Boolean {
+        val n = store.created(key)?.let(store::note) ?: return false
+        path = n.path
+        hash = n.hash
+        if (n.content == queued?.text) saved = n.content
+        queued = null
+        // Leaving may have kept the text under the draft's id again since, which the worker would make another note of.
+        kept = pendingEdit()?.also(store::putPending)
+        store.clearPending(draftKey)
+        return true
     }
 
     /** The note is at [to] now. Not with an edit still queued for the old path. */

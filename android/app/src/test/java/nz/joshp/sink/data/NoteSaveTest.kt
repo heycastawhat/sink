@@ -102,7 +102,7 @@ class NoteSaveTest {
         val store = NoteStore(files.root)
         val draft = PendingEdit("draft:1", null, baseHash = null, text = "New note", at = 1)
         withServer(200, 200) { api, _ -> assertTrue(NoteSaver.saveLocked(store, api, draft) {} is SaveResult.Saved) }
-        assertEquals("New note", NoteStore(files.root).run { note(takeCreated("draft:1")!!) }?.content)
+        assertEquals("New note", NoteStore(files.root).run { note(created("draft:1")!!) }?.content)
     }
 
     @Test fun `a screen rebuilt mid-save hears that the edit it found was saved`() = runBlocking {
