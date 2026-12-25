@@ -45,8 +45,9 @@ that differs on both sides keeps both (see below). Nothing is deleted on a first
 - **Renames** move the note on the server, which rewrites links to it. **Deletes** go to Sink's trash, or your vault's
   trash (whatever Obsidian is set to do with deleted files). One side deleting a file the other edited keeps the edit.
 - **Offline:** edits stay in the vault and go up when the connection is back.
-- A big batch of deletions (10 or more and at least half of what's synced) is held back until you confirm it in
-  "Sync now", because it usually means a side is empty by mistake, not that you deleted everything.
+- A big batch of deletions (10 or more and at least half of what's synced, or 2 to 9 and at least three quarters of it)
+  is held back until you confirm it in "Sync now", because it usually means a side is empty by mistake, not that you
+  deleted everything.
 - Never synced: `.obsidian/`, `.trash/`, or anything starting with a dot, `node_modules`, and names Sink can't store
   (`: * ? " < > |`, or spaces at the ends). Empty folders aren't synced; a folder exists once a note is in it.
 - Signing out, signing in again, or changing the folder starts the merge afresh (nothing is lost; notes that differ

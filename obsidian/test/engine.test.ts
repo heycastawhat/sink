@@ -351,6 +351,17 @@ describe("syncing a vault with a real Sink server", () => {
     expect(d.local.trashed().length).toBe(12);
   });
 
+  test("nor can it empty a vault of a few notes, though one edited here goes back up", async () => {
+    const d = device(s);
+    for (let i = 0; i < 5; i++) d.local.edit(`n${i}.md`, `note ${i}`);
+    await d.sync();
+    for (let i = 0; i < 5; i++) await s.remove(`n${i}.md`);
+    d.local.edit("n0.md", "still writing");
+    expect((await d.sync({ scan: true })).blocked).toEqual({ local: 4, remote: 0 });
+    expect(d.local.paths().length).toBe(5);
+    expect(await d.sync({ confirmDeletes: true })).toMatchObject({ deleted: 4, blocked: null });
+  });
+
   test("a note missing from the server's index but still there isn't deleted here", async () => {
     const d = device(s);
     d.local.edit("Indexed.md", "x");
