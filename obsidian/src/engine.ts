@@ -94,6 +94,8 @@ export class SyncEngine {
   private taken = new Set<string>();
   private again = false;
   private result!: SyncResult;
+  /** There on the server, but it can't say what's in them: neither deleted nor changed, as far as anyone knows. */
+  private unreadable: string[] = [];
 
   constructor(
     private local: Local,
@@ -119,7 +121,11 @@ export class SyncEngine {
   }
 
   private async remote(): Promise<Map<string, string>> {
-    const [notes, files] = await Promise.all([this.api.notes(), this.api.files()]);
+    const [notes, { items: files, unreadable = [] }] = await Promise.all([this.api.notes(), this.api.files()]);
+    this.unreadable = unreadable.map(vaultPath);
+    for (const path of unreadable)
+      if (!this.result.errors.some((e) => e.path === path))
+        this.result.errors.push({ path, message: "Sink isn't allowed to read this on the server, so it isn't synced. Check its permissions there." });
     // A name the server lists but won't serve (put there by another sync tool) would fail on every pull.
     const listed = [...notes, ...files].filter((f) => syncable(f.path));
     this.api.learn(listed.map((f) => f.path));
@@ -201,8 +207,10 @@ export class SyncEngine {
     this.result.conflictCopies = files.filter((f) => isConflictCopy(f.path)).length;
     for (const path of this.seen.keys()) if (!stats.has(path)) this.seen.delete(path);
 
-    const synced: Hashes = new Map(Object.entries(this.state.files).map(([path, t]) => [path, t.hash]));
-    const p = plan(local, remote, synced);
+    const readable = <T>(entries: Iterable<[string, T]>) =>
+      new Map([...entries].filter(([path]) => !this.unreadable.some((u) => path === u || path.startsWith(u + "/"))));
+    const synced: Hashes = readable(Object.entries(this.state.files).map(([path, t]) => [path, t.hash]));
+    const p = plan(readable(local), readable(remote), synced);
     const many = massDeletes(p, synced.size);
     const waiting = new Set(this.state.held);
     const hold = (deletes: { path: string }[], all: number) => (opts.confirmDeletes ? [] : deletes.filter((d) => all || waiting.has(d.path)).map((d) => d.path));

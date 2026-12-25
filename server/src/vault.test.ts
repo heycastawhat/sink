@@ -210,7 +210,7 @@ test("a file that goes mid-walk doesn't fail the scan, the attachment list or th
   expect((await mid(vault.scan(), drop(0))).notes).toBeGreaterThanOrEqual(300);
   await mid(vault.attachments(), drop(100));
   const names: string[] = [];
-  for await (const f of vault.allFiles()) {
+  for await (const f of vault.allFiles([])) {
     if (!names.length) await drop(200)();
     names.push(f.path);
   }

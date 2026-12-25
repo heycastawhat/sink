@@ -331,7 +331,13 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
     }),
   );
 
-  app.get("/notes/attachments", (c) => run(c, async () => c.json({ items: await vault.attachments() })));
+  // `unreadable=list`: from a client that leaves alone what's named there, rather than take it for deleted.
+  app.get("/notes/attachments", (c) =>
+    run(c, async () => {
+      const unreadable = c.req.query("unreadable") === "list" && c.get("scope") === "full" ? [] : undefined;
+      return c.json({ items: await vault.attachments(unreadable), unreadable });
+    }),
+  );
 
   // Save a file at a path, like a note save: `base_hash` is what the client last saw (none: it must not exist yet).
   // It can replace a file, so not for assistants' tokens (they can still add new ones through POST).
@@ -352,7 +358,10 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
     run(c, async () => {
       if (c.get("scope") !== "full") return c.json({ error: "not allowed with this token" }, 403);
       const zip = new ZipWriter();
-      for await (const f of vault.allFiles()) zip.add(f.path, f.data, f.mtime);
+      const unreadable: string[] = [];
+      for await (const f of vault.allFiles(unreadable)) zip.add(f.path, f.data, f.mtime);
+      if (unreadable.length)
+        zip.add("Missing from this export.txt", Buffer.from(`Sink isn't allowed to read these files or folders, so they aren't in this export:\n\n${unreadable.join("\n")}\n`));
       const day = new Date().toISOString().slice(0, 10);
       return new Response(zip.finish(), {
         headers: {

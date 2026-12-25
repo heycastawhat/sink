@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { open, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { mkdirSync, statSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter } from "node:events";
@@ -646,7 +646,7 @@ export class Vault {
     // A file or folder Sink isn't let read stays in the index as it was. One of those mustn't stop the scan (a share
     // that's gone fails at the top folder instead), or look deleted.
     const denied = (path: string) => (err: NodeJS.ErrnoException) => {
-      if (err.code !== "EACCES" && err.code !== "EPERM") return vanished(err);
+      if (!isDenied(err)) return vanished(err);
       console.warn(`[notes] can't read ${path}: ${err.message}`);
       const at = (p: string) => p === path || p.startsWith(path + "/");
       for (const p of known.keys()) if (at(p)) seen.add(p);
@@ -879,13 +879,16 @@ export class Vault {
     return this.db.query<FileMeta, []>(`SELECT path, mtime, size, hash FROM notes n WHERE ${this.shown}`).all();
   }
 
-  /** Every non-note file (images, PDFs, boards' drawings, anything else) with its hash. */
-  async attachments(): Promise<FileMeta[]> {
+  /**
+   * Every non-note file (images, PDFs, boards' drawings, anything else) with its hash. A file or folder Sink isn't let
+   * read fails it all, as one left out would look deleted; given `unreadable`, it's named there instead.
+   */
+  async attachments(unreadable?: string[]): Promise<FileMeta[]> {
     const out: FileMeta[] = [];
     const hashes = new Map<string, FileMeta>();
     const before = new Set([...this.files.values()].flat());
     const walk = async (rel: string) => {
-      for (const e of (await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? vanished : undefined)) ?? []) {
+      for (const e of (await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? skipped(rel, unreadable) : undefined)) ?? []) {
         if (e.name.startsWith(".") || SKIP_DIRS.has(e.name)) continue;
         const path = rel ? `${rel}/${e.name}` : e.name;
         if (e.isDirectory()) await walk(path);
@@ -896,12 +899,12 @@ export class Vault {
             continue;
           }
           const abs = join(this.dir, path);
-          const st = await stat(abs).catch(vanished);
+          const st = await stat(abs).catch(skipped(path, unreadable));
           if (!st) continue;
           const mtime = Math.floor(st.mtimeMs);
           let m = this.hashes.get(path);
           if (!m || m.size !== st.size || m.mtime !== mtime) {
-            const bytes = await readFile(abs).catch(vanished);
+            const bytes = await readFile(abs).catch(skipped(path, unreadable));
             if (!bytes) continue;
             m = { path, mtime, size: st.size, hash: sha256(bytes) };
           }
@@ -918,7 +921,8 @@ export class Vault {
     this.hashes = hashes;
     // The walk is fresher than the last scan: fetching by path shouldn't fall back to a same-named file elsewhere.
     const files = new Map<string, string[]>();
-    for (const { path } of out) files.set(fileKey(path), [...(files.get(fileKey(path)) ?? []), path]);
+    const there = [...before].filter((f) => unreadable?.some((p) => f === p || f.startsWith(p + "/")));
+    for (const path of [...out.map((m) => m.path), ...there]) files.set(fileKey(path), [...(files.get(fileKey(path)) ?? []), path]);
     this.keepChanges(files, before);
     this.files = files;
     this.docStats.clear();
@@ -2051,19 +2055,19 @@ export class Vault {
 
   /**
    * Every file in the vault (notes, attachments, anything else), for an export. Hidden folders (.trash, .obsidian)
-   * and symlinks are left out, as the scan leaves them.
+   * and symlinks are left out, as the scan leaves them. What Sink isn't let read is named in `unreadable`.
    */
-  async *allFiles(): AsyncGenerator<{ path: string; data: Uint8Array; mtime: Date }> {
+  async *allFiles(unreadable: string[]): AsyncGenerator<{ path: string; data: Uint8Array; mtime: Date }> {
     const walk = async function* (this: Vault, rel: string): AsyncGenerator<{ path: string; data: Uint8Array; mtime: Date }> {
-      const entries = await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? vanished : undefined);
+      const entries = await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? skipped(rel, unreadable) : undefined);
       for (const e of entries ?? []) {
         if (e.name.startsWith(".") || SKIP_DIRS.has(e.name)) continue;
         const path = rel ? `${rel}/${e.name}` : e.name;
         if (e.isDirectory()) yield* walk.call(this, path);
         else if (e.isFile()) {
-          const abs = await this.abs(path);
-          const st = await stat(abs).catch(vanished);
-          const data = st && (await readFile(abs).catch(vanished));
+          const abs = join(this.dir, path);
+          const st = await stat(abs).catch(skipped(path, unreadable));
+          const data = st && (await readFile(abs).catch(skipped(path, unreadable)));
           if (data) yield { path, data, mtime: st.mtime };
         }
       }
@@ -2143,16 +2147,25 @@ const vanished = (err: NodeJS.ErrnoException): undefined => {
   if (err.code !== "ENOENT") throw err;
 };
 
+const isDenied = (err: NodeJS.ErrnoException) => err.code === "EACCES" || err.code === "EPERM";
+/** The same, and one Sink isn't let read is added to `unreadable`, if the caller can say so. */
+const skipped = (path: string, unreadable?: string[]) => (err: NodeJS.ErrnoException) =>
+  unreadable && isDenied(err) ? void unreadable.push(path) : vanished(err);
+
 /** What `![[embeds]]` find a file by: its name, in any case and however its accents are encoded (macOS splits them). */
 const fileKey = (path: string) => basename(path).toLowerCase().normalize();
 
-/** Temp file beside the target, then rename: a crash or NAS drop never leaves half a note. */
+/** Temp file beside the target, then rename: a crash, a power cut or a NAS drop never leaves half a note. */
 async function atomicWrite(abs: string, content: string | Uint8Array) {
   // Not named after the note: with that added, a long name would pass the file system's limit.
   const tmp = join(dirname(abs), `.${crypto.randomUUID()}.sink-tmp`);
   try {
-    await writeFile(tmp, content, "utf8");
+    await writeFile(tmp, content, { encoding: "utf8", flush: true });
     await rename(tmp, abs);
+    // The new name reaches the disk with the folder. Not every share can do that.
+    const dir = await open(dirname(abs), "r").catch(() => null);
+    await dir?.sync().catch(() => {});
+    await dir?.close();
   } catch (err) {
     await rm(tmp, { force: true });
     throw err;

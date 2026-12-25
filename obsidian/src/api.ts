@@ -113,8 +113,9 @@ export class SinkApi {
     return (await this.json<{ notes: FileMeta[] }>("GET", "/notes", { query: { brief: "true" } })).notes;
   }
 
-  async files(): Promise<FileMeta[]> {
-    return (await this.json<{ items: FileMeta[] }>("GET", "/notes/attachments")).items;
+  /** `unreadable`: files and folders that are there but the server can't read (an older one fails instead). */
+  files() {
+    return this.json<{ items: FileMeta[]; unreadable?: string[] }>("GET", "/notes/attachments", { query: { unreadable: "list" } });
   }
 
   getNote(path: string) {

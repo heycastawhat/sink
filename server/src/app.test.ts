@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setSystemTime, test, beforeEach } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { chmodSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { migrations, openDb } from "./db";
@@ -1629,6 +1629,31 @@ describe("notes", () => {
     const text = Bun.spawnSync(["unzip", "-p", out, "Ideas/Garden.md"]).stdout.toString();
     expect(text).toBe("# Garden\n\nRaised beds, cedar. ".repeat(20));
     expect(Bun.spawnSync(["unzip", "-tq", out]).exitCode).toBe(0);
+  });
+
+  test("files Sink isn't let read are left out of the export, which says so, and named in the list of files if asked", async () => {
+    const token = await login();
+    mkdirSync(file("Shut"));
+    for (const f of ["photo.png", "locked.png", "Shut/in.png"]) writeFileSync(file(f), f);
+    await setup.vault.attachments();
+    writeFileSync(file("locked.png"), "changed since");
+    chmodSync(file("locked.png"), 0);
+    chmodSync(file("Shut"), 0);
+    try {
+      // A client that doesn't ask would take them for deleted.
+      expect((await get(token, "/api/notes/attachments")).status).toBe(503);
+      const listed = (await (await get(token, "/api/notes/attachments?unreadable=list")).json()) as any;
+      expect(listed.items.map((f: any) => f.path)).toEqual(["photo.png"]);
+      expect(listed.unreadable.sort()).toEqual(["Shut", "locked.png"]);
+      expect(setup.vault.resolveFile("in.png")).toBe("Shut/in.png");
+      const out = join(mkdtempSync(join(tmpdir(), "sink-zip-")), "x.zip");
+      writeFileSync(out, new Uint8Array(await (await get(token, "/api/notes/export")).arrayBuffer()));
+      expect(Bun.spawnSync(["unzip", "-Z1", out]).stdout.toString().trim().split("\n").sort()).toEqual(["Missing from this export.txt", "photo.png"]);
+      expect(Bun.spawnSync(["unzip", "-p", out, "Missing from this export.txt"]).stdout.toString()).toMatch(/\n(Shut\nlocked\.png|locked\.png\nShut)\n/);
+    } finally {
+      chmodSync(file("locked.png"), 0o600);
+      chmodSync(file("Shut"), 0o700);
+    }
   });
 
   test("live events: a stream that comes back hears of the renames it missed", async () => {

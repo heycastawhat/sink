@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OfflineError, SinkApi } from "../src/api";
 import { emptyState, SyncEngine, trackFolderRename, trackRename } from "../src/engine";
@@ -162,6 +162,26 @@ describe("syncing a vault with a real Sink server", () => {
     await s.edit("Back.md", "v2");
     await d.sync({ scan: true });
     expect(d.local.read("Back.md")).toBe("v2");
+  });
+
+  test("a file the server can't read is left alone here and there, and the rest syncs", async () => {
+    for (const path of ["pic.png", "Shut/in.png"]) await s.edit(path, png);
+    const d = device(s);
+    await d.sync({ scan: true });
+    writeFileSync(join(s.vaultDir, "pic.png"), "changed there");
+    chmodSync(join(s.vaultDir, "pic.png"), 0);
+    chmodSync(join(s.vaultDir, "Shut"), 0);
+    d.local.edit("Shut/new.png", "new here");
+    await s.edit("Note.md", "# Note");
+    try {
+      for (let i = 0; i < 2; i++) expect(await d.sync({ scan: true })).toMatchObject({ pulled: 1 - i, pushed: 0, deleted: 0, blocked: null, offline: false, errors: [{}, {}] });
+      expect(d.local.paths()).toEqual(["Note.md", "Shut/in.png", "Shut/new.png", "pic.png"]);
+    } finally {
+      chmodSync(join(s.vaultDir, "pic.png"), 0o600);
+      chmodSync(join(s.vaultDir, "Shut"), 0o700);
+    }
+    expect(await d.sync({ scan: true })).toMatchObject({ pulled: 1, pushed: 1, deleted: 0, errors: [] });
+    expect(d.local.paths()).toEqual(s.paths());
   });
 
   test("a rename is a move on the server, not a delete and upload", async () => {
