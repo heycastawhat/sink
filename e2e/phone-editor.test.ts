@@ -200,3 +200,32 @@ s.it("a maths block in a list renders all its lines, and /math starts on a line 
   await page.keyboard.press("Enter");
   expect(await text(page)).toContain("\nend \n```math\n");
 });
+
+s.it("a board's new canvas colour is saved, and opening one changes nothing", async () => {
+  const board = '# Excalidraw Data\n\n%%\n## Drawing\n```json\n{"elements":[],"appState":{"viewBackgroundColor":"#fffce8"}}\n```\n%%\n';
+  const page = await phone(board, { board: true });
+  await page.waitForTimeout(500);
+  expect(await text(page)).toBe(board);
+  await page.locator('[data-testid="main-menu-trigger"]').click();
+  await page.locator('.dropdown-menu button[title="#f5faff"]').click();
+  await page.waitForTimeout(300);
+  expect(await text(page)).toContain('"viewBackgroundColor": "#f5faff"');
+
+  await page.evaluate((t) => (window as any).sink.setText(t), board);
+  await page.waitForTimeout(300);
+  expect(await text(page)).toBe(board);
+});
+
+s.it("a board whose compressed drawing is damaged doesn't open as an empty one", async () => {
+  const page = await s.browser.page(await s.browser.profile());
+  await page.addInitScript(() => {
+    (window as any).SinkBridge = new Proxy({}, { get: () => () => {} });
+  });
+  await page.goto(`${s.sink.url}/editor.html`);
+  await page.waitForFunction(() => !!(window as any).sink?.load);
+  // One character of a real drawing changed, which decompresses to nothing at all.
+  const data = "N4IgpgNmC2YQYBcDOIBcBtUBLAJm8AjCADQgICeADmPgE5gDGCAhnAOZQkgAeaBAvgF1+QA=";
+  const damaged = `# Excalidraw Data\n\n%%\n## Drawing\n\`\`\`compressed-json\n${data}\n\`\`\`\n%%\n`;
+  const error = await page.evaluate((text) => (window as any).sink.load({ text, board: true }).then(() => null, (e: Error) => e.message), damaged);
+  expect(error).toContain("damaged");
+});
