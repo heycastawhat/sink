@@ -41,3 +41,5 @@ chrome.commands.onCommand.addListener((command, tab) => {
 chrome.storage.local.onChanged.addListener((changes) => {
   if (Object.entries(changes).some(([key, c]) => key.startsWith('draft') && c.newValue)) sendDrafts();
 });
+// Or as the browser quit, too soon for that as well.
+chrome.runtime.onStartup.addListener(sendDrafts);

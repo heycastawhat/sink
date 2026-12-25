@@ -329,16 +329,22 @@ test("the demo doesn't ask the last server for images", async () => {
 test('the worker passes on what was selected in a frame, and says so when a page is too big to store', async () => {
   const on = {};
   const jobs = [];
+  const local = signedIn();
   let page = { url: 'https://a.test/', title: 'A', selection: '', html: '<p>x</p>' };
   const listen = (name) => ({ addListener: (fn) => (on[name] = fn) });
   globalThis.chrome = {
-    runtime: { onInstalled: listen('installed') },
+    runtime: { onInstalled: listen('installed'), onStartup: listen('startup') },
     contextMenus: { onClicked: listen('menu') },
     commands: { onCommand: listen('command') },
     sidePanel: { open() {} },
     scripting: { executeScript: async () => [{ result: page }] },
     storage: {
-      local: { onChanged: listen('local') },
+      local: {
+        onChanged: listen('local'),
+        async get(key) { return structuredClone(key ? { [key]: local[key] } : local); },
+        async set(values) { Object.assign(local, values); },
+        async remove(key) { delete local[key]; },
+      },
       session: {
         async set({ job }) {
           if (job.html.length > 100) throw new Error('Session storage quota bytes exceeded.');
@@ -356,6 +362,16 @@ test('the worker passes on what was selected in a frame, and says so when a page
   on.menu({ menuItemId: 'link' }, { id: 1, windowId: 1 });
   await Bun.sleep(1);
   expect(jobs.slice(1).map((j) => j.kind).sort()).toEqual(['link', 'page']);
+
+  // Text left when the browser quit goes up as it starts again.
+  const server = fakeServer('socks');
+  globalThis.fetch = async (url, opts) => server.api(`${opts.method} ${url.replace('https://example.test/api', '')}`, JSON.parse(opts.body));
+  local['draft-1'] = { path: 'Trip.md', hash: '#socks', saved: 'socks', text: 'socks, hat', server: 'https://example.test' };
+  local['draft-2'] = { path: null, hash: null, saved: '', id: 'n', text: 'an idea', server: 'https://example.test' };
+  await on.startup();
+  expect(server.text).toBe('socks, hat');
+  expect(server.posted).toEqual(['an idea']);
+  expect(Object.keys(local).filter((k) => k.startsWith('draft'))).toEqual([]);
 });
 
 test('a title is never cut through the middle of an emoji', async () => {
