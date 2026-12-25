@@ -16,9 +16,10 @@ import { VaultError, type Vault } from "./notes";
  */
 
 export const TODO_FILE = "Todo.md";
-const TASK = /^(\s*(?:[-*+]|\d+[.)])\s+\[)(.)(\]\s+)(.*)$/;
+const TASK = /^([\s>]*(?:[-*+]|\d+[.)])\s+\[)(.)(\]\s+)(.*)$/;
 const DATE = String.raw`\d{4}-\d{2}-\d{2}`;
-const FIELD = new RegExp(String.raw`\s*(?:[📅⏳🛫✅➕❌]️?\s*${DATE}|[⏫🔼🔽🔺⏬]️?|🔁️?[^📅⏳🛫✅➕❌⏫🔼🔽🔺⏬(#]*|\(@${DATE}(?:[ T]\d{1,2}:\d{2})?\))`, "gu");
+// Whitespace is only tried from where a run of it starts (here and below): from every character of a long run is quadratic.
+const FIELD = new RegExp(String.raw`(?:(?<!\s)\s+)?(?:[📅⏳🛫✅➕❌]️?\s*${DATE}|[⏫🔼🔽🔺⏬]️?|🔁️?[^📅⏳🛫✅➕❌⏫🔼🔽🔺⏬(#]*|\(@${DATE}(?:[ T]\d{1,2}:\d{2})?\))`, "gu");
 
 export type Todo = {
   line: number;
@@ -37,12 +38,12 @@ export type Todo = {
 const PRIORITIES = ["🔺", "⏫", "🔼", "", "🔽", "⏬"];
 const dateField = (mark: string, rest: string) => new RegExp(`${mark}\\uFE0F?\\s*(${DATE})`, "u").exec(rest)?.[1] ?? null;
 
-const BLOCK_ID = /\s+\^[\w-]+[ \t]*$/;
+const BLOCK_ID = /(?<!\s)\s+\^[\w-]+[ \t]*$/;
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/;
 
 /**
- * Every task line in a note, skipping frontmatter, code (fenced, or indented four spaces outside a list) and HTML
- * comments. Lines are 0-based.
+ * Every task line in a note, in quotes and callouts (`> - [ ]`) too, skipping frontmatter, code (fenced, or indented
+ * four spaces outside a list) and HTML comments. Lines are 0-based.
  */
 export function parseTodos(content: string, timeZone: string): Todo[] {
   const lines = content.split("\n");
@@ -50,23 +51,44 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
   let fence: string | null = null;
   // Inside an `<!-- ... -->` that began on an earlier line.
   let comment = false;
-  // Where the last list item sat, so a nested item four spaces in is a child, not an indented code block; -1 outside a list.
-  let listAt = -1;
+  // How many quotes deep that fence or comment opened: the end of the quote ends it.
+  let openedAt = 0;
+  // Where the last list item sat at each depth of quote, so a nested item four spaces in is a child, not an indented
+  // code block; -1 (or nothing) outside a list.
+  const listAt: number[] = [];
+  const indentOf = (l: string) => /^[ \t]*/.exec(l)![0].replaceAll("\t", "    ").length;
   let i = 0;
   if (lines[0]?.trimEnd() === "---") {
     const end = lines.findIndex((l, n) => n > 0 && l.trimEnd() === "---");
     if (end > 0) i = end + 1;
   }
   for (; i < lines.length; i++) {
-    const line = lines[i]!.replace(/\r$/, "");
+    const full = lines[i]!.replace(/\r$/, "");
+    const quote = /^(?:[ \t]*>)*/.exec(full)![0];
+    const depth = quote.split(">").length - 1;
+    if (depth < openedAt) {
+      fence = null;
+      comment = false;
+      openedAt = 0;
+    }
+    if (!fence && !comment) {
+      listAt.length = depth + 1;
+      if (depth) {
+        if (indentOf(full) >= 4 && (listAt[0] ?? -1) < 0) continue;
+        if (!indentOf(full)) listAt[0] = -1;
+      }
+    }
+    // In a fence outside a quote, a ">" is part of the code.
+    const line: string = depth && (!fence || openedAt) ? full.slice(quote.length).replace(/^[ \t]/, "") : full;
     // A fence in a comment or indented code is literal, just as a comment in a fence is.
-    const indent = /^[ \t]*/.exec(line)![0].replaceAll("\t", "    ").length;
-    if (!fence && !comment && indent >= 4 && listAt < 0) continue;
-    const f = !comment && /^\s*(`{3,}(?!.*`)|~~~+)/.exec(line);
+    const indent = indentOf(line);
+    if (!fence && !comment && indent >= 4 && (listAt[depth] ?? -1) < 0) continue;
+    const f = !comment && /^\s*(`{3,}(?=[^`]*$)|~~~+)/.exec(line);
     if (f) {
       if (!fence) {
         fence = f[1]!;
-        if (!indent) listAt = -1;
+        openedAt = depth;
+        if (!indent) listAt[depth] = -1;
       }
       // Only a bare run of the same mark, at least as long, closes it: "```js" inside a fence is content.
       else if (f[1]![0] === fence[0] && f[1]!.length >= fence.length && !line.trim().slice(f[1]!.length).trim()) fence = null;
@@ -74,12 +96,13 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
     }
     if (fence) continue;
     const inComment: boolean = comment;
-    for (const mark of (inComment ? line : line.replace(/(`+).*?\1/g, "")).matchAll(/<!--|-->/g)) comment = mark[0] === "<!--";
+    for (const mark of (inComment ? line : line.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, "")).matchAll(/<!--|-->/g)) comment = mark[0] === "<!--";
+    if (!inComment) openedAt = comment ? depth : 0;
     if (inComment) continue;
     const item = LIST_ITEM.test(line);
-    if (item) listAt = indent;
-    else if (line.trim() && indent === 0) listAt = -1;
-    const todo = parseTask(line, i, timeZone);
+    if (item) listAt[depth] = indent;
+    else if (line.trim() && indent === 0) listAt[depth] = -1;
+    const todo = parseTask(full, i, timeZone);
     if (todo) out.push(todo);
   }
   return out;

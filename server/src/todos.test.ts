@@ -154,3 +154,22 @@ test("a todo keeps repeating when another Tasks field follows the rule", () => {
 test("quick add finds the repeat after an earlier 'every'", () => {
   expect(parseQuick("check every log every friday", "2026-12-22")).toEqual({ text: "check every log", every: "every friday", due: "2026-12-25", time: undefined });
 });
+
+test("todos in quotes and callouts count, and code and comments in them end with the quote", () => {
+  const texts = (md: string) => parseTodos(md, "UTC").map((t) => t.text);
+  expect(texts("> [!todo] Trip\n> - [ ] passport 📅 2026-12-01\n>   - [x] visa\n>> 1. [ ] deeper\n>- [ ] tight")).toEqual(["passport", "visa", "deeper", "tight"]);
+  expect(texts("> ```\n> - [ ] code\n> ```\n> - [ ] after\n\n>     - [ ] indented code\n")).toEqual(["after"]);
+  expect(texts("> ```\n> - [ ] code\n\n- [ ] the quote ended the fence")).toEqual(["the quote ended the fence"]);
+  expect(texts("> <!--\n> - [ ] hidden\n\n- [ ] the quote ended the comment")).toEqual(["the quote ended the comment"]);
+  expect(texts("```\n> - [ ] code\n> ```\n- [ ] still code\n```\n- [ ] out")).toEqual(["out"]);
+  expect(texts("- parent\n  > - [ ] quoted child\n    - [ ] child\n\nText\n\n    > - [ ] code")).toEqual(["quoted child", "child"]);
+  expect(nextOccurrence("> - [ ] Bins 🔁 every week 📅 2026-12-01", "2026-12-01")).toBe("> - [ ] Bins 🔁 every week 📅 2026-12-08");
+  expect(setDone("> - [ ] Bins", true, "2026-12-01")).toBe("> - [x] Bins ✅ 2026-12-01");
+});
+
+test("a line of spaces or backticks doesn't stall the server", () => {
+  const start = performance.now();
+  expect(parseTodos("- [ ] a" + " ".repeat(100_000) + "x", "UTC")[0]!.text).toBe("a x");
+  parseTodos("`".repeat(100_000) + "x`", "UTC");
+  expect(performance.now() - start).toBeLessThan(2000);
+});
