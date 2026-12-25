@@ -13,12 +13,15 @@ const getJson = (url) => fetch(url).then((r) => (r.ok ? r.json() : null)).catch(
 
 const noteUrl = (handle, path) => `/public/${handle}/${path.replace(/\.md$/i, '').split('/').map(encodeURIComponent).join('/')}`;
 
+// A name written on a Mac can have its accents as separate characters.
+const nameKey = (name) => name.toLowerCase().normalize().replace(/\.md$/, '');
+
 /** A [[link]] to another published note, by path, file name or title as Obsidian would; private notes aren't in the list. */
 function findNote(notes, target) {
-  const want = target.split(/[#|]/)[0].trim().toLowerCase().replace(/\.md$/, '');
+  const want = nameKey(target.split(/[#|]/)[0].trim());
   return notes.find((n) => {
-    const path = n.path.toLowerCase().replace(/\.md$/, '');
-    return path === want || path.split('/').pop() === want || n.title.toLowerCase() === want;
+    const path = nameKey(n.path);
+    return path === want || path.split('/').pop() === want || n.title.toLowerCase().normalize() === want;
   });
 }
 

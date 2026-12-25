@@ -120,3 +120,19 @@ s.it("a relative markdown link in the phone's editor opens its note, or the head
   }
   expect(await page.evaluate(() => (window as any).opened)).toEqual(["Links/Other.md", "sub/Gone.md", "https://x.nz"]);
 });
+
+s.it("public pages follow relative links, and names with either kind of accent", async () => {
+  await s.sink.api("/publish", { method: "PUT", json: { handle: "web-e2e" } });
+  const fm = "---\npublish: true\n---\n";
+  await s.sink.note("Pub/Café.md".normalize("NFD"), `${fm}# Coffee`);
+  await s.sink.note("Pub/Next.md", `${fm}# Next`);
+  await s.sink.note("Pub/Start.md", `${fm}# Start\n\n[[${"Café".normalize("NFC")}]]\n\n[next](./Next.md)`);
+  const url = `${s.sink.url}/public/web-e2e/Pub/Start`;
+  const page = await s.browser.page(await s.browser.profile(false));
+  await page.goto(url);
+  await page.locator(".cm-link-text", { hasText: "next" }).click();
+  await page.waitForURL("**/Pub/Next");
+  await page.goto(url);
+  await page.locator(".cm-wikilink").click();
+  await page.waitForURL("**/Pub/Caf*");
+});
