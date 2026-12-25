@@ -60,6 +60,9 @@ export function tableCells(line) {
   return cellSpans(line).map(([a, b]) => line.slice(a, b).trim().replace(/\\\|/g, '|'));
 }
 
+/** Copies text, rejecting where there's no clipboard at all (a page on plain http) as it does when the browser refuses. */
+export const copyText = async (text) => navigator.clipboard.writeText(text);
+
 /** A link's %-escapes decoded, or the link as written when they don't decode (`50%off.png`). */
 export function decodeLink(href) {
   try {

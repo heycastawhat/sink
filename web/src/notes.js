@@ -3,7 +3,7 @@
 // (Obsidian, the phone) are never silently overwritten.
 
 import { Compartment } from '@codemirror/state';
-import { decodeLink, esc, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
+import { copyText, decodeLink, esc, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
 import { backlinksHtml, mentionsHtml, onLinkMention } from './backlinks.js';
 import { api, ApiError, Unauthorized } from './api.js';
 import { createEditor } from './editor.js';
@@ -1160,8 +1160,7 @@ async function runCardAct(act, path, from) {
   if (act === 'archive') archiveCard(path);
   if (act === 'trash') trashCard(path);
   if (act === 'link') {
-    await navigator.clipboard
-      .writeText(`${location.origin}/${noteHash(path)}`)
+    await copyText(`${location.origin}/${noteHash(path)}`)
       .then(() => toast('Link copied'))
       .catch(() => toast("Couldn't copy the link"));
   }

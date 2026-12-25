@@ -22,7 +22,7 @@ import { loadPlugins } from './plugin-api.js';
 import { bundledPlugins } from './plugins/index.js';
 import { askConfirm, showQr } from './dialogs.js';
 import { hapticsEnabled, setHaptics } from './haptics.js';
-import { esc } from './util.js';
+import { copyText, decodeLink, esc } from './util.js';
 import { acceptInvite, inviteName, passkeysWork, signInWithPasskey } from './passkey.js';
 
 // ---------- helpers ----------
@@ -286,10 +286,10 @@ function parseHash() {
   const [path, query = ''] = (location.hash.replace(/^#/, '') || '/').split('?');
   const [, first = '', ...rest] = path.split('/');
   const base = { view: 'notes', folder: '', note: null, line: null, draft: false, text: '', clip: null };
-  if (!first || first === 'notes') return { ...base, folder: decodeURIComponent(rest.join('/')) };
+  if (!first || first === 'notes') return { ...base, folder: rest.map(decodeLink).join('/') };
   if (first === 'n' && rest.length) {
     const line = new URLSearchParams(query).get('line');
-    return { ...base, note: rest.map(decodeURIComponent).join('/'), line: line == null ? null : Number(line) };
+    return { ...base, note: rest.map(decodeLink).join('/'), line: line == null ? null : Number(line) };
   }
   if (first === 'new') {
     const q = new URLSearchParams(query);
@@ -447,12 +447,13 @@ document.addEventListener('keydown', (e) => {
   // Cmd/Ctrl+K (or +O, as in Obsidian): the quick switcher, from anywhere, even mid-note.
   if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === 'k' || e.key === 'o') && !$('app').hidden) {
     e.preventDefault();
-    notes.openSwitcher();
+    // Opening a note would leave the dialog's question hanging over it.
+    if (!document.querySelector('dialog[open]')) notes.openSwitcher();
     return;
   }
   // Split keeps the grid beside the open note, so its shortcuts work there unless you're in the note.
   const noteHasFocus = notes.noteIsOpen() && ($('app').dataset.layout !== 'split' || e.target.closest('#note-screen'));
-  if ($('app').hidden || noteHasFocus || e.target.closest('input, textarea, [contenteditable]')) return;
+  if ($('app').hidden || noteHasFocus || e.target.closest('input, textarea, [contenteditable], dialog')) return;
   if (e.key === 'n' && !e.metaKey && !e.ctrlKey && !e.altKey && state.view !== 'settings') {
     e.preventDefault();
     if (state.view === 'todos') $('todo-text').focus();
@@ -980,6 +981,8 @@ async function runImport(kind, input) {
   }
 }
 
+const copy = (id) => copyText($(id).textContent).then(() => toast('Copied'), () => toast("Couldn't copy: select the text instead"));
+
 $('settings').addEventListener('click', async (e) => {
   if (e.target.closest('#clip-bookmarklet')) {
     e.preventDefault();
@@ -1051,14 +1054,11 @@ $('settings').addEventListener('click', async (e) => {
   } else if (id === 'public-open') {
     window.open($('public-url').textContent, '_blank', 'noopener');
   } else if (id === 'invite-copy') {
-    await navigator.clipboard.writeText($('invite-url').textContent);
-    toast('Copied');
+    await copy('invite-url');
   } else if (id === 'connect-url-copy') {
-    await navigator.clipboard.writeText($('connect-url').textContent);
-    toast('Copied');
+    await copy('connect-url');
   } else if (id === 'connect-copy') {
-    await navigator.clipboard.writeText($('connect-command').textContent);
-    toast('Copied');
+    await copy('connect-command');
   } else if (id === 'connect-create') {
     const name = $('connect-name').value.trim() || 'MCP client';
     try {
@@ -1095,11 +1095,7 @@ $('settings').addEventListener('click', async (e) => {
       toast(err.message);
     }
   } else if (id === 'calendar-copy') {
-    // No clipboard on a plain-http page.
-    await navigator.clipboard
-      .writeText($('calendar-url').textContent)
-      .then(() => toast('Copied'))
-      .catch(() => toast("Couldn't copy: select the link instead"));
+    await copy('calendar-url');
   } else if (id === 'calendar-revoke') {
     if (!(await askConfirm({ title: 'Revoke the calendar link?', body: 'Calendars subscribed to it stop updating.', action: 'Revoke', danger: true }))) return;
     await api.revokeToken($('calendar-revoke').dataset.id).catch((err) => toast(err.message));
@@ -1115,9 +1111,15 @@ $('settings').addEventListener('click', async (e) => {
     notes.loadNotes().catch(() => {});
     notes.replayOutbox();
   } else if (id === 'logout') {
-    // The next person to sign in on this browser shouldn't get these reminders.
-    await setReminders(false).catch(() => {});
-    await api.logout().catch(() => {});
+    try {
+      // Only the server can end the session: without it, the next reload would be signed in again.
+      await api.me();
+      // The next person to sign in on this browser shouldn't get these reminders.
+      await setReminders(false).catch(() => {});
+      await api.logout();
+    } catch (err) {
+      if (!(err instanceof Unauthorized)) return toast("Couldn't sign out: the server can't be reached");
+    }
     notes.setDraftOwner(null);
     showLogin();
   }
@@ -1149,8 +1151,10 @@ function closeNewMenus() {
   for (const b of document.querySelectorAll('#add-btn, [data-new-tab]')) b.setAttribute('aria-expanded', 'false');
 }
 
+let newMenuAnchor;
 /** The New menu under `anchor`: the New button, or the Tabs layout's + tab. */
 function openNewMenu(anchor) {
+  newMenuAnchor = anchor;
   const open = $('new-menu').hidden;
   closeNewMenus();
   if (!open) return;
@@ -1171,6 +1175,8 @@ for (const box of ['new-fab-menu', 'new-menu']) {
     const item = NEW_ITEMS.find((it) => it.id === e.target.closest('[data-new]')?.dataset.new);
     if (!item) return;
     closeNewMenus();
+    // A dialog gives focus back to what had it, and the menu is gone by then.
+    if (box === 'new-menu') newMenuAnchor.focus();
     item.run();
   });
 }
@@ -1180,7 +1186,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('new-menu').hidden) {
     closeNewMenus();
-    $('add-btn').focus();
+    newMenuAnchor.focus();
   }
 });
 

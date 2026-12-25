@@ -26,3 +26,47 @@ s.it("a folder's buttons, a todo's long note name and the todo field all fit a p
   await page.locator("#scheme").waitFor();
   await eventually(async () => expect(await right(page, "[data-scheme]")).toBeLessThanOrEqual(await right(page, ".setting-card:first-child")));
 });
+
+s.it("an address with a stray % still opens the app", async () => {
+  const page = await s.browser.open("#/notes/50%");
+  await eventually(async () => expect(await page.locator("#view-title").textContent()).toBe("50%"));
+});
+
+s.it("shortcuts leave an open dialog alone", async () => {
+  await s.sink.note("Binned.md", "# Binned\n");
+  await s.sink.api("/notes/file?path=Binned.md", { method: "DELETE" });
+  const page = await s.browser.open("#/trash");
+  await page.locator("#trash-empty").click();
+  await page.locator("dialog[open]").waitFor();
+  await page.keyboard.press("n");
+  await page.keyboard.press("Control+k");
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => location.hash)).toBe("#/trash");
+  expect(await page.locator("dialog[open]").count()).toBe(1);
+});
+
+s.it("cancelling a dialog from the New menu gives focus back to its button", async () => {
+  const page = await s.browser.open();
+  await page.locator("#add-btn").click();
+  await page.locator('#new-menu [data-new="folder"]').click();
+  await eventually(async () => expect(await page.evaluate(() => document.activeElement?.id)).toBe("dlg-text"));
+  await page.keyboard.press("Escape");
+  await eventually(async () => expect(await page.evaluate(() => document.activeElement?.id)).toBe("add-btn"));
+});
+
+s.it("signing out while the server is out of reach says so instead of looking signed out", async () => {
+  const page = await s.browser.open("#/settings");
+  await page.locator("#logout").waitFor();
+  await page.context().setOffline(true);
+  await page.locator("#logout").click();
+  await page.locator("m3e-snackbar", { hasText: "Couldn't sign out" }).waitFor({ state: "attached" });
+  expect(await page.locator("#login").isVisible()).toBe(false);
+});
+
+s.it("a copy button says when the browser has no clipboard, as on plain http", async () => {
+  const page = await s.browser.page(await s.browser.profile());
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, "clipboard", { value: undefined }));
+  await page.goto(`${s.sink.url}/#/settings`);
+  await page.locator("#connect-url-copy").click();
+  await page.locator("m3e-snackbar", { hasText: "Couldn't copy" }).waitFor({ state: "attached" });
+});
