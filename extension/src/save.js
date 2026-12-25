@@ -1,0 +1,50 @@
+/** What a new note is called: its first heading, or its first line. */
+export function titleOf(text) {
+  const heading = /^#\s+(.+)$/m.exec(text)?.[1];
+  return (heading ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60)).slice(0, 200);
+}
+
+/**
+ * Saves a note's text over the version it was read at. After a save that landed but whose answer didn't, the server has
+ * text of ours (`note.sent`), not someone else's edit: that's saved over too, instead of being called a conflict.
+ */
+export async function putNote(api, note, text) {
+  const put = (base_hash) => api(`/notes/file?path=${encodeURIComponent(note.path)}`, { method: 'PUT', body: { content: text, base_hash } });
+  if (note.sent?.at(-1) !== text) note.sent = [...(note.sent ?? []), text].slice(-20);
+  try {
+    return await put(note.hash);
+  } catch (err) {
+    const now = err.status === 409 && err.body?.current;
+    if (!now || !note.sent.includes(now.content)) throw err;
+    return now.content === text ? now : put(now.hash);
+  }
+}
+
+/** Stored drafts, by key. Each panel (one per window) has its own, so closing them together can't lose one. */
+export async function drafts(server) {
+  return Object.entries(await chrome.storage.local.get(null)).filter(([key, d]) => key.startsWith('draft') && d?.server === server);
+}
+
+/** Saves what a closing panel had no time to. A draft that can't be saved stays, for the panel to open. */
+export async function sendDrafts() {
+  const { cfg } = await chrome.storage.local.get('cfg');
+  if (!cfg?.token || cfg.demo) return;
+  const api = async (path, { method, body }) => {
+    const res = await fetch(`${cfg.server}/api${path}`, { method, headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, body: data });
+    return data;
+  };
+  for (const [key, { text, ...note }] of await drafts(cfg.server)) {
+    try {
+      if (note.path) await putNote(api, note, text);
+      else {
+        const made = await api('/notes', { method: 'POST', body: { folder: cfg.folder, title: titleOf(text), content: text, client_id: note.id } });
+        // Made by an earlier try, with what was written by then.
+        if ((made.content ?? text) !== text) await putNote(api, { path: made.path, hash: made.hash }, text);
+        await chrome.storage.local.set({ last: made.path });
+      }
+      await chrome.storage.local.remove(key);
+    } catch {}
+  }
+}

@@ -1,4 +1,5 @@
 import { grab } from './grab.js';
+import { sendDrafts } from './save.js';
 
 const MENUS = [
   { id: 'page', title: 'Clip page to Sink', contexts: ['page'] },
@@ -29,4 +30,9 @@ chrome.commands.onCommand.addListener((command, tab) => {
   if (command !== 'clip-page' || !tab?.id) return;
   chrome.sidePanel.open({ tabId: tab.id });
   send('page', tab);
+});
+
+// A panel closing with unsaved text leaves it as a draft: the page is gone too soon to save it itself.
+chrome.storage.local.onChanged.addListener((changes) => {
+  if (Object.entries(changes).some(([key, c]) => key.startsWith('draft') && c.newValue)) sendDrafts();
 });
