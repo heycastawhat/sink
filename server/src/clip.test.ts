@@ -245,10 +245,15 @@ describe("finding the article", () => {
     expect(extractArticle(page, "https://example.com/a/b").markdown).toContain("(https://example.com/docs/setup)");
   });
 
+  test("a description keeps its quotes and angle brackets, and counts under either name", () => {
+    expect(pageText(`<meta name="description" content="Home > Don't stop"><body>x</body>`)).toBe("Description: Home > Don't stop\n\nx");
+    expect(pageText(`<meta name="twitter:description" property="og:description" content='The "best"'><body>x</body>`)).toBe('Description: The "best"\n\nx');
+  });
+
   test("markup made to be slow is refused or read quickly", () => {
     const started = performance.now();
     expect(() => extractArticle("<div>x".repeat(1000), "https://example.com/")).toThrow("too complicated");
-    for (const tag of ["<article ", "<script >", "<meta ", "<title ", "<body ", "<"]) pageText(tag.repeat(50_000));
+    for (const tag of ["<article ", "<script >", "<meta ", '<meta name="', "<title ", "<body ", "<"]) pageText(tag.repeat(50_000));
     const md = (html: string) => htmlToMarkdown(parseHTML(`<html><body>${html}</body></html>`).document.body as any, "https://example.com/");
     md(`<pre>${" ".repeat(100_000)}x</pre>`);
     md(`<b>x${"<br>".repeat(20_000)}x</b>`);

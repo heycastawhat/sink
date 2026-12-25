@@ -35,9 +35,13 @@ function spans(html: string, names: string): [number, number][] {
 export function pageText(html: string): string {
   // Up to the last ">", so that every "<" the tag patterns start at has an end to find.
   const tagged = (s: string) => s.slice(0, s.lastIndexOf(">") + 1);
-  const attr = (tag: string, name: string) => tag.match(new RegExp(`[\\s"'](?:${name})=["']([^"']*)["']`, "i"))?.[1];
-  const metas = (tagged(html).match(/<meta[^>]+>/gi) ?? []).map((t) => [attr(t, "name|property")?.toLowerCase(), attr(t, "content")] as const);
-  const meta = (name: string) => metas.find(([key, content]) => key === name && content !== undefined)?.[1];
+  const attr = (tag: string, name: string) => {
+    const m = tag.match(new RegExp(`[\\s"']${name}=(?:"([^"]*)"|'([^']*)')`, "i"));
+    return m?.[1] ?? m?.[2];
+  };
+  // Quoted values can hold a ">" ("Home > Shop"). It always matches, if only to the end, so nothing is read twice.
+  const metas = Array.from(html.matchAll(/<meta\s(?:=(?:"[^"]*(?:"|$)|'[^']*(?:'|$))|[^>])*/gi), ([t]) => ({ keys: [attr(t, "name"), attr(t, "property")], content: attr(t, "content") }));
+  const meta = (name: string) => metas.find((m) => m.content !== undefined && m.keys.some((k) => k?.toLowerCase() === name))?.content;
   const title = meta("og:title") ?? html.match(/<title[^<>]*>([^<]*)<\/title>/i)?.[1];
   const description = meta("og:description") ?? meta("description");
   const [main] = spans(html, "article|main");

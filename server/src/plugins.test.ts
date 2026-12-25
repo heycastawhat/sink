@@ -303,7 +303,9 @@ describe("built-in plugins", () => {
       port: 0,
       async fetch(req) {
         const { pathname } = new URL(req.url);
-        if (pathname === "/old") return Response.redirect("/new", 301);
+        if (pathname === "/old") return Response.redirect("/older", 301);
+        // Often more than once: to https, then to the address with a slash on the end.
+        if (pathname === "/older") return Response.redirect("/new", 308);
         got.push(`${req.method} ${((await req.json().catch(() => ({}))) as any).event}`);
         return new Response("ok");
       },
@@ -316,6 +318,20 @@ describe("built-in plugins", () => {
     } finally {
       hook.stop(true);
     }
+  });
+
+  test("a webhook isn't delivered to a file its address redirects to", async () => {
+    const file = join(mkdtempSync(join(tmpdir(), "sink-hook-")), "x.txt");
+    writeFileSync(file, "x");
+    const asked: string[] = [];
+    const moved = (async (url: string, init: RequestInit) => {
+      asked.push(url);
+      return url.startsWith("https:") ? new Response(null, { status: 307, headers: { location: `file://${file}` } }) : fetch(url, init);
+    }) as typeof fetch;
+    const s = await setup({ builtins: [webhooksPlugin(moved, [1])], env: { SINK_PLUGIN_WEBHOOKS_URLS: "https://hooks.test/a" } });
+    await s.vault.write("One.md", "# One", null);
+    for (let i = 0; i < 100 && asked.length < 2; i++) await Bun.sleep(10);
+    expect(asked).toEqual(["https://hooks.test/a", "https://hooks.test/a"]);
   });
 
   test("an assistant can't publish a note by any route that writes to it", async () => {

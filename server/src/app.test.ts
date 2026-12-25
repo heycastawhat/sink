@@ -579,6 +579,16 @@ describe("mcp", () => {
     expect((await call(token, "update_todo", { ...todo, due: "2026-12-30", time: "18:00" })).data.updated).toContain("(@2026-12-30 18:00)");
   });
 
+  test("completing an undated repeating todo twice ticks it once", async () => {
+    const token = await login();
+    await setup.vault.write("Home.md", "- [ ] Water plants 🔁 every day\n", null);
+    await Bun.sleep(5);
+    const { path, line, raw, mtime } = (await call(token, "list_todos")).data.todos[0];
+    expect((await call(token, "complete_todo", { path, line, raw, mtime })).data.next).toBe(raw);
+    expect((await call(token, "complete_todo", { path, line, raw, mtime })).result.isError).toBe(true);
+    expect((await setup.vault.read("Home.md")).content.match(/\[x\]/g)).toHaveLength(1);
+  });
+
   test("the newest matches come first however many there are", async () => {
     const token = await login();
     for (let i = 0; i < 105; i++) await setup.vault.write(`Zebra ${i}.md`, "# Zebra\n\nzebra zebra", null);
