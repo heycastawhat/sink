@@ -825,7 +825,15 @@ object NoteSaver {
                 api.saveNote(edit.path, edit.text, edit.baseHash, live = edit.live)
             }
             store.saveNote(Note(meta.path, meta.title, meta.hash, edit.text, meta.mtime, meta.pinned, meta.color))
+            val waiting = store.pending(edit.key)
             store.clearSaved(edit)
+            // The same text kept again while this was on its way (leaving, a rotation): a screen rebuilt from that one is
+            // waiting to hear about it, and would save its next edit over the old hash.
+            if (waiting != null && waiting != edit && waiting.text == edit.text) {
+                val saved = QueuedSave.Saved(waiting, meta.path, meta.hash)
+                outcomes[edit.key] = saved
+                scope.launch { _completed.emit(saved) }
+            }
             // Tell the new note's screen which file it is now: one still open behind the worker, or one Android closed before
             // it heard and rebuilds later. Starting blank, that one's next save would go over this file.
             if (edit.path == null) store.rememberCreated(edit.key, meta.path)

@@ -104,4 +104,15 @@ class NoteSaveTest {
         withServer(200, 200) { api, _ -> assertTrue(NoteSaver.saveLocked(store, api, draft) {} is SaveResult.Saved) }
         assertEquals("New note", NoteStore(files.root).run { note(takeCreated("draft:1")!!) }?.content)
     }
+
+    @Test fun `a screen rebuilt mid-save hears that the edit it found was saved`() = runBlocking {
+        val store = NoteStore(files.root)
+        val sending = PendingEdit("Rebuilt.md", "Rebuilt.md", baseHash = "h0", text = "Typed", at = 1)
+        // Leaving keeps the text while that save is out; the rebuilt screen starts from what it finds.
+        val kept = sending.copy(at = 2)
+        store.putPending(kept)
+        withServer(200) { api, _ -> NoteSaver.save(sending, queued = null) { NoteSaver.saveLocked(store, api, sending) {} } }
+        assertEquals(null, store.pending("Rebuilt.md"))
+        assertEquals(QueuedSave.Saved(kept, "Scratch.md", "saved"), NoteSaver.lastOutcome("Rebuilt.md"))
+    }
 }
