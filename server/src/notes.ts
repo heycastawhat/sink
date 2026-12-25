@@ -1044,7 +1044,11 @@ export class Vault {
         `SELECT n.path, n.title, n.tags, n.mtime, n.size, n.hash, n.pinned, n.color, n.publish, n.searchable, n.private, a.path AS attachment,
            snippet(attachment_fts, 0, '[', ']', '…', 16) AS snippet
          FROM attachment_fts JOIN attachment_text a ON a.rowid = attachment_fts.rowid
-           JOIN links l ON l.target IN (a.name, a.lpath) JOIN notes n ON n.path = l.src
+           JOIN links l ON l.target IN (
+             -- Its path and every shorter end of it, down to the name: an embed's path may be relative to its note.
+             WITH RECURSIVE ends(t) AS (SELECT a.lpath UNION ALL SELECT substr(t, instr(t, '/') + 1) FROM ends WHERE instr(t, '/'))
+             SELECT t FROM ends
+           ) JOIN notes n ON n.path = l.src
          WHERE attachment_fts MATCH ? AND ${this.shown} ORDER BY bm25(attachment_fts) LIMIT ?`,
       )
       .all(fts, sqlLimit)

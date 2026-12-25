@@ -561,3 +561,16 @@ test("frontmatter tags and aliases in every way YAML writes a list", () => {
   for (const yaml of ["aliases: [Soil mix, C#] # c", "aliases:\n  - Soil mix # c\n\n  - C#", "aliases: [\n  Soil mix,\n  C#\n]", "alias: Soil mix, C#"])
     expect([yaml, fm(yaml).aliases]).toEqual([yaml, ["Soil mix", "C#"]]);
 });
+
+test("text in a picture is found from a note that embeds it by part of its path", async () => {
+  vault.extractor = async () => "boarding pass";
+  await vault.writeFile("Trips/Japan/img/s.png", new Uint8Array(1), null);
+  await vault.writeFile("img/other.png", new Uint8Array(1), null);
+  await vault.indexAttachments();
+  await vault.create("Trips/Japan", "Part", "![](img/s.png)");
+  await vault.create("Trips/Japan", "Up", "![](../Japan/img/s.png)");
+  await vault.create("", "Whole", "![[Trips/Japan/img/s.png]]");
+  await vault.create("", "Name", "![[S.png]]");
+  await vault.create("", "Not", "![](g/s.png) ![](xs.png) ![](img)");
+  expect(found("boarding").sort()).toEqual(["Name.md", "Trips/Japan/Part.md", "Trips/Japan/Up.md", "Whole.md"]);
+});
