@@ -423,3 +423,24 @@ test("in: and # find folders and tags with accents stored split, as a Mac names 
     expect(vault.search(toFtsQuery(text)!, 5, filters!)).toHaveLength(1);
   }
 });
+
+test("a private note's file stays hidden from assistants when its folder is renamed or restored under another name", async () => {
+  mkdirSync(file("Health"));
+  writeFileSync(file("Health/scan.pdf"), "x");
+  writeFileSync(file("Health/Notes.md"), "---\nprivate: true\n---\n![](Health/scan.pdf)");
+  await vault.scan();
+  const asked = (path: string) => assistantWrites.run(true, () => vault.readFile(path));
+  await expect(asked("Health/scan.pdf")).rejects.toMatchObject({ status: 404 });
+  await vault.move("Health", "Medical");
+  await expect(asked("Medical/scan.pdf")).rejects.toMatchObject({ status: 404 });
+  expect(await assistantWrites.run(true, () => vault.documents())).toEqual([]);
+  expect((await vault.documents()).map((d) => d.path)).toEqual(["Medical/scan.pdf"]);
+  const { trashed_to } = await vault.trash("Medical");
+  await vault.createFolder("Medical");
+  await vault.restore(trashed_to);
+  await expect(asked("Medical 1/scan.pdf")).rejects.toMatchObject({ status: 404 });
+  await vault.trash("Medical 1/scan.pdf");
+  await vault.writeFile("Medical 1/scan.pdf", new Uint8Array(1), null);
+  await vault.restore("Medical 1/scan.pdf");
+  await expect(asked("Medical 1/scan 1.pdf")).rejects.toMatchObject({ status: 404 });
+});

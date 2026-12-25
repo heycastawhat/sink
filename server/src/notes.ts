@@ -1609,7 +1609,10 @@ export class Vault {
     } catch (err) {
       fsError(err, "folder");
     }
-    for (const path of files) this.addFile(path);
+    for (const path of files) {
+      this.keepPrivate(original + path.slice(dest.length), path);
+      this.addFile(path);
+    }
     if (files.length) void this.indexAttachments().catch(() => {});
     for (const path of files) if (isDocument(path)) this.emit({ type: "file.changed", path, source: "sink" });
     for (const path of restored) this.emit({ type: "note.created", path, source: "sink" });
@@ -1638,6 +1641,7 @@ export class Vault {
       const dest = await this.place(rel, false, (n) => (n ? `${stem} ${n}${ext}` : original));
       await this.tidyTrash(dirname(rel), from?.row);
       if (pdf) {
+        this.keepPrivate(original, dest);
         this.addFile(dest);
         for (let d = dirname(dest); d !== "."; d = dirname(d)) this.folders.add(d);
         void this.indexAttachments().catch(() => {});
@@ -1748,6 +1752,12 @@ export class Vault {
     if (row && !(await exists(join(this.dir, TRASH, row)))) this.db.query("DELETE FROM trash WHERE path = ?").run(row);
   }
 
+  /** A private note's file stays private where it goes: the note's embed still says the old path. */
+  private keepPrivate(from: string, to: string) {
+    if (this.isPrivateFile(from) && !this.isPrivateFile(to))
+      this.db.query("INSERT OR IGNORE INTO private_files (target) VALUES (?)").run(to.toLowerCase().normalize());
+  }
+
   /** Keeps the embed lookup in step with a file or folder that moved to `to`, or (with no `to`) went to the trash. */
   private refile(from: string, to?: string) {
     const files = new Map<string, string[]>();
@@ -1762,7 +1772,10 @@ export class Vault {
       if (next === null) continue;
       const key = fileKey(next);
       files.set(key, [...(files.get(key) ?? []), next]);
-      if (next !== p) moved.push([p, next, key]);
+      if (next !== p) {
+        moved.push([p, next, key]);
+        this.keepPrivate(p, next);
+      }
     }
     // Its text goes with it: reading it again waits for a scan, and takes seconds a photo.
     this.db.transaction(() => {
