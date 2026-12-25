@@ -253,6 +253,12 @@ $('login-passkey').addEventListener('click', async () => {
   }
 });
 
+/** Says what went wrong with something in Settings; if it's the session, on to sign-in (the listener below). */
+function failed(err) {
+  if (err instanceof Unauthorized) throw err;
+  toast(err.message);
+}
+
 // Any 401 anywhere drops back to login.
 window.addEventListener('unhandledrejection', (e) => {
   if (e.reason instanceof Unauthorized) {
@@ -768,7 +774,13 @@ async function reviewConflict(copyPath) {
         dialog.close();
         toast('Conflict resolved. The copy is in the trash.');
       } catch (err) {
-        toast(err.status === 409 ? 'Changed again while you were reviewing. Close this and review it again.' : err.message);
+        toast(
+          err instanceof Unauthorized
+            ? 'You’re signed out. Sign in from another tab, then save here again.'
+            : err.status === 409
+              ? 'Changed again while you were reviewing. Close this and review it again.'
+              : err.message,
+        );
       } finally {
         saving = false;
         notes.loadNotes().catch(() => {});
@@ -776,6 +788,7 @@ async function reviewConflict(copyPath) {
     });
     dialog.showModal();
   } catch (err) {
+    if (err instanceof Unauthorized) throw err;
     toast(`Couldn’t open the review: ${err.message}`);
   }
 }
@@ -805,6 +818,7 @@ async function renderTokens() {
       group('Devices', tokens.filter((t) => !isAssistant(t) && t.scope !== 'calendar'), 'No devices signed in.') +
       group('Assistants', tokens.filter(isAssistant), 'No assistants connected yet. Add one with the connector URL above.');
   } catch (err) {
+    if (err instanceof Unauthorized) throw err;
     $('connect-tokens').textContent = err.message;
   }
 }
@@ -856,6 +870,7 @@ async function renderPeople() {
       );
     $('people').hidden = false;
   } catch (err) {
+    if (err instanceof Unauthorized) throw err;
     $('people-list').textContent = err.message;
     $('people').hidden = false;
   }
@@ -868,7 +883,7 @@ async function renderPublic(handle) {
     $('public-url').textContent = handle ? `${location.origin}/public/${handle}` : '';
     $('public-link').hidden = !handle;
   } catch (err) {
-    toast(err.message);
+    failed(err);
   }
 }
 
@@ -880,7 +895,7 @@ async function addPerson() {
     $('people-entry').value = '';
     renderPeople();
   } catch (err) {
-    toast(err.message);
+    failed(err);
   }
 }
 
@@ -894,7 +909,7 @@ $('settings').addEventListener('change', (e) => {
     const on = e.target.checked;
     setReminders(on).catch((err) => {
       e.target.checked = !on;
-      toast(err.message);
+      failed(err);
     });
   }
   if (e.target.id === 'hide-foldered') notes.prefs.hideFoldered = e.target.checked;
@@ -986,6 +1001,7 @@ async function runImport(kind, input) {
     notes.loadNotes();
   } catch (err) {
     show(err.message, false);
+    if (err instanceof Unauthorized) throw err;
   }
 }
 
@@ -1016,19 +1032,19 @@ $('settings').addEventListener('click', async (e) => {
   const revoke = e.target.closest('[data-revoke]');
   if (revoke) {
     if (!(await askConfirm({ title: 'Revoke this?', body: 'That device or assistant gets signed out.', action: 'Revoke', danger: true }))) return;
-    await api.revokeToken(revoke.dataset.revoke).catch((err) => toast(err.message));
+    await api.revokeToken(revoke.dataset.revoke).catch(failed);
     return renderTokens();
   }
   const uninvite = e.target.closest('[data-uninvite]');
   if (uninvite) {
-    await api.cancelInvite(uninvite.dataset.uninvite).catch((err) => toast(err.message));
+    await api.cancelInvite(uninvite.dataset.uninvite).catch(failed);
     return renderPeople();
   }
   const disallow = e.target.closest('[data-disallow]');
   if (disallow) {
     const ok = await askConfirm({ title: 'Remove this person?', body: 'They get signed out and can’t sign in again. Their notes stay on the server.', action: 'Remove', danger: true });
     if (!ok) return;
-    await api.disallowPerson(disallow.dataset.disallow).catch((err) => toast(err.message));
+    await api.disallowPerson(disallow.dataset.disallow).catch(failed);
     return renderPeople();
   }
   const sync = e.target.closest('[data-sync-open], [data-sync-review], [data-sync-discard]')?.dataset;
@@ -1050,14 +1066,14 @@ $('settings').addEventListener('click', async (e) => {
       $('invite-name').value = '';
       renderPeople();
     } catch (err) {
-      toast(err.message);
+      failed(err);
     }
   } else if (id === 'public-save') {
     try {
       renderPublic((await api.setHandle($('public-handle').value.trim() || null)).handle);
       toast('Saved');
     } catch (err) {
-      toast(err.message);
+      failed(err);
     }
   } else if (id === 'public-open') {
     window.open($('public-url').textContent, '_blank', 'noopener');
@@ -1076,7 +1092,7 @@ $('settings').addEventListener('click', async (e) => {
       $('connect-result').hidden = false;
       renderTokens();
     } catch (err) {
-      toast(err.message);
+      failed(err);
     }
   } else if (id === 'phone-login') {
     try {
@@ -1089,7 +1105,7 @@ $('settings').addEventListener('click', async (e) => {
       });
       renderTokens();
     } catch (err) {
-      toast(err.message);
+      failed(err);
     }
   } else if (id === 'calendar-create') {
     const replacing = !$('calendar-revoke').hidden;
@@ -1100,13 +1116,13 @@ $('settings').addEventListener('click', async (e) => {
       $('calendar-result').hidden = false;
       renderTokens();
     } catch (err) {
-      toast(err.message);
+      failed(err);
     }
   } else if (id === 'calendar-copy') {
     await copy('calendar-url');
   } else if (id === 'calendar-revoke') {
     if (!(await askConfirm({ title: 'Revoke the calendar link?', body: 'Calendars subscribed to it stop updating.', action: 'Revoke', danger: true }))) return;
-    await api.revokeToken($('calendar-revoke').dataset.id).catch((err) => toast(err.message));
+    await api.revokeToken($('calendar-revoke').dataset.id).catch(failed);
     $('calendar-result').hidden = true;
     renderTokens();
   } else if (id === 'export-notes') {
