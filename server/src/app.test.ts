@@ -763,6 +763,116 @@ describe("notes", () => {
     expect((await get(await login(), "/api/notes/attachment?name=passport.png")).status).toBe(200);
   });
 
+  /** A private note at Secret/Me.md embedding `ref`, the image it names, and an assistant's token. */
+  async function privateScan(ref: string, at = "attachments/passport.png") {
+    mkdirSync(join(setup.vaultDir, at, ".."), { recursive: true });
+    mkdirSync(file("Secret"));
+    writeFileSync(file(at), png);
+    writeFileSync(file("Secret/Me.md"), `---\nprivate: true\n---\n${ref}\n`);
+    await setup.vault.scan();
+    const mcp = setup.auth.issueToken("assistant", "abc123", "mcp");
+    const seen = async () => (((await (await get(mcp, "/api/notes/attachments")).json()) as any).items as { path: string }[]).map((f) => f.path);
+    expect(await seen()).toEqual([]);
+    return { mcp, seen };
+  }
+
+  test("private notes: an image whose path has brackets in it is hidden from assistants", async () => {
+    await privateScan("![scan](attachments/passport%20(1).png)", "attachments/passport (1).png");
+  });
+
+  test("private notes: an assistant can't show itself a private note's image by embedding, moving or trashing it", async () => {
+    const { mcp, seen } = await privateScan("![[passport.png]]");
+    const embed = "# Mine\n\n![[passport.png]]\n";
+    expect((await send(mcp, "POST", "/api/notes", { title: "Mine", content: embed })).status).toBe(403);
+    const made = (await (await send(mcp, "POST", "/api/notes", { title: "Mine", content: "# Mine\n" })).json()) as any;
+    expect((await send(mcp, "PUT", q(made.path), { content: embed, base_hash: made.hash })).status).toBe(403);
+    expect((await send(mcp, "POST", "/api/notes/move", { from: "attachments/passport.png", to: "attachments/other.png" })).status).toBe(404);
+    expect((await send(mcp, "DELETE", q("attachments/passport.png"))).status).toBe(404);
+    expect(await seen()).toEqual([]);
+    expect((await get(mcp, "/api/notes/attachment?name=passport.png")).status).toBe(404);
+    // Yours to embed where you like, and then it's no longer only a private note's.
+    expect((await send(await login(), "PUT", q(made.path), { content: embed, base_hash: made.hash })).status).toBe(200);
+    expect(await seen()).toEqual(["attachments/passport.png"]);
+  });
+
+  test("private notes: an assistant can't show itself an image by moving the folder its embed names", async () => {
+    const { mcp, seen } = await privateScan("![](Papers/passport.png)", "Papers/passport.png");
+    expect((await send(mcp, "POST", "/api/notes/move", { from: "Papers", to: "Docs" })).status).toBe(403);
+    expect(await seen()).toEqual([]);
+    expect((await send(await login(), "POST", "/api/notes/move", { from: "Papers", to: "Docs" })).status).toBe(200);
+  });
+
+  test("private notes: an assistant can't show itself a file by restoring it from the trash under another name", async () => {
+    const { mcp, seen } = await privateScan("![](Papers/passport.png) ![[Will.pdf]]", "Papers/passport.png");
+    const owner = await login();
+    writeFileSync(file("Will.pdf"), "last will");
+    await setup.vault.scan();
+    await send(owner, "DELETE", q("Will.pdf"));
+    writeFileSync(file("Will.pdf"), "newer");
+    expect(((await (await get(mcp, "/api/notes/trash")).json()) as any).items).toEqual([]);
+    expect((await send(mcp, "POST", "/api/notes/trash/restore", { path: "Will.pdf" })).status).toBe(404);
+    await send(mcp, "DELETE", q("Papers"));
+    await send(mcp, "POST", "/api/notes/folders", { path: "Papers" });
+    expect((await send(mcp, "POST", "/api/notes/trash/restore", { path: "Papers" })).status).toBe(403);
+    expect(await seen()).toEqual([]);
+    expect((await send(owner, "POST", "/api/notes/trash/restore", { path: "Papers" })).status).toBe(200);
+  });
+
+  for (const how of ["trashed", "trashed with its folder by an assistant", "deleted for good", "removed outside Sink"]) {
+    test(`private notes: the images of one ${how} stay hidden from assistants`, async () => {
+      const { mcp, seen } = await privateScan("![[passport.png]]");
+      const owner = await login();
+      if (how === "removed outside Sink") rmSync(file("Secret/Me.md"));
+      else await send(how.includes("assistant") ? mcp : owner, "DELETE", q(how.includes("folder") ? "Secret" : "Secret/Me.md"));
+      if (how === "deleted for good") await send(owner, "DELETE", "/api/notes/trash?all=true");
+      await setup.vault.scan();
+      expect(await seen()).toEqual([]);
+      expect((await get(mcp, "/api/notes/attachment?name=passport.png")).status).toBe(404);
+      expect((await get(owner, "/api/notes/attachment?name=passport.png")).status).toBe(200);
+      await send(owner, "POST", "/api/notes", { title: "Trip", content: "![[passport.png]]\n" });
+      expect(await seen()).toEqual(["attachments/passport.png"]);
+    });
+  }
+
+  test("a share link shows images with a title, spaces or brackets in their path", async () => {
+    const token = await login();
+    mkdirSync(file("attachments"));
+    for (const name of ["a.png", "my photo.png", "b(1).png", "secret.png"]) writeFileSync(file(`attachments/${name}`), png);
+    await setup.vault.scan();
+    await send(token, "POST", "/api/notes", { title: "Pics", content: '![](attachments/a.png "A") ![x](<attachments/my photo.png>) ![](attachments/b(1).png)\n' });
+    const share = (await (await send(token, "POST", "/api/notes/share", { path: "Pics.md", editable: true })).json()) as any;
+    const status = async (name: string) => (await setup.app.request(`/api/public/share/${share.id}/attachment?name=${encodeURIComponent(name)}`)).status;
+    for (const name of ["attachments/a.png", "attachments/my photo.png", "attachments/b(1).png"]) expect(await status(name)).toBe(200);
+    // Nor can a visitor add one in those forms.
+    const { hash } = (await (await setup.app.request(`/api/public/share/${share.id}`)).json()) as any;
+    for (const content of ['![](attachments/secret.png "x")', "![](<attachments/secret.png>)", "![[secret.png|300]]", "![[secret.png#x]]"])
+      expect((await setup.app.request(`/api/public/share/${share.id}`, { method: "PUT", body: JSON.stringify({ content, base_hash: hash, name: "V" }) })).status).toBe(400);
+  });
+
+  test("a share link's visitor can't stall the server with unclosed brackets", async () => {
+    const token = await login();
+    await send(token, "POST", "/api/notes", { title: "Open", content: "hi\n" });
+    const share = (await (await send(token, "POST", "/api/notes/share", { path: "Open.md", editable: true })).json()) as any;
+    for (const content of ["![".repeat(20_000), "![[" + "a".repeat(40_000), "![](".repeat(20_000), "![[a|".repeat(20_000)]) {
+      const { hash } = (await (await setup.app.request(`/api/public/share/${share.id}`)).json()) as any;
+      const start = performance.now();
+      const res = await setup.app.request(`/api/public/share/${share.id}`, { method: "PUT", body: JSON.stringify({ content, base_hash: hash, name: "V" }) });
+      expect(res.status).toBe(200);
+      expect(performance.now() - start).toBeLessThan(1000);
+    }
+  });
+
+  test("a share link takes no images while its note is in the trash", async () => {
+    const token = await login();
+    await send(token, "POST", "/api/notes", { title: "Open", content: "hi\n" });
+    const share = (await (await send(token, "POST", "/api/notes/share", { path: "Open.md", editable: true })).json()) as any;
+    await send(token, "DELETE", q("Open.md"));
+    const form = new FormData();
+    form.set("file", new File([png], "x.png"));
+    expect((await setup.app.request(`/api/public/share/${share.id}/attachment`, { method: "POST", body: form })).status).toBe(404);
+    expect(existsSync(file("attachments"))).toBe(false);
+  });
+
   for (const how of ["created", "moved"]) {
     test(`a note ${how} where a shared one was removed outside Sink isn't public through the old link`, async () => {
       const token = await login();

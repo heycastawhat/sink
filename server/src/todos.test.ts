@@ -154,3 +154,11 @@ test("a todo keeps repeating when another Tasks field follows the rule", () => {
 test("quick add finds the repeat after an earlier 'every'", () => {
   expect(parseQuick("check every log every friday", "2026-12-22")).toEqual({ text: "check every log", every: "every friday", due: "2026-12-25", time: undefined });
 });
+
+test("a line of backticks, as a share link's visitor could write, doesn't stall the parser", () => {
+  const start = performance.now();
+  for (const line of ["`".repeat(60_000), `- [ ] ${"`".repeat(60_000)}`]) parseTodos(line, "UTC");
+  expect(performance.now() - start).toBeLessThan(500);
+  // Only a run of the same length closes inline code, so this comment is one.
+  expect(parseTodos("a `<!-- ``` b\n- [ ] hidden\n-->\n- [ ] `<!--` shown", "UTC").map((t) => t.line)).toEqual([3]);
+});

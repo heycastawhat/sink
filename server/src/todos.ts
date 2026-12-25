@@ -62,7 +62,7 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
     // A fence in a comment or indented code is literal, just as a comment in a fence is.
     const indent = /^[ \t]*/.exec(line)![0].replaceAll("\t", "    ").length;
     if (!fence && !comment && indent >= 4 && listAt < 0) continue;
-    const f = !comment && /^\s*(`{3,}(?!.*`)|~~~+)/.exec(line);
+    const f = !comment && /^\s*(`{3,}(?![^`]*`)|~~~+)/.exec(line);
     if (f) {
       if (!fence) {
         fence = f[1]!;
@@ -74,7 +74,7 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
     }
     if (fence) continue;
     const inComment: boolean = comment;
-    for (const mark of (inComment ? line : line.replace(/(`+).*?\1/g, "")).matchAll(/<!--|-->/g)) comment = mark[0] === "<!--";
+    for (const mark of (inComment ? line : line.replace(/(?<!`)(`+)(?!`).{0,2000}?(?<!`)\1(?!`)/g, "")).matchAll(/<!--|-->/g)) comment = mark[0] === "<!--";
     if (inComment) continue;
     const item = LIST_ITEM.test(line);
     if (item) listAt = indent;

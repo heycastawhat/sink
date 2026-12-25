@@ -104,11 +104,15 @@ export function shareRoutes(db: Database, vault: Vault) {
  * embeds, nothing else from the vault. An editable share also takes new text, which replaces the body and keeps the
  * frontmatter as it is.
  */
+// Every part is capped or stops at an opening bracket: a visitor's text full of unclosed ones mustn't take minutes.
+const EMBED =
+  /!\[\[([^[\]|#\n]{1,1100})(?:[|#][^[\]\n]{0,1100})?\]\]|!\[[^[\]\n]{0,1100}\]\((?:<([^<>\n]{1,1100})>|((?:[^()\s]|\([^()\s]{0,1100}\)){1,1100}))(?:[ \t]+(?:"[^"\n]{0,1100}"|'[^'\n]{0,1100}'))?\)/g;
+
 /** What a note embeds (![[name]] or ![](name)): all a public page may fetch besides the note itself. */
 export function embedsOf(content: string): Set<string> {
   return new Set(
-    [...content.matchAll(/!\[\[([^\]|#]+)[^\]]*\]\]|!\[[^\]]*\]\(<?([^)>\s]+)>?\)/g)].map((m) => {
-      let ref = (m[1] ?? m[2] ?? "").trim();
+    [...content.matchAll(EMBED)].map((m) => {
+      let ref = (m[1] ?? m[2] ?? m[3] ?? "").trim();
       try {
         ref = decodeURIComponent(ref);
       } catch {}
@@ -203,7 +207,7 @@ export function publicShareRoutes(spaces: () => Space[]) {
   const allowedUploads = rateLimit(30, 60 * 60_000);
   app.post("/share/:id/attachment", async (c) => {
     const id = c.req.param("id");
-    const found = find(id);
+    const found = await shared(id);
     if (!found?.share.editable) return c.json({ error: "not found" }, 404);
     if (!allowedUploads(clientIp(c))) return c.json({ error: "too many images, try again later" }, 429);
     if (Number(c.req.header("content-length") ?? 0) > MAX_SHARE_UPLOAD + 64 * 1024) return c.json({ error: "too large" }, 413);

@@ -471,6 +471,13 @@ export const migrations: string[] = [
   UPDATE notes SET mtime = 0 WHERE path IN (SELECT src FROM links WHERE target GLOB '*[\u0300-\u036f\u1100-\u11ff\u3099\u309a]*');
   DELETE FROM attachment_text WHERE lpath GLOB '*[\u0300-\u036f\u1100-\u11ff\u3099\u309a]*';
   `,
+  // What private notes embedded, kept when they go: their files stay, and mustn't turn up for assistants.
+  `
+  CREATE TABLE private_files (target TEXT PRIMARY KEY);
+  CREATE TRIGGER notes_private_gone BEFORE DELETE ON notes WHEN old.private = 1 BEGIN
+    INSERT OR IGNORE INTO private_files SELECT target FROM links WHERE src = old.path;
+  END;
+  `,
 ];
 
 export function openDb(path: string): Database {

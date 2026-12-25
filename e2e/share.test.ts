@@ -50,6 +50,21 @@ s.it("a share link shows the note to someone who isn't signed in, without its fr
   expect((await visitor.request.get(`${s.sink.url}/api/notes`)).status()).toBe(401);
 });
 
+s.it("a share link and a public page show images embedded by path", async () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  for (const name of ["cat.png", "my dog.png"]) await s.sink.api(`/notes/attachment?path=${encodeURIComponent(`Pics/${name}`)}`, { method: "PUT", body: png });
+  await s.sink.note("Share/Pets.md", '---\npublish: true\n---\n# Pets\n\n![](../Pics/cat.png)\n\n![](./Pics/my%20dog.png "Dog")\n\nend\n');
+  const { id } = await s.sink.api("/notes/share", { method: "POST", json: { path: "Share/Pets.md" } });
+  await s.sink.api("/publish", { method: "PUT", json: { handle: "e2e-pets" } });
+  for (const path of [`/s/${id}`, "/public/e2e-pets/Share/Pets"]) {
+    const visitor = await visit(s.sink.url + path);
+    await visitor.locator(".cm-embed img").nth(1).waitFor({ state: "attached" });
+    await eventually(async () =>
+      expect(await visitor.locator(".cm-embed img").evaluateAll((imgs) => imgs.map((i) => (i as HTMLImageElement).naturalWidth))).toEqual([1, 1]),
+    );
+  }
+});
+
 s.it("the shared page follows the owner's edits as they happen", async () => {
   await s.sink.note("Share/Live.md", "# Live\n\nBefore\n");
   const page = await s.browser.open("#/notes");
