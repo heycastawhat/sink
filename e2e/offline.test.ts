@@ -1,5 +1,8 @@
 import { expect } from "bun:test";
 import type { BrowserContext, Page, WebSocketRoute } from "playwright-core";
+import { join } from "node:path";
+import { Auth } from "../server/src/auth";
+import { openDb } from "../server/src/db";
 import { eventually, suite } from "./harness";
 
 const s = suite();
@@ -605,3 +608,24 @@ s.it("a note closed on a dead connection still closes, and its edit follows a re
   await eventually(() => expect(s.sink.read("Awake/Note.md")).toBe("# N\n\nStart MORE"), 15_000);
   expect(texts("Asleep")).toEqual([]);
 }, 60_000);
+
+s.it("a todo waiting to be sent isn't added to the account another tab signed in to meanwhile", async () => {
+  const db = openDb(join(s.sink.notesDir, "../data/sink.db"));
+  const other = new Auth(db).issueToken("other", "someone-else");
+  db.close();
+  const context = await s.browser.profile();
+  const page = await s.browser.page(context);
+  await page.goto(`${s.sink.url}/#/todos`);
+  await page.locator("#todo-text").waitFor();
+  const waiting = () => page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("sink:outbox:")).length);
+  await page.evaluate(() => localStorage.setItem('sink:outbox:["e2e-user","t1"]', JSON.stringify({ kind: "todo", at: 1, body: { text: "only mine", client_id: "t1" } })));
+  // Just after the outbox has checked whose session it is.
+  await context.route(/\/api\/todos$/, async (route) => {
+    if (route.request().method() === "POST") await context.addCookies([{ name: "sink_session", value: other, url: s.sink.url }]);
+    await route.continue({ headers: { ...route.request().headers(), cookie: `sink_session=${other}` } });
+  });
+  const answered = page.waitForResponse((r) => r.url().endsWith("/api/todos") && r.request().method() === "POST");
+  await page.reload();
+  expect((await answered).status()).toBe(412);
+  expect(await waiting()).toBe(1);
+});

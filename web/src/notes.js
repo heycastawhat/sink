@@ -1609,7 +1609,7 @@ function mountEditor(text, resume, liveDoc) {
       document.dispatchEvent(new CustomEvent('sink:edit'));
       if (live()) {
         // The server saves. Offline, the text is kept here too, in case the tab closes before it's back.
-        if (!screen.live.connected) stashUnsaved();
+        if (!screen.live.connected || !screen.live.bound) stashUnsaved();
         return;
       }
       setStatus('Editing…');
@@ -1714,6 +1714,10 @@ const tabId = newId();
 const tabLock = (id) => `sink:tab:${id}`;
 navigator.locks?.request(tabLock(tabId), () => new Promise(() => {})).catch(() => {});
 
+/** A draft whose tab is still there with the note open, to send it itself. */
+const inAnotherTab = async (draft) =>
+  !!draft.tab && draft.tab !== tabId && !draft.closed && (await navigator.locks.query()).held.some(({ name }) => name === tabLock(draft.tab));
+
 /**
  * Whether this tab may put a draft into an editor: not while the tab that typed it is still at it, nor once another
  * tab has restored it, or its text would land in the note twice.
@@ -1721,7 +1725,7 @@ navigator.locks?.request(tabLock(tabId), () => new Promise(() => {})).catch(() =
 const taken = new Set();
 async function takeDraft(path, draft) {
   if (!draft || !navigator.locks) return true;
-  if (draft.tab && draft.tab !== tabId && !draft.closed && (await navigator.locks.query()).held.some(({ name }) => name === tabLock(draft.tab))) return false;
+  if (await inAnotherTab(draft)) return false;
   const name = `sink:draft:${JSON.stringify([draftOwner, path, draft.at])}`;
   if (taken.has(name)) return true;
   return new Promise((resolve) => {
@@ -1829,15 +1833,27 @@ function rawUnsaved(path, owner = draftOwner) {
     return null;
   }
 }
-function adoptLegacyDraft(note) {
+/** One kept by a version that didn't say whose it was: offered, as it can be another account's. */
+function offerLegacyDraft(note) {
   if (draftOwner == null || rawUnsaved(note.path) != null) return;
   const raw = rawUnsaved(note.path, null);
   const draft = parseUnsaved(raw);
   if (!draft || (draft.base !== note.hash && normalizeLineEndings(draft.text) !== note.content)) return;
-  try {
-    localStorage.setItem(draftKey(note.path), raw);
-    localStorage.removeItem(draftKey(note.path, null));
-  } catch {}
+  const drop = () => {
+    try {
+      localStorage.removeItem(draftKey(note.path, null));
+    } catch {}
+  };
+  if (normalizeLineEndings(draft.text) === note.content) return drop();
+  toast('This browser has unsaved text for this note from before an update.', {
+    action: 'Restore',
+    duration: 20_000,
+    onAction: () => {
+      if (screen.path !== note.path || !screen.editor || dirty()) return;
+      screen.editor.setText(draft.text);
+      drop();
+    },
+  });
 }
 function clearLiveDraft() {
   if (screen.restoredLiveDraft !== undefined) {
@@ -1937,7 +1953,8 @@ async function sendDraft(owner, path) {
   const sent = await navigator.locks?.request(noteLock(path), { ifAvailable: true }, async (lock) => {
     const raw = rawUnsaved(path, owner);
     const draft = parseUnsaved(raw);
-    if (!lock || !draft) return false;
+    // A rename moves the draft before the editor's tab has the lock for the new name.
+    if (!lock || !draft || (screen.editor && screen.path === path) || (await inAnotherTab(draft))) return false;
     // The note can't open until this is done, so it doesn't wait long.
     const init = { signal: AbortSignal.timeout(15_000) };
     try {
@@ -2129,7 +2146,7 @@ export async function openNote(path, { line } = {}) {
     }
     const content = normalizeLineEndings(note.content);
     Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, conflictId: null, stashed: null });
-    adoptLegacyDraft({ path: note.path, hash: note.hash, content });
+    offerLegacyDraft({ path: note.path, hash: note.hash, content });
     const liveDraft = recentRevisions.get(note.path)?.liveDraft;
     rememberRevision(note.mtime);
     opened.touch(note.path);
@@ -3258,7 +3275,7 @@ function wireScreen() {
     if (!screen.path) return void (blank(screen.editor.getText()) || queueNewDraft());
     if (live()) {
       // Changes go out as they're made, but a connection can be dead for a while before the page is told.
-      if (!screen.live.connected || screen.live.unconfirmed) stashUnsaved(true);
+      if (!screen.live.connected || !screen.live.bound || screen.live.unconfirmed) stashUnsaved(true);
       return;
     }
     stashUnsaved(true);

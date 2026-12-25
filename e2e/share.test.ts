@@ -124,3 +124,25 @@ s.it("an editable link asks for a name, and what the visitor types lands in the 
   // And the owner, who has the note open, sees it arrive.
   await eventually(async () => expect(await editor(page).innerText()).toContain("Sam was here"));
 });
+
+s.it("what a visitor types while connecting is kept when live editing turns out not to be there", async () => {
+  await s.sink.note("Fallback.md", "Start");
+  const { id } = (await s.sink.api("/notes/share", { method: "POST", json: { path: "Fallback.md", editable: true } })) as { id: string };
+  const context = await s.browser.profile(false);
+  const page = await s.browser.page(context);
+  await page.addInitScript(() => localStorage.setItem("sink-share-name", "Visitor"));
+  let refuse = () => {};
+  const typed = new Promise<void>((resolve) => (refuse = resolve));
+  await context.routeWebSocket(/\/live/, (ws) => void ws.close());
+  await context.route(/\/live(\?|$)/, async (route) => {
+    await typed;
+    await route.fulfill({ status: 403, body: "" });
+  });
+  await page.goto(`${s.sink.url}/s/${id}`);
+  await page.locator(".cm-content", { hasText: "Start" }).click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" KEPT");
+  refuse();
+  await eventually(() => expect(s.sink.read("Fallback.md")).toBe("Start KEPT"));
+  expect(await page.locator(".cm-content").innerText()).toBe("Start KEPT");
+});

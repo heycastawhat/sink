@@ -91,7 +91,7 @@ export const api = {
   attachmentUrl: (ref) => `/api/notes/attachment?${ref.includes('/') ? 'path' : 'name'}=${encodeURIComponent(ref)}`,
 
   todos: (view = 'open') => request(`/todos?view=${view}`),
-  addTodo: (body) => request('/todos', json('POST', body)),
+  addTodo: (body) => request('/todos', json('POST', { expected_subject: subject, ...body })),
   todoCount: () => request('/todos/count'),
   toggleTodo: (t, done, next) => request('/todos/toggle', json('POST', { path: t.path, line: t.line, raw: t.raw, mtime: t.mtime, done, next })),
   editTodo: (t, change) => request('/todos/edit', json('POST', { path: t.path, line: t.line, raw: t.raw, ...change })),

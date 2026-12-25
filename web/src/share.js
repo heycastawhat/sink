@@ -84,7 +84,7 @@ function startLive(note, editing) {
     onUnavailable: () => {
       session = null;
       renderPeople($('share-people'), []);
-      if (editing) startEditingOldWay(note);
+      if (editing) startEditingOldWay(note, live);
     },
   });
   session = live;
@@ -159,13 +159,16 @@ function startEditing(note) {
   });
 }
 
-async function startEditingOldWay(note) {
+async function startEditingOldWay(note, live) {
   // The note may have changed since the page loaded.
   const fresh = await fetch(base).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-  if (fresh) note = fresh;
-  Object.assign(state, { hash: note.hash, saved: note.content });
-  status('Saved');
-  mount(note.content, false);
+  // What was typed meanwhile goes on what it was typed on, so a change elsewhere is a conflict, not overwritten.
+  const typed = live.pending() ? editor.getText() : null;
+  if (typed == null && fresh) note = fresh;
+  Object.assign(state, { hash: typed == null ? note.hash : live.hash, saved: note.content });
+  mount(typed ?? note.content, false);
+  if (typed == null) status('Saved');
+  else save();
   setInterval(refresh, POLL_MS);
 }
 

@@ -365,3 +365,64 @@ for (const kind of ["a note", "a note saved over REST", "a new note"]) {
     await eventually(() => expect(texts(kind === "a new note" ? "Switch" : path.split("/")[0]!)).toEqual([kind === "a new note" ? " secret" : "mine secret"]));
   }, 40_000);
 }
+
+s.it("a rename while the editor is cut off doesn't let another tab send its draft as well", async () => {
+  await s.sink.note("Twice/Old.md", "Start");
+  const mine = await profile();
+  const sockets: { close(): Promise<void> }[] = [];
+  let down = false;
+  await mine.context.routeWebSocket(/\/api\/live/, (ws) => {
+    if (down) return void ws.close();
+    ws.connectToServer();
+    sockets.push(ws);
+  });
+  await mine.context.route(/\/api\/live/, (route) => route.fulfill({ status: 502, body: "" }));
+  const a = await mine.open("#/n/Twice/Old.md");
+  await saved(a);
+  down = true;
+  for (const ws of sockets) await ws.close();
+  await append(a, " MORE");
+  await s.sink.api("/notes/move", { method: "POST", json: { from: "Twice/Old.md", to: "Twice/New.md" } });
+  await eventually(async () => expect(await a.evaluate((k) => localStorage.getItem(k), draftKey("Twice/New.md"))).not.toBeNull());
+  await mine.open("#/notes");
+  await Bun.sleep(2500);
+  expect(s.sink.read("Twice/New.md")).toBe("Start");
+  down = false;
+  await eventually(() => expect(s.sink.read("Twice/New.md")).toBe("Start MORE"), 20_000);
+  await Bun.sleep(1500);
+  expect(texts("Twice")).toEqual(["Start MORE"]);
+}, 60_000);
+
+s.it("typing before the first live sync is kept when the page goes", async () => {
+  await s.sink.note("Early/Note.md", "Start");
+  const mine = await profile();
+  let hold = true;
+  await mine.context.routeWebSocket(/\/api\/live/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((m) => void (hold || server.send(m)));
+    server.onMessage((m) => ws.send(m));
+  });
+  const a = await mine.open("#/n/Early/Note.md");
+  await a.locator(editor, { hasText: "Start" }).waitFor();
+  await Bun.sleep(500);
+  await append(a, " EARLY");
+  await a.goto("about:blank");
+  expect(s.sink.read("Early/Note.md")).toBe("Start");
+  hold = false;
+  await mine.open("#/n/Early/Note.md");
+  await eventually(() => expect(texts("Early")).toEqual(["Start EARLY"]));
+});
+
+s.it("text an older version kept without saying whose it was is offered, not put in by itself", async () => {
+  await s.sink.note("Legacy/Note.md", "Start");
+  const page = await s.browser.open("#/notes");
+  const base = await hashOf("Legacy/Note.md");
+  await page.evaluate((v) => localStorage.setItem("sink:unsaved:Legacy/Note.md", v), JSON.stringify({ base, text: "Start old", at: 1 }));
+  await page.evaluate(() => void (location.hash = "#/n/Legacy/Note.md"));
+  await saved(page);
+  await Bun.sleep(2000);
+  expect(s.sink.read("Legacy/Note.md")).toBe("Start");
+  await page.getByText("Restore", { exact: true }).click();
+  await eventually(() => expect(s.sink.read("Legacy/Note.md")).toBe("Start old"));
+  expect(await page.evaluate(() => localStorage.getItem("sink:unsaved:Legacy/Note.md"))).toBeNull();
+});
