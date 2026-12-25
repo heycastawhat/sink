@@ -331,7 +331,7 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
     }),
   );
 
-  type Todo = { path: string; line: number; raw: string; text: string; status: string; due: string | null; remind_at: number | null; note_title: string };
+  type Todo = { path: string; line: number; raw: string; text: string; status: string; due: string | null; remind_at: number | null; note_title: string; mtime: number };
 
   server.registerTool(
     "list_todos",
@@ -354,6 +354,8 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
           path: t.path,
           line: t.line,
           raw: t.raw,
+          // Ticked, one of these leaves the same line in its place: this tells a call sent twice from a second tick.
+          mtime: !t.due && t.raw.includes("🔁") ? t.mtime : undefined,
         })),
       });
     }),
@@ -386,22 +388,23 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
     {
       title: "Complete todo",
       description:
-        "Tick a todo off (or set done=false to reopen it). Pass path, line and raw exactly as list_todos gave them; if the " +
+        "Tick a todo off (or set done=false to reopen it). Pass path, line and raw (and mtime, if any) exactly as list_todos gave them; if the " +
         "note changed since, the same line elsewhere in it still counts.",
       inputSchema: {
         path: z.string().max(1024),
         line: z.number().int().min(0),
         raw: z.string().max(4000),
+        mtime: z.number().optional(),
         done: z.boolean().optional().describe("Default true"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
-    safe(async ({ path, line, raw, done }) => {
+    safe(async ({ path, line, raw, mtime, done }) => {
       const out = await json<{ raw: string; next?: string }>(
         await api("/api/todos/toggle", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ path, line, raw, done: done ?? true }),
+          body: JSON.stringify({ path, line, raw, mtime, done: done ?? true }),
         }),
       );
       return text({ [done === false ? "reopened" : "done"]: out.raw, path, ...(out.next ? { next: out.next } : {}) });
