@@ -60,10 +60,10 @@ class Settings(private val context: Context) {
         context.dataStore.edit {
             it[Keys.server] = serverUrl
             it.remove(Keys.token)
+            it.remove(Keys.pendingServer)
+            it.remove(Keys.pendingVerifier)
             it[Keys.sessionRevision] = (it[Keys.sessionRevision] ?: 0L) + 1
         }
-        // Edits left from before signing out.
-        NoteSync.enqueue(context)
     }
 
     /** Survives the app being killed while the browser is open for sign-in. */

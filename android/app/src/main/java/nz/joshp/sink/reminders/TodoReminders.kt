@@ -73,6 +73,8 @@ object TodoReminders {
     /** Schedules every future reminder and cancels the ones that went away (ticked, deleted, re-dated). */
     suspend fun sync(context: Context, api: Api) {
         val todos = api.todos("open").todos
+        // Signed out while waiting: these aren't this phone's reminders any more.
+        if (Settings(context).session()?.token != api.token) return
         val am = context.getSystemService(AlarmManager::class.java)
         synchronized(this) {
             val before = waiting(context)
@@ -94,8 +96,9 @@ object TodoReminders {
         val id = "${id(Todo(path, 0, raw, "", "open"))}"
         synchronized(this) {
             val waiting = waiting(context)
-            if (id !in waiting) return
-            setWaiting(context, waiting - id)
+            // Until the first sync, an alarm set by an older version is one this list doesn't know.
+            if (id !in waiting) { if (prefs(context).contains(WAITING)) return }
+            else setWaiting(context, waiting - id)
         }
         fire(context, intent)
     }
@@ -114,7 +117,7 @@ object TodoReminders {
         val am = context.getSystemService(AlarmManager::class.java)
         synchronized(this) {
             for (id in waiting(context)) cancel(context, am, id)
-            prefs(context).edit().clear().apply()
+            setWaiting(context, emptySet())
         }
         NotificationManagerCompat.from(context).cancelAll()
     }

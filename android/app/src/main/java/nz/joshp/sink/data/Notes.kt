@@ -513,7 +513,11 @@ class NoteStore internal constructor(private val filesDir: File) {
     private val dir = File(filesDir, "notes").apply { mkdirs() }
     private val notesDir = File(dir, "content").apply { mkdirs() }
     private val pendingDir = File(dir, "pending").apply { mkdirs() }
-    private fun metaDir(api: Api) = File(dir, "meta-" + id(api.base + "\n" + api.token)).apply { mkdirs() }
+    // Older versions kept these by token, so signing in again lost them.
+    private fun metaDir(api: Api) = File(dir, "meta").apply {
+        if (!exists()) File(dir, "meta-" + id(api.base + "\n" + api.token)).renameTo(this)
+        mkdirs()
+    }
     private fun metaFile(api: Api, path: String) = File(metaDir(api), id(path))
 
     @Serializable
@@ -551,7 +555,7 @@ class NoteStore internal constructor(private val filesDir: File) {
         if (current == account) return this
         val mine = setAside(account)
         if (current != null || mine.exists()) {
-            move(dir, setAside(current ?: "unknown"))
+            move(dir, setAside(current ?: "unknown-${UUID.randomUUID()}"))
             if (mine.exists()) move(mine, dir)
         }
         return NoteStore(filesDir).also { it.setAccount(account) }
@@ -689,11 +693,16 @@ object NoteSaver {
         lock.withLock {
             val store = NoteStore(context)
             if (store.account() == account) return@withLock
-            store.switchTo(account)
-            outcomes.clear()
             // Kept by name only, and two accounts can each have a Photo.jpg.
             for (cache in listOf("attachments", "pdf")) File(context.cacheDir, cache).deleteRecursively()
+            store.switchTo(account)
+            outcomes.clear()
         }
+    }
+
+    /** Keeps an edit on the phone when there's no session to send it with. */
+    internal suspend fun keep(context: Context, edit: PendingEdit) = withContext(Dispatchers.IO) {
+        lock.withLock { NoteStore(context).putPending(edit) }
     }
 
     internal suspend fun lastOutcome(path: String): QueuedSave? = lock.withLock { outcomes[path] }
@@ -851,13 +860,14 @@ object NoteSaver {
 object NoteSync {
     private const val NAME = "note-sync"
 
-    fun enqueue(context: Context) {
+    /** [restart]: try now, rather than after a run that's waiting to retry (hours, once it has failed enough). */
+    fun enqueue(context: Context, restart: Boolean = false) {
         val req = OneTimeWorkRequestBuilder<NoteSyncWorker>()
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
         // Append: a run already going may have passed this edit by.
-        WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
+        WorkManager.getInstance(context).enqueueUniqueWork(NAME, if (restart) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE, req)
     }
 }
 

@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material.icons.outlined.EditNote
-import androidx.compose.runtime.key
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.navigationevent.NavigationEventTransitionState
@@ -79,6 +78,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -103,6 +103,7 @@ import nz.joshp.sink.capture.SharedFiles
 import nz.joshp.sink.data.Api
 import nz.joshp.sink.data.Update
 import nz.joshp.sink.data.Updates
+import nz.joshp.sink.data.NoteSync
 import nz.joshp.sink.data.Session
 import nz.joshp.sink.data.clipUrl
 import nz.joshp.sink.data.SignIn
@@ -181,7 +182,7 @@ class MainActivity : ComponentActivity() {
                         LaunchedEffect(addingTodo.value) { addingTodo.value = false }
                         LoginScreen(settings, lastServer, signingIn.value, signInError.value)
                     }
-                    else -> LoggedIn(s, openSettings)
+                    else -> key(s.token) { LoggedIn(s, openSettings) }
                 }
             }
         }
@@ -350,10 +351,13 @@ class MainActivity : ComponentActivity() {
     private fun handleSignIn(intent: Intent) {
         val uri = intent.data
         if (!SignIn.isCallback(uri)) return
-        signingIn.value = true
-        signInError.value = null
         lifecycleScope.launch {
-            signInError.value = SignIn.complete((application as SinkApp).settings, uri!!)
+            val settings = (application as SinkApp).settings
+            // Signed in another way since: an old browser tab mustn't swap the account.
+            if (settings.session() != null) return@launch
+            signingIn.value = true
+            signInError.value = null
+            signInError.value = SignIn.complete(settings, uri!!)
             signingIn.value = false
         }
     }
@@ -372,8 +376,11 @@ class MainActivity : ComponentActivity() {
                 askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        // Signing out took the alarms down, and the next periodic sync may be a while.
-        LaunchedEffect(session) { ReminderSync.now(this@MainActivity) }
+        // Signing out took the alarms down and stopped queued edits going; the next tries may be a while.
+        LaunchedEffect(session) {
+            ReminderSync.now(this@MainActivity)
+            NoteSync.enqueue(this@MainActivity, restart = true)
+        }
         val nav = rememberNavController()
         ClearFocusOnNavigation(nav)
         // Settings is a page over Notes (from its menu), so back from it lands there.

@@ -480,7 +480,13 @@ fun NoteScreen(
             }
             val followingConflict = status == CONFLICT_STATUS
             if (!followingConflict) status = "Saving…"
-            val api = api() ?: return
+            val api = api()
+            if (api == null) {
+                NoteSaver.keep(saveContext, edit)
+                ed.queued = edit
+                status = "Signed out, will save"
+                return
+            }
             when (val result = NoteSaver.save(saveContext, api, edit, queued = ed.queued)) {
                 is SaveResult.Saved -> {
                     if (ed.path == null) {
@@ -1400,6 +1406,8 @@ fun NoteScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            // The server ended the session, which takes this screen down without anyone leaving the note.
+            if (vm.loggedOut.value) if (web != null) flush() else saveInBackground()
             ed.closed = true
             if (ed.flushing == 0) web?.let(::destroyPage) ?: closeLive()
         }

@@ -70,9 +70,13 @@ class NoteStoreTest {
         assertEquals("ann", store.account())
     }
 
-    @Test fun `a switch cut short halfway is finished by the next sign-in`() {
+    @Test fun `a switch cut short halfway is finished by the next sign-in, however often it happens`() {
         NoteStore(files.root).switchTo("ann").run { putPending(edit("from ann")); switchTo("ben") }
-        File(files.root, "notes").deleteRecursively()
-        assertEquals(listOf("from ann"), NoteStore(files.root).switchTo("ann").allPending().map { it.key })
+        repeat(2) {
+            File(files.root, "notes/account").delete()
+            val ann = NoteStore(files.root).switchTo("ann")
+            assertEquals(listOf("from ann"), ann.allPending().map { it.key })
+            ann.switchTo("ben")
+        }
     }
 }
