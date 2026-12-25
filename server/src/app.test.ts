@@ -97,7 +97,8 @@ async function signIn(query = "client=web", code = "good-code") {
   expect(start.status).toBe(302);
   const authorize = new URL(start.headers.get("location")!);
   setup.authentik.state.nonce = authorize.searchParams.get("nonce")!;
-  return { authorize, callback: await setup.app.request(`/api/auth/oidc/callback?code=${code}&state=${authorize.searchParams.get("state")}`) };
+  const cookie = start.headers.get("set-cookie")?.split(";")[0] ?? "";
+  return { authorize, callback: await setup.app.request(`/api/auth/oidc/callback?code=${code}&state=${authorize.searchParams.get("state")}`, { headers: { cookie } }) };
 }
 
 async function login(): Promise<string> {
@@ -132,13 +133,16 @@ describe("auth", () => {
   });
 
   test("state is single use and unknown origins fall back to the configured one", async () => {
-    const start = await setup.app.request("/api/auth/oidc/start", { headers: { host: "evil.example" } });
+    const sent = await setup.app.request("/api/auth/oidc/start", { headers: { host: "evil.example" } });
+    expect(sent.headers.get("location")).toBe(`${PUBLIC}/api/auth/oidc/start?listed=1`);
+    const start = await setup.app.request(sent.headers.get("location")!);
     const authorize = new URL(start.headers.get("location")!);
+    const headers = { cookie: start.headers.get("set-cookie")!.split(";")[0]! };
     expect(authorize.searchParams.get("redirect_uri")).toBe(`${PUBLIC}/api/auth/oidc/callback`);
     setup.authentik.state.nonce = authorize.searchParams.get("nonce")!;
     const state = authorize.searchParams.get("state");
-    expect((await setup.app.request(`/api/auth/oidc/callback?code=good-code&state=${state}`)).status).toBe(302);
-    expect((await setup.app.request(`/api/auth/oidc/callback?code=good-code&state=${state}`)).status).toBe(400);
+    expect((await setup.app.request(`/api/auth/oidc/callback?code=good-code&state=${state}`, { headers })).status).toBe(302);
+    expect((await setup.app.request(`/api/auth/oidc/callback?code=good-code&state=${state}`, { headers })).status).toBe(400);
   });
 
   test("bad code and wrong user are refused", async () => {
@@ -253,10 +257,11 @@ describe("auth", () => {
   });
 
   test("nonce mismatch is refused", async () => {
-    const start = await setup.app.request("/api/auth/oidc/start");
+    const start = await setup.app.request(`${PUBLIC}/api/auth/oidc/start`);
+    const headers = { cookie: start.headers.get("set-cookie")!.split(";")[0]! };
     const state = new URL(start.headers.get("location")!).searchParams.get("state");
     setup.authentik.state.nonce = "not-the-nonce";
-    expect((await setup.app.request(`/api/auth/oidc/callback?code=good-code&state=${state}`)).status).toBe(502);
+    expect((await setup.app.request(`/api/auth/oidc/callback?code=good-code&state=${state}`, { headers })).status).toBe(502);
   });
 
   test("android hand-back needs the app's PKCE verifier", async () => {
@@ -3137,5 +3142,131 @@ describe("this server's id", () => {
     first.close();
     expect(await idOf(openDb(path), "someone-else")).toBe(id);
     expect(await idOf(openDb(":memory:"), "abc123")).not.toBe(id);
+  });
+});
+
+describe("finishing a sign-in in the browser that started it", () => {
+  const LAN = "http://192.168.1.5:8787";
+  const TUNNEL = "https://sink.test";
+
+  /** A browser: keeps cookies by host (not port or scheme, as real ones) and path, and Secure ones for https. */
+  function browser(app: { request: (url: string, init?: RequestInit) => Response | Promise<Response> }, proxy: (url: URL) => Record<string, string> = () => ({})) {
+    const jar: { host: string; path: string; secure: boolean; pair: string }[] = [];
+    const visit = async (href: string) => {
+      const url = new URL(href);
+      const cookie = jar.filter((k) => k.host === url.hostname && url.pathname.startsWith(k.path) && (!k.secure || url.protocol === "https:")).map((k) => k.pair).join("; ");
+      const res = await app.request(href, { headers: { host: url.host, cookie, ...proxy(url) } });
+      for (const line of res.headers.getSetCookie()) {
+        const pair = line.split(";")[0]!;
+        const secure = /; Secure/i.test(line);
+        if (secure && url.protocol !== "https:") continue;
+        const old = jar.findIndex((k) => k.host === url.hostname && k.pair.split("=")[0] === pair.split("=")[0]);
+        if (old >= 0) jar.splice(old, 1);
+        if (!/Max-Age=0/i.test(line)) jar.push({ host: url.hostname, path: /; Path=([^;]+)/i.exec(line)?.[1] ?? "/", secure, pair });
+      }
+      return res;
+    };
+    /** Follows redirects until the provider's page, or one of Sink's. */
+    const follow = async (href: string) => {
+      for (let i = 0; i < 6; i++) {
+        const res = await visit(href);
+        const to = res.headers.get("location");
+        if (!to) return { at: href, res };
+        href = new URL(to, href).href;
+        if (!/^https?:\/\/(sink\.test|other\.test|192\.)/.test(href)) return { at: href, res };
+      }
+      throw new Error("too many redirects");
+    };
+    return { follow, jar };
+  }
+  function server(publicUrls: string[]) {
+    const db = openDb(":memory:");
+    const authentik = fakeAuthentik();
+    const oidc = new Oidc({ issuer: ISSUER, clientId: "sink-client", clientSecret: "s", allowedUsers: [], allowedGroups: [], allowAnyone: true }, authentik.fetchImpl);
+    const app = createApp({ db, vault: setup.vault, auth: new Auth(db), oidc, config: { secureCookies: false, maxUploadBytes: 1, webDir: undefined, publicUrls } });
+    /** What the provider sends the browser back with. */
+    const approve = (authorize: string) => {
+      const q = new URL(authorize).searchParams;
+      authentik.state.nonce = q.get("nonce")!;
+      return `${q.get("redirect_uri")}?code=good-code&state=${q.get("state")}`;
+    };
+    return { app, approve };
+  }
+  const signedIn = (b: ReturnType<typeof browser>, host: string) => b.jar.some((k) => k.host === host && k.pair.startsWith("sink_session="));
+
+  test("web sign-in works from listed, LAN and unlisted addresses, landing where it did", async () => {
+    for (const [from, lands] of [[TUNNEL, TUNNEL], [LAN, LAN], ["http://192.168.1.9:8787", TUNNEL], ["https://other.test", TUNNEL]] as const) {
+      const s = server([TUNNEL, LAN]);
+      const b = browser(s.app);
+      const next = "/oauth/authorize?client_id=x&state=1";
+      const { at } = await b.follow(`${from}/api/auth/oidc/start?client=web&next=${encodeURIComponent(next)}`);
+      expect(at).toStartWith("https://auth.test/");
+      const { at: end } = await b.follow(s.approve(at));
+      expect(end).toBe(lands + next);
+      expect(signedIn(b, new URL(lands).hostname)).toBe(true);
+    }
+    // Plain http only.
+    const s = server([LAN]);
+    const b = browser(s.app);
+    const { at } = await b.follow("http://192.168.1.9:8787/api/auth/oidc/start");
+    expect((await b.follow(s.approve(at))).at).toBe(`${LAN}/`);
+    expect(signedIn(b, "192.168.1.5")).toBe(true);
+  });
+
+  test("a proxy that hides the scheme or host doesn't send it round in circles", async () => {
+    for (const host of ["sink.test", "sink:8787"]) {
+      const s = server([TUNNEL]);
+      const b = browser({ request: (href, init) => s.app.request(href.replace("https:", "http:"), init) }, () => ({ host }));
+      const { at } = await b.follow(`${TUNNEL}/api/auth/oidc/start?client=web`);
+      expect(at).toStartWith("https://auth.test/");
+      expect((await b.follow(s.approve(at))).at).toBe(`${TUNNEL}/`);
+      expect(signedIn(b, "sink.test")).toBe(true);
+    }
+  });
+
+  test("an MCP app's connection signs in on the way to its consent page", async () => {
+    for (const from of [TUNNEL, "http://192.168.1.9:8787"]) {
+      const s = server([TUNNEL]);
+      const b = browser(s.app);
+      const redirect = "https://claude.ai/cb";
+      const reg = await s.app.request("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [redirect] }) });
+      const q = new URLSearchParams({ response_type: "code", client_id: ((await reg.json()) as any).client_id, redirect_uri: redirect, code_challenge: s256("v".repeat(50)), code_challenge_method: "S256" });
+      const { at } = await b.follow(`${from}/oauth/authorize?${q}`);
+      const done = await b.follow(s.approve(at));
+      expect(done.at).toBe(`${TUNNEL}/oauth/authorize?${q}`);
+      expect(await done.res.text()).toContain("Allow access");
+    }
+  });
+
+  test("two tabs signing in at once both get in", async () => {
+    const s = server([TUNNEL]);
+    const b = browser(s.app);
+    const one = await b.follow(`${TUNNEL}/api/auth/oidc/start`);
+    const two = await b.follow(`${TUNNEL}/api/auth/oidc/start`);
+    expect((await b.follow(s.approve(one.at))).at).toBe(`${TUNNEL}/`);
+    expect((await b.follow(s.approve(two.at))).at).toBe(`${TUNNEL}/`);
+  });
+
+  test("the apps' sign-in is as it was, even finished in another browser", async () => {
+    for (const [client, back] of [["android", "nz.joshp.sink://auth"], ["obsidian", "obsidian://sink-auth"], ["extension", `${TUNNEL}/api/auth/extension`]] as const) {
+      for (const from of [TUNNEL, "http://192.168.1.9:8787"]) {
+        const s = server([TUNNEL]);
+        const { at } = await browser(s.app).follow(`${from}/api/auth/oidc/start?client=${client}&challenge=${s256("v".repeat(50))}`);
+        expect((await browser(s.app).follow(s.approve(at))).at).toStartWith(`${back}?code=`);
+      }
+    }
+  });
+
+  test("a sign-in someone else started doesn't sign this browser in, but offers its own", async () => {
+    const s = server([TUNNEL]);
+    const { at } = await browser(s.app).follow(`${TUNNEL}/api/auth/oidc/start?client=web&next=${encodeURIComponent("/#/n/A&b.md")}`);
+    const victim = browser(s.app);
+    const { res } = await victim.follow(s.approve(at));
+    expect(res.status).toBe(400);
+    expect(signedIn(victim, "sink.test")).toBe(false);
+    const link = /href="(\/api\/auth\/oidc\/start[^"]*)"/.exec(await res.text())![1]!.replaceAll("&amp;", "&");
+    const own = await victim.follow(TUNNEL + link);
+    expect((await victim.follow(s.approve(own.at))).at).toBe(`${TUNNEL}/#/n/A&b.md`);
+    expect(signedIn(victim, "sink.test")).toBe(true);
   });
 });

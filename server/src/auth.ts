@@ -192,6 +192,8 @@ const startQuery = z.object({
   challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
   // A local path only: "/x", never "//host" or "/\host", so it can't become an open redirect.
   next: z.string().max(8000).regex(/^\/(?![\/\\])/).optional(),
+  // Already sent here from an address that isn't listed.
+  listed: z.literal("1").optional(),
 });
 
 const exchangeBody = z.object({
@@ -262,15 +264,27 @@ export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolea
     app.route("/passkey", passkeyRoutes({ passkeys: opts.passkeys, users: opts.users, oidc, publicUrls: opts.publicUrls, finish }));
   }
 
+  /**
+   * Marks the browser that started a web sign-in, so a finished one can't be handed to somebody else, who'd be signed
+   * in to the wrong account and write their notes there. One cookie each, so sign-ins in several tabs don't clash.
+   * The apps don't need it: their hand-back code only works with the verifier the app that started kept.
+   */
+  const startedCookie = (state: string) => `sink_signin_${state}`;
+
   // Anyone can start a login; a cap per caller keeps one client from crowding out real sign-ins.
   const logins = rateLimit(30, 10 * 60_000);
 
   app.get("/oidc/start", async (c) => {
-    if (!logins(clientIp(c))) return c.text("Too many sign-in attempts. Try again in a few minutes.", 429);
-    sweep();
     const q = startQuery.safeParse(c.req.query());
     if (!q.success) return c.json({ error: "invalid query" }, 400);
     if (q.data.client !== "web" && !q.data.challenge) return c.json({ error: "missing challenge" }, 400);
+    // Sign-in comes back to a listed address, so it starts there too, where its cookie will be seen. Only once: behind
+    // a proxy that doesn't pass on the scheme or host, the listed address itself looks unlisted.
+    if (q.data.client === "web" && !q.data.listed && !opts.publicUrls.includes(requestOrigin(c))) {
+      return c.redirect(`${opts.publicUrls[0]}/api/auth/oidc/start?${new URLSearchParams({ ...c.req.query(), listed: "1" })}`, 302);
+    }
+    if (!logins(clientIp(c))) return c.text("Too many sign-in attempts. Try again in a few minutes.", 429);
+    sweep();
 
     const state = randomString();
     const entry: Pending = {
@@ -290,6 +304,15 @@ export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolea
       nonce: entry.nonce,
       challenge: s256(entry.verifier),
     });
+    if (entry.client === "web") {
+      setCookie(c, startedCookie(state), "1", {
+        httpOnly: true,
+        secure: opts.secureCookies || entry.origin.startsWith("https://"),
+        sameSite: "Lax",
+        path: "/api/auth/oidc",
+        maxAge: PENDING_TTL_MS / 1000,
+      });
+    }
     return c.redirect(url, 302);
   });
 
@@ -302,6 +325,11 @@ export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolea
 <body style="font-family:system-ui;padding:32px"><h2>Couldn't sign in</h2><p>${msg}</p><p><a href="/">Back</a></p>`, status);
 
     if (!entry || now() - entry.created > PENDING_TTL_MS) return fail("That sign-in link expired. Try again.");
+    if (entry.client === "web" && !getCookie(c, startedCookie(state))) {
+      // Usually someone who opened the provider's emailed link in another browser: signing in from here is one click.
+      const again = `/api/auth/oidc/start?${new URLSearchParams({ client: "web", ...(entry.next && { next: entry.next }) })}`;
+      return fail(`This sign-in was started in another browser. <a href="${Bun.escapeHTML(again)}">Sign in here</a>`);
+    }
     const error = c.req.query("error");
     if (error) return fail(`The sign-in provider said: ${Bun.escapeHTML(c.req.query("error_description") ?? error)}`, 403);
     const code = c.req.query("code");
