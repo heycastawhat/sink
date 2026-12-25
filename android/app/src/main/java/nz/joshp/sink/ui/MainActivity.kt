@@ -431,6 +431,10 @@ class MainActivity : ComponentActivity() {
         // A note (unless beside the list) and Settings are full-screen pages; the tabs keep the bar.
         val showBar = TABS.any { it.route == route }
         val openNoteAt = { path: String, line: Int? -> open(NoteTarget(path, line)) }
+        // A page still takes taps while it animates away, so the second of a double tap lands on one already left:
+        // only the first may open a note, or go back (past the last page is a blank screen).
+        val on = { route: String -> nav.currentDestination?.route == route }
+        val backFrom = { e: androidx.navigation.NavBackStackEntry -> if (nav.currentBackStackEntry?.id == e.id) nav.popBackStack() }
         // A predictive back gesture out of a note: a tick as it passes halfway, past which the note is mostly gone.
         val haptics = rememberHaptics()
         // And the tabs come back as soon as the gesture heads for a screen that has them, so they're there as the page
@@ -554,8 +558,8 @@ class MainActivity : ComponentActivity() {
                     val list = @Composable {
                         NotesScreen(
                             notesVm,
-                            onOpen = { if (it != beside?.path) open(NoteTarget(it, from = morph.take())) },
-                            onNew = { text -> open(NoteTarget(null, folder = notesVm.state.value.folder, text = text)) },
+                            onOpen = { if (on("notes") && it != beside?.path) open(NoteTarget(it, from = morph.take())) },
+                            onNew = { text -> if (on("notes")) open(NoteTarget(null, folder = notesVm.state.value.folder, text = text)) },
                             onSettings = { flusher.flush { nav.navigate("settings") } },
                         )
                     }
@@ -584,7 +588,7 @@ class MainActivity : ComponentActivity() {
                     }
                   }
                 }
-                composable("todos") { TodosScreen(notesVm, onOpenNote = { p, l -> openNoteAt(p, l) }) }
+                composable("todos") { TodosScreen(notesVm, onOpenNote = { p, l -> if (on("todos")) openNoteAt(p, l) }) }
                 composable(
                     "note?path={path}&line={line}&folder={folder}&text={text}&files={files}&from={from}",
                     arguments = listOf(
@@ -603,7 +607,7 @@ class MainActivity : ComponentActivity() {
                         path = path,
                         line = e.arguments?.getInt("line")?.takeIf { it >= 0 },
                         folder = e.arguments?.getString("folder").orEmpty(),
-                        onBack = { nav.popBackStack() },
+                        onBack = { backFrom(e) },
                         onOpenNote = { openNoteAt(it, null) },
                         onSwitch = { switching.value = true },
                         initialText = e.arguments?.getString("text").orEmpty(),
@@ -614,9 +618,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 composable("pdf?path={path}", arguments = listOf(navArgument("path") { type = NavType.StringType; defaultValue = "" })) { e ->
-                    PdfScreen(notesVm, e.arguments?.getString("path").orEmpty(), onBack = { nav.popBackStack() })
+                    PdfScreen(notesVm, e.arguments?.getString("path").orEmpty(), onBack = { backFrom(e) })
                 }
-                composable("settings") { SettingsScreen(settings, notesVm, session.serverUrl, onBack = { nav.popBackStack() }, onCheckForUpdates = checkForUpdates) }
+                composable("settings") { e -> SettingsScreen(settings, notesVm, session.serverUrl, onBack = { backFrom(e) }, onCheckForUpdates = checkForUpdates) }
             }
             }
             }
