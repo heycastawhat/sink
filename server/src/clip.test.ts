@@ -252,6 +252,7 @@ describe("finding the article", () => {
     const md = (html: string) => htmlToMarkdown(parseHTML(`<html><body>${html}</body></html>`).document.body as any, "https://example.com/");
     md(`<pre>${" ".repeat(100_000)}x</pre>`);
     md(`<b>x${"<br>".repeat(20_000)}x</b>`);
+    md("<ul><div>".repeat(60) + "x");
     expect(performance.now() - started).toBeLessThan(4000);
   });
 });

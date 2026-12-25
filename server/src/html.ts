@@ -180,7 +180,10 @@ export function htmlToMarkdown(root: Dom, base: string): string {
           const name = c.nodeName.toLowerCase();
           if (name === "li") items.push(kids(c));
           else if ((name === "ul" || name === "ol") && items.length) items[items.length - 1] += `\n${walk(c).trim()}`;
-          else if (c.nodeType === 1 && walk(c).trim()) items.push(walk(c));
+          else if (c.nodeType === 1) {
+            const item = walk(c);
+            if (item.trim()) items.push(item);
+          }
         }
         const start = Math.max(1, Math.min(Number.parseInt(n.getAttribute("start") ?? "") || 1, 1e8));
         const lines = items.map((item, i) => {
