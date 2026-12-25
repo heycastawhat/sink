@@ -300,7 +300,7 @@ export function parseLinks(content: string): { target: string; line: string }[] 
       targets.add(norm(href));
     }
     // Images embedded by path (`![](attachments/scan.png)`), so a private note's are known to be its own.
-    for (const m of raw.matchAll(/!\[[^[\]\n]*\]\((?:<([^<>\n]+)>|([^)\s<][^)\s]{0,1100}))/g)) {
+    for (const m of raw.matchAll(/!\[[^[\]\n]*\]\((?:<([^<>\n]+)>|(?!<)((?:[^()\s]|\([^()\s]{0,1100}\)){1,1100}))/g)) {
       let href = (m[1] ?? m[2])!;
       if (/^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
       try {
@@ -456,9 +456,10 @@ export class Vault {
     return this.db.query<{ private: number }, [string]>("SELECT private FROM notes WHERE path = ?").get(path)?.private === 1;
   }
 
-  /** A private note, and the caller may not see it: answered as if it weren't there. */
+  /** A private note (or its file), and the caller may not see it: answered as if it weren't there. */
   private hide(path: string) {
     if (limited() && this.isPrivate(path)) throw new VaultError(404, "note not found");
+    if (this.files.get(basename(path).toLowerCase())?.includes(path) && this.fileHidden(path)) throw new VaultError(404, "file not found");
   }
 
   /** As `hide`, and when the note is gone too: its history outlives its row, which is what said it was private. */
@@ -473,14 +474,16 @@ export class Vault {
 
   /**
    * An attachment only private notes embed (`![[name]]` or by path), hidden like them. One that a note the caller can
-   * see embeds too stays visible.
+   * see embeds too stays visible. private_files has what private notes that are gone embedded.
    */
   private isPrivateFile(path: string) {
     // The full path and every shorter end of it: an embed's path may be relative to its note.
     const refs = path.toLowerCase().split("/").map((_, i, parts) => parts.slice(i).join("/"));
+    const list = refs.map((_, i) => `?${i + 1}`).join(", ");
     const embeds = this.db
       .query<{ private: number }, string[]>(
-        `SELECT DISTINCT n.private FROM links l JOIN notes n ON n.path = l.src WHERE l.target IN (${refs.map(() => "?").join(", ")})`,
+        `SELECT n.private FROM links l JOIN notes n ON n.path = l.src WHERE l.target IN (${list})
+         UNION SELECT 1 FROM private_files WHERE target IN (${list})`,
       )
       .all(...refs)
       .map((r) => r.private);
@@ -1175,6 +1178,10 @@ export class Vault {
         const next = parseNote(path, content);
         const was = current === null ? null : parseNote(path, current);
         if ((next.publish && !was?.publish) || (next.searchable && !was?.searchable)) throw new VaultError(403, "not allowed with this token");
+        // Embedding a private note's file would make it visible.
+        for (const { target } of parseLinks(content))
+          if (this.files.get(basename(target))?.some((f) => `/${f.toLowerCase()}`.endsWith(`/${target}`) && this.isPrivateFile(f)))
+            throw new VaultError(403, "not allowed with this token");
       }
       if (current !== null && !isBoard(path)) this.snapshot(path, current, opts.keepVersion);
       await mkdir(dirname(abs), { recursive: true });
@@ -1231,6 +1238,10 @@ export class Vault {
     to = cleanPath(to, "file");
     this.hide(from);
     if (to === from) return;
+    // Embeds by path aren't rewritten, so a moved folder's files could stop counting as a private note's.
+    if (limited())
+      for (const f of [...this.files.values()].flat())
+        if (f.startsWith(from + "/") && this.isPrivateFile(f) && !this.isPrivateFile(to + f.slice(from.length))) throw new VaultError(403, "not allowed with this token");
     let isNote = false;
     let moved = [from];
     try {
@@ -1450,7 +1461,7 @@ export class Vault {
         const abs = join(this.dir, TRASH, path);
         const st = await stat(abs);
         const content = pdf || st.size > MAX_NOTE_BYTES ? "" : await readFile(abs, "utf8");
-        const { title, body, private: secret } = pdf ? { title: basename(original, extname(original)), body: "", private: false } : parseNote(original, content);
+        const { title, body, private: secret } = pdf ? { title: basename(original, extname(original)), body: "", private: this.isPrivateFile(original) } : parseNote(original, content);
         if (secret && limited()) continue;
         out.push({
           path,
@@ -1485,9 +1496,11 @@ export class Vault {
     try {
       const src = await this.abs(`${TRASH}/${rel}`);
       if (!(await stat(src)).isDirectory()) throw new VaultError(400, "not a folder");
-      // Restoring a published note publishes it again, which an assistant may not do.
+      // Restoring a published note publishes it again, which an assistant may not do. And a private note's file could
+      // come back under another path, where it wouldn't be known as one.
       if (limited()) {
         for (const e of await readdir(src, { recursive: true, withFileTypes: true })) {
+          if (this.isPrivateFile(original + join(e.parentPath, e.name).slice(src.length))) throw new VaultError(403, "not allowed with this token");
           if (!e.isFile() || !e.name.toLowerCase().endsWith(".md")) continue;
           const was = parseNote(e.name, await readFile(join(e.parentPath, e.name), "utf8"));
           if (was.publish || was.searchable) throw new VaultError(403, "not allowed with this token");
@@ -1535,6 +1548,7 @@ export class Vault {
       const from = trashOrigin(this.trashRows(), rel);
       const pdf = /\.pdf$/i.test(from?.original ?? rel);
       if (!pdf) cleanPath(rel, "note");
+      if (pdf && this.fileHidden(from?.original ?? rel)) throw new VaultError(404, "file not found");
       if (!pdf && limited()) {
         const was = parseNote(rel, await readFile(src, "utf8"));
         if (was.private) throw new VaultError(404, "note not found");
