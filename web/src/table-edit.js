@@ -375,17 +375,29 @@ const toolbar = StateField.define({
   provide: (f) => showTooltip.from(f),
 });
 
+/** The line breaks text at the caret needs first, when the caret is right under a table (or at its very end). */
+function gapUnder(state) {
+  const { head, empty } = state.selection.main;
+  const line = state.doc.lineAt(head);
+  if (!empty || head !== line.to || state.readOnly || state.field(activeCell)) return '';
+  const end = line.length ? head : line.from - 1;
+  return end > 0 && tableNode(state, end)?.to === end ? (line.length ? '\n\n' : '\n') : '';
+}
+
 // Markdown reads a line right under a table as another row, so the first letter typed there would jump into the table
 // and take the caret with it. It gets a blank line first.
-const typeUnder = EditorState.transactionFilter.of((tr) => {
-  const { startState: state } = tr;
-  const { head, empty } = state.selection.main;
-  if (!empty || !tr.isUserEvent('input.type') || state.field(activeCell)) return tr;
-  const line = state.doc.lineAt(head);
-  if (head !== line.to) return tr;
-  const table = tableNode(state, line.length ? head : Math.max(0, line.from - 1));
-  if (table?.to !== (line.length ? head : line.from - 1) || tr.changes.mapPos(head, -1) !== head || tr.newDoc.sliceString(head, head + 1) === '\n') return tr;
-  return [tr, { changes: { from: head, insert: line.length ? '\n\n' : '\n' }, sequential: true }];
-});
+const typeUnder = [
+  EditorState.transactionFilter.of((tr) => {
+    const insert = tr.isUserEvent('input.type') && gapUnder(tr.startState);
+    return insert ? [tr, { changes: { from: tr.startState.selection.main.head, insert }, sequential: true }] : tr;
+  }),
+  // Before an input method starts on a word: moving the text it's composing would cut the word off.
+  EditorView.domEventHandlers({
+    compositionstart(_e, view) {
+      const insert = gapUnder(view.state);
+      if (insert) view.dispatch({ ...view.state.replaceSelection(insert), userEvent: 'input' });
+    },
+  }),
+];
 
 export const tableEditing = [activeCell, toolbar, tablePaste, typeUnder];

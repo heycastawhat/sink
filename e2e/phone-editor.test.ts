@@ -80,6 +80,17 @@ s.it("typing under a table at the end of a note is kept, in a paragraph of its o
   }
 });
 
+s.it("a word composed under a table (an input method, a phone's keyboard) stays whole", async () => {
+  const page = await phone(`${TABLE}\n\nend`);
+  await page.locator(".cm-table td", { hasText: "d" }).click();
+  await page.locator(".cm-table textarea").waitFor();
+  await page.keyboard.press("Escape");
+  const cdp = await page.context().newCDPSession(page);
+  for (const text of ["n", "ni", "nih"]) await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+  await cdp.send("Input.insertText", { text: "你好" });
+  await eventually(async () => expect(await text(page)).toBe(`${TABLE}\n\n你好\nend`));
+});
+
 s.it("leaving a table with Enter and typing on doesn't break the text up", async () => {
   const page = await phone("# T\n\n");
   await caret(page);
