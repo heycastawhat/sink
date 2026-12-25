@@ -89,6 +89,7 @@ function fsError(err: unknown, what: string): never {
   if (err instanceof VaultError) throw err;
   const code = (err as NodeJS.ErrnoException).code;
   if (code === "ENOENT" || code === "ENOTDIR") throw new VaultError(404, `${what} not found`);
+  if (code === "ENAMETOOLONG") throw new VaultError(400, "that name is too long");
   if (code === "EEXIST" || code === "ENOTEMPTY") throw new VaultError(409, `${what} already exists`);
   console.warn(`[notes] ${what}: ${(err as Error).message}`);
   throw new VaultError(503, "notes storage unavailable");

@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { migrations, openDb } from "./db";
-import { inlineTags, parseNote, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
+import { assistantWrites, inlineTags, parseNote, parseSearch, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
 
 const day = 86_400_000;
 let dir: string;
@@ -369,4 +369,13 @@ test("search ranks first and gives each note its own snippet, filtered or not", 
   expect(hits(2)).toEqual(all.slice(0, 2));
   expect(hits(10, ["work"])).toEqual([all[0]!, all[2]!]);
   expect(Object.keys(vault.search(toFtsQuery("walrus")!, 1)[0]!)).not.toContain("id");
+});
+
+test("a name too long for the disk is refused, not taken for storage being down", async () => {
+  await vault.create("", "Ideas", "text");
+  // Under 255 characters, but over 255 bytes.
+  const long = "é".repeat(200);
+  await expect(vault.move("Ideas.md", `${long}.md`)).rejects.toMatchObject({ status: 400 });
+  await expect(vault.createFolder(long)).rejects.toMatchObject({ status: 400 });
+  expect(text("Ideas.md")).toBe("text");
 });
