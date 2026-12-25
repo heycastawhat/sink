@@ -1,7 +1,15 @@
 /** The user's wall clock: notes, todos and emails are dated in their zone, not the container's (UTC). */
 
+// Making a formatter takes far longer than using one, and a note can hold a thousand dated todos.
+const formatters = new Map<string, Intl.DateTimeFormat>();
+function formatter(locale: string, options: Intl.DateTimeFormatOptions) {
+  const key = locale + options.timeZone;
+  if (!formatters.has(key)) formatters.set(key, new Intl.DateTimeFormat(locale, options));
+  return formatters.get(key)!;
+}
+
 export function utcOffset(at: Date, timeZone: string): string {
-  const name = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" })
+  const name = formatter("en-US", { timeZone, timeZoneName: "longOffset" })
     .formatToParts(at)
     .find((p) => p.type === "timeZoneName")?.value;
   const m = name?.match(/GMT([+-]\d{2}:\d{2})/);
@@ -11,7 +19,7 @@ export function utcOffset(at: Date, timeZone: string): string {
 /** Local ISO time with offset, e.g. 2026-10-29T17:12:00+13:00. */
 export function localIso(at: Date, timeZone: string): string {
   const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-CA", {
+    formatter("en-CA", {
       timeZone,
       year: "numeric",
       month: "2-digit",
