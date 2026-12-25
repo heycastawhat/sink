@@ -15,6 +15,8 @@ type Data = {
   folder: string;
   login: { verifier: string; server: string; at: number } | null;
   state: SyncState;
+  /** Which device `state` is about. */
+  device: string;
 };
 
 const http: Http = async (req) => {
@@ -39,6 +41,7 @@ export default class SinkPlugin extends Plugin {
   private statusEl!: HTMLElement;
   private runner = new Runner((o) => this.sync(o));
   private live: Live | null = null;
+  private syncing: ObsidianLocal | null = null;
   private busy: { done: number; total: number } | null = null;
   private last: SyncResult | null = null;
   private failure = "";
@@ -48,7 +51,13 @@ export default class SinkPlugin extends Plugin {
 
   async onload() {
     const saved = (await this.loadData()) as Partial<Data> | null;
-    this.data = { server: "", token: "", folder: "", login: null, ...saved, state: { ...emptyState(), ...saved?.state } };
+    this.data = { server: "", token: "", folder: "", login: null, device: "", ...saved, state: { ...emptyState(), ...saved?.state } };
+    // data.json can come from another device (a synced .obsidian/) before the notes it lists do. Trusting what was synced
+    // there would make every note still on its way look deleted here.
+    const device = localStorage.getItem("sink-device") ?? randomString(8);
+    localStorage.setItem("sink-device", device);
+    if (this.data.device && this.data.device !== device) this.data.state = emptyState();
+    this.data.device = device;
 
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass("sink-status");
@@ -84,6 +93,13 @@ export default class SinkPlugin extends Plugin {
     this.registerEvent(v.on("delete", (f) => this.touched(f)));
     this.registerEvent(
       v.on("rename", (f, old) => {
+        const { folder } = this.data;
+        // The sync folder itself (or one it's in) moved: follow it, or all its notes would look deleted.
+        if (f instanceof TFolder && (folder === old || folder.startsWith(old + "/"))) {
+          this.data.folder = f.path + folder.slice(old.length);
+          if (this.syncing?.folder === folder) this.syncing.folder = this.data.folder;
+          this.saveSoon();
+        }
         const local = this.local();
         const [from, to] = [local.toRemote(old), local.toRemote(f.path)];
         if (this.data.token && from !== null && to !== null) {
@@ -138,9 +154,17 @@ export default class SinkPlugin extends Plugin {
 
   private async sync(opts: RunOpts) {
     if (!this.data.token || !this.ready) return;
+    const { folder, state } = this.data;
+    // Renamed or removed while Obsidian wasn't running: carrying on would delete everything in it from the server.
+    if (folder && Object.keys(state.files).length && !(this.app.vault.getAbstractFileByPath(folder) instanceof TFolder)) {
+      const failure = `the synced folder "${folder}" is missing. Put it back, or choose another in Settings → Sink.`;
+      if (failure !== this.failure) new Notice(`Sink: ${failure}`, 10_000);
+      this.failure = failure;
+      return this.render();
+    }
     this.busy = { done: 0, total: 0 };
     this.render();
-    const engine = new SyncEngine(this.local(), this.api(), this.data.state, {
+    const engine = new SyncEngine((this.syncing = this.local()), this.api(), this.data.state, {
       save: () => this.saveSoon(),
       progress: (done, total) => {
         this.busy = { done, total };
@@ -168,7 +192,7 @@ export default class SinkPlugin extends Plugin {
         this.failure = (err as Error).message;
       }
     } finally {
-      this.busy = null;
+      this.busy = this.syncing = null;
       this.render();
       await this.saveNow();
     }
@@ -263,6 +287,7 @@ export default class SinkPlugin extends Plugin {
     if (folder === this.data.folder) return;
     // What was synced may now be outside the folder, which would look like deleting it.
     Object.assign(this.data, { folder, state: emptyState() });
+    this.failure = "";
     await this.saveNow();
     if (this.data.token) this.runner.request(0, { scan: true });
   }
