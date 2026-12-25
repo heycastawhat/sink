@@ -154,7 +154,7 @@ export default class SinkPlugin extends Plugin {
 
   private async sync(opts: RunOpts) {
     if (!this.data.token || !this.ready) return;
-    const { folder, state } = this.data;
+    const { token, folder, state } = this.data;
     // Renamed or removed while Obsidian wasn't running: carrying on would delete everything in it from the server.
     if (folder && Object.keys(state.files).length && !(this.app.vault.getAbstractFileByPath(folder) instanceof TFolder)) {
       const failure = `the synced folder "${folder}" is missing. Put it back, or choose another in Settings → Sink.`;
@@ -184,6 +184,8 @@ export default class SinkPlugin extends Plugin {
       if (r.blocked) new Notice("Sink: a lot of deletions are waiting for you to confirm. Run \"Sync now\" to review them.", 10_000);
     } catch (err) {
       if (err instanceof AuthError) {
+        // Signed out here while it ran, and perhaps in again: that token is the last one's.
+        if (token !== this.data.token) return;
         this.data.token = "";
         this.live?.stop();
         new Notice("Sink: you've been signed out. Sign in again in Settings → Sink.", 10_000);

@@ -191,3 +191,29 @@ test("a note deleted while Obsidian was closed is still deleted on the server", 
   await start(app, disk, storage);
   expect(s.paths()).toEqual(["a.md"]);
 });
+
+test("a sync left over from the last account doesn't sign the new one out", async () => {
+  const s = server();
+  http = bridge(s);
+  const app = new App();
+  const p = await start(app, settings(s));
+  Object.assign(p, { tab: { display() {} } });
+  let answer!: () => void;
+  const slow = new Promise<void>((r) => (answer = r));
+  const next = s.auth.issueToken("next", "owner");
+  http = async (req) => {
+    if (req.url.endsWith("/exchange")) return { status: 200, text: JSON.stringify({ token: next }), arrayBuffer: new ArrayBuffer(0) };
+    if (req.url.endsWith("/scan") && !req.headers.authorization!.includes(next)) await slow;
+    return bridge(s)(req);
+  };
+  const old = p.syncNow();
+  await p.signOut();
+  p.data.login = { verifier: "v", server: p.data.server, at: Date.now() };
+  app.signIn({ code: "c" });
+  await Bun.sleep(5);
+  expect(p.data.token).toBe(next);
+  answer();
+  await old;
+  expect(p.data.token).toBe(next);
+  expect(notices.join()).not.toContain("you've been signed out");
+});
