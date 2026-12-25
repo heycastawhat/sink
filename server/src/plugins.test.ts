@@ -303,7 +303,9 @@ describe("built-in plugins", () => {
       port: 0,
       async fetch(req) {
         const { pathname } = new URL(req.url);
-        if (pathname === "/old") return Response.redirect("/new", 301);
+        if (pathname === "/old") return Response.redirect("/older", 301);
+        // Often more than once: to https, then to the address with a slash on the end.
+        if (pathname === "/older") return Response.redirect("/new", 308);
         got.push(`${req.method} ${((await req.json().catch(() => ({}))) as any).event}`);
         return new Response("ok");
       },

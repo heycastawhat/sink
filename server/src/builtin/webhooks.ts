@@ -36,11 +36,14 @@ export function webhooksPlugin(fetchImpl: typeof fetch = fetch, retryDelays = [1
           urls.map(async (url) => {
             for (let attempt = 0; ; attempt++) {
               try {
-                const post = (to: string) => fetchImpl(to, { method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(10_000) });
-                let res = await post(url);
-                // Left to follow a 301 or 302 itself (http to https, say), fetch sends an empty GET and calls it delivered.
-                const moved = [301, 302, 307, 308].includes(res.status) && res.headers.get("location");
-                if (moved) res = await post(new URL(moved, url).href);
+                let res: Response;
+                for (let to = url, hops = 0; ; hops++) {
+                  res = await fetchImpl(to, { method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(10_000) });
+                  // Left to follow a 301 or 302 itself (http to https, say), fetch sends an empty GET and calls it delivered.
+                  const moved = [301, 302, 307, 308].includes(res.status) && res.headers.get("location");
+                  if (!moved || hops === 5) break;
+                  to = new URL(moved, to).href;
+                }
                 if (res.ok || res.status === 303 || (res.status >= 400 && res.status < 500 && res.status !== 429)) return;
                 throw new Error(`HTTP ${res.status}`);
               } catch (err) {
