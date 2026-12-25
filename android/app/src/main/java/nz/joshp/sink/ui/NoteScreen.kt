@@ -189,6 +189,7 @@ private const val SAVE_DELAY_MS = 700L
 private const val DRAFT_DELAY_MS = 3000L
 private const val POLL_MS = 30_000L
 private const val DELETED_ELSEWHERE = "Deleted elsewhere"
+private const val STILL_QUEUED = "This note has edits still on their way to the server. Try again once they're saved."
 private const val EDITOR_URL = "https://appassets.androidplatform.net/editor.html"
 
 /** The editor page's callbacks (see web/src/embed-editor.js). They arrive on a binder thread. */
@@ -308,8 +309,6 @@ fun NoteScreen(
     val store = remember { NoteStore(context) }
     val draftKey = rememberSaveable { NoteSaver.newDraftKey() }
     val main = remember { Handler(Looper.getMainLooper()) }
-    // A new note goes in the folder being browsed, unless it was opened for a specific one.
-    val ed = remember(path) { Editing(path, draftKey, if (path == null && folder.isEmpty()) vm.state.value.folder else folder) }
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
 
@@ -320,6 +319,9 @@ fun NoteScreen(
     // Where the note is now (it moves when a new one is first saved, renamed or filed), for the toolbar's name and folder.
     // Kept through a rotation, so a new note's screen carries on in its file.
     var shownPath by rememberSaveable { mutableStateOf(path) }
+    // A new note goes in the folder being browsed, unless it was opened for a specific one. One rebuilt after it was
+    // renamed or filed carries on where it went, not where it was opened.
+    val ed = remember(path) { Editing(path?.let { shownPath }, draftKey, if (path == null && folder.isEmpty()) vm.state.value.folder else folder) }
     var menu by remember { mutableStateOf(false) }
     var moving by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
@@ -842,6 +844,7 @@ fun NoteScreen(
             if (start.isNotBlank()) scheduleSave()
             return@LaunchedEffect
         }
+        val path = shownPath ?: path
         vm.markOpened(path)
         val pending = store.pending(path)
         val cached = store.note(path)
@@ -977,7 +980,18 @@ fun NoteScreen(
     }
     LaunchedEffect(pageReady) {
         if (!pageReady) return@LaunchedEffect
-        vm.changes.collect { c -> if (c.path == ed.path || c.from == ed.path) refreshOpen() }
+        vm.changes.collect { c ->
+            // Moved elsewhere (the web, another phone): follow it, or the next save would hit the old path.
+            if (c.type == "note.moved" && c.from != null && c.from == ed.path) saveLock.withLock {
+                if (store.pending(c.from) == null && ed.follow(c.from, c.path)) {
+                    store.note(c.from)?.let { store.saveNote(it.copy(path = c.path)) }
+                    store.forget(c.from)
+                    vm.renameOpened(c.from, c.path)
+                    shownPath = c.path
+                }
+            }
+            if (c.path == ed.path || c.from == ed.path) refreshOpen()
+        }
     }
     LaunchedEffect(ed) {
         NoteSaver.completed.collect { outcome ->
@@ -1168,6 +1182,7 @@ fun NoteScreen(
         flush {
             scope.launch {
                 save()
+                if (store.pending(p) != null) return@launch snackbar.showSnackbar(STILL_QUEUED).let { }
                 runCatching { api()!!.moveNote(p, dest) }
                     .onSuccess {
                         store.forget(p)
@@ -1446,6 +1461,8 @@ fun NoteScreen(
             save()
             val from = ed.path ?: return@launch snackbar.showSnackbar("Write something first").let { }
             if (dest == from) return@launch
+            // Queued under the old name, they'd come back as a conflict copy.
+            if (store.pending(from) != null) return@launch snackbar.showSnackbar(STILL_QUEUED).let { }
             runCatching { api()!!.moveNote(from, dest) }
                 .onSuccess {
                     store.note(from)?.let { store.saveNote(it.copy(path = dest)) }

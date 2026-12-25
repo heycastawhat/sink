@@ -153,4 +153,14 @@ class EditingTest {
         assertFalse(editor.unsentLive(offline.copy(connected = true)))
         assertFalse(editor.unsentLive(offline.copy(pending = false)))
     }
+
+    @Test
+    fun aNoteMovedElsewhereIsSavedWhereItWent() {
+        val editor = offlineEditor("Typed").apply { queued = null }
+        assertFalse(editor.follow("Other.md", "Archive/Other.md"))
+        assertTrue(editor.follow(path, "Archive/$path"))
+        assertEquals("Archive/$path", editor.pendingEdit()!!.path)
+        assertEquals("Archive", editor.folder)
+        assertFalse(offlineEditor("Typed").follow(path, "Archive/$path"))
+    }
 }

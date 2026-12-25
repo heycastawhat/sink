@@ -52,6 +52,14 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
         retiredLive = Triple(path, baseHash, snapshot)
     }
 
+    /** The note is at [to] now. Not with an edit still queued for the old path. */
+    fun follow(from: String, to: String): Boolean {
+        if (path != from || queued != null || deletedLiveNote) return false
+        path = to
+        folder = to.substringBeforeLast('/', "")
+        return true
+    }
+
     fun matchesConflict(outcome: QueuedSave.Conflict): Boolean =
         loaded && outcome.matches(queued, key, hash)
 
