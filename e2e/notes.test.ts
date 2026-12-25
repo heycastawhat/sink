@@ -19,3 +19,32 @@ s.it("a link and the switcher find a note whose accents were written apart, as o
   await page.locator(".switcher input").fill("Résumé");
   await page.locator(".switcher-row", { hasText: "sum" }).waitFor();
 });
+
+s.it("a note whose first line has an emoji at its 60th character, or a very long heading, saves and saves again", async () => {
+  const page = await s.browser.open("#/notes/Emoji");
+  await page.locator("#take-body").click();
+  await page.locator("#take-body").fill(`${"a".repeat(59)}🐴 and more`);
+  await page.locator("#view-title").click();
+  const card = page.locator("#notes-grid .note-card");
+  await card.waitFor();
+  await card.click();
+  await page.locator("#note-editor .cm-content").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" again");
+  await eventually(() => expect(s.sink.files().filter((f) => f.startsWith("Emoji/")).map((f) => s.sink.read(f))).toEqual([expect.stringContaining("again")]));
+
+  await page.evaluate(() => void (location.hash = "#/new?folder=Heading"));
+  await page.locator("#note-status", { hasText: /^$/ }).waitFor({ state: "attached" });
+  await page.keyboard.type(`# ${"b".repeat(250)}`);
+  await eventually(() => expect(s.sink.files().filter((f) => f.startsWith("Heading/"))).toHaveLength(1));
+});
+
+s.it("a long-named note that changed elsewhere still gets its conflict copy", async () => {
+  const path = `Long/${"n".repeat(190)}.md`;
+  await s.sink.note(path, "theirs");
+  const page = await s.browser.open("#/todos");
+  await page.locator("#todo-text").waitFor();
+  await page.evaluate(([k, v]) => localStorage.setItem(k!, v!), [`sink:account-unsaved:${JSON.stringify(["e2e-user", path])}`, JSON.stringify({ base: "old", text: "mine", at: 1 })]);
+  await page.reload();
+  await eventually(() => expect(s.sink.files().filter((f) => f.startsWith("Long/")).map((f) => s.sink.read(f)).sort()).toEqual(["mine", "theirs"]));
+});

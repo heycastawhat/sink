@@ -6,6 +6,9 @@ export const normalizeLineEndings = (text) => text.replace(/\r\n?/g, '\n');
 export const esc = (s) =>
   String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+/** The first `length` characters, never half an emoji: a file name holding one can't be put in an address. */
+export const cut = (text, length) => text.slice(0, length).replace(/[\ud800-\udbff]$/, '');
+
 /** The folder a vault path is in ("" at the top level). */
 export const folderOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 

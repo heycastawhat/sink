@@ -3,7 +3,7 @@
 // (Obsidian, the phone) are never silently overwritten.
 
 import { Compartment } from '@codemirror/state';
-import { copyText, decodeLink, esc, fitMenu, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
+import { copyText, cut, decodeLink, esc, fitMenu, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
 import { backlinksHtml, mentionsHtml, onLinkMention } from './backlinks.js';
 import { api, ApiError, Unauthorized } from './api.js';
 import { createEditor } from './editor.js';
@@ -537,7 +537,7 @@ function renderDrafts() {
   section.hidden = !drafts.length;
   $('draft-links').innerHTML = drafts
     .map(({ id, folder, text }) =>
-      `<m3e-button variant="tonal" size="small" data-draft-route="${esc(draftHash(folder, id))}">Resume: ${esc(draftTitle(text).slice(0, 60) || 'Untitled')}</m3e-button>`,
+      `<m3e-button variant="tonal" size="small" data-draft-route="${esc(draftHash(folder, id))}">Resume: ${esc(cut(draftTitle(text), 60) || 'Untitled')}</m3e-button>`,
     ).join('');
 }
 
@@ -999,7 +999,7 @@ function wireGrid() {
     // With no title, the first line is the title, as in the editor (unless it's a list or other markup).
     const content = t ? `# ${t}\n\n${b}${b ? '\n' : ''}` : /^[^\s#\-*+>|`!\[%=<~_\d]/u.test(b) ? `# ${b.replace(/\n+/, '\n\n')}\n` : `${b}\n`;
     try {
-      await api.createNote({ folder, client_id: id, title: t || b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, '').slice(0, 60), content });
+      await api.createNote({ folder, client_id: id, title: t ? cut(t, 200) : cut(b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, ''), 60), content });
       await loadNotes();
     } catch (err) {
       const signedOut = err instanceof Unauthorized;
@@ -2239,7 +2239,7 @@ function save() {
 /** Nothing written yet: only whitespace, a bare heading mark, or a /command being typed. */
 const blank = (text) => !text.replace(/(^|\s)\/[\w-]*$/, '').replace(/^#+[ \t]*$/gm, '').trim();
 export const draftTitle = (text) =>
-  /^#\s+(.+)$/m.exec(text)?.[1] ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60).replace(/[\ud800-\udbff]$/, '');
+  cut(/^#\s+(.+)$/m.exec(text)?.[1] ?? cut(text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, ''), 60), 200);
 
 async function doSave() {
   if (!screen.editor) return;
@@ -2310,7 +2310,7 @@ function afterSave() {
 
 function conflictTitle(path) {
   const stamp = new Date().toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).replace(/[/:,]/g, '-');
-  return `${fileName(path)} (conflict ${stamp})${isBoardPath(path) ? '.excalidraw' : ''}`;
+  return `${cut(fileName(path), 140)} (conflict ${stamp})${isBoardPath(path) ? '.excalidraw' : ''}`;
 }
 
 /**
