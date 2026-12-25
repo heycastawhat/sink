@@ -216,6 +216,37 @@ test("a device whose data.json was replaced by another's still knows what it syn
   expect(s.paths()).toEqual(["a.md"]);
 });
 
+test("a list of synced files too long for local storage is dropped, not left out of date, and data.json is still saved", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("a.md", "a");
+  await s.edit("b.md", "b");
+  const disk = settings(s);
+  // Holds two notes' worth, as a browser's holds some 30,000.
+  const storage = new (class extends Map<string, string> {
+    override set(k: string, v: string) {
+      if (v.length > 330) throw new DOMException("quota", "QuotaExceededError");
+      return super.set(k, v);
+    }
+  })();
+  const app = new App();
+  const p = await start(app, disk, storage);
+  expect(JSON.parse(storage.get("app-sink-synced")!).files).toHaveProperty(["a.md"]);
+  app.put("c.md", "c");
+  await p.syncNow();
+  expect(p.statusText()).toBe("synced");
+  expect(storage.get("app-sink-synced")).toBe("null");
+  p.onunload();
+  expect(Object.keys(JSON.parse(disk.json!).state.files).sort()).toEqual(["a.md", "b.md", "c.md"]);
+
+  // Another device's data.json arrives, and a note here is still on its way: a merge, with nothing deleted.
+  disk.json = JSON.stringify({ ...JSON.parse(disk.json!), device: "another" });
+  app.files.delete("b.md");
+  await start(app, disk, storage);
+  expect(s.paths()).toEqual(["a.md", "b.md", "c.md"]);
+  expect([...app.files.keys()].sort()).toEqual(["a.md", "b.md", "c.md"]);
+});
+
 test("a note deleted while Obsidian was closed is still deleted on the server", async () => {
   const s = server();
   http = bridge(s);
