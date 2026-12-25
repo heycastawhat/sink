@@ -466,7 +466,7 @@ export class Vault {
   /** A private note (or its file), and the caller may not see it: answered as if it weren't there. */
   private hide(path: string) {
     if (limited() && this.isPrivate(path)) throw new VaultError(404, "note not found");
-    if (this.files.get(basename(path).toLowerCase())?.includes(path) && this.fileHidden(path)) throw new VaultError(404, "file not found");
+    if (this.files.get(fileKey(path))?.includes(path) && this.fileHidden(path)) throw new VaultError(404, "file not found");
   }
 
   /** As `hide`, and when the note is gone too: its history outlives its row, which is what said it was private. */
@@ -1257,7 +1257,7 @@ export class Vault {
         if ((next.publish && !was?.publish) || (next.searchable && !was?.searchable)) throw new VaultError(403, "not allowed with this token");
         // Embedding a private note's file would make it visible.
         for (const { target } of parseLinks(content))
-          if (this.files.get(basename(target))?.some((f) => `/${f.toLowerCase()}`.endsWith(`/${target}`) && this.isPrivateFile(f)))
+          if (this.files.get(basename(target))?.some((f) => `/${f.toLowerCase().normalize()}`.endsWith(`/${target}`) && this.isPrivateFile(f)))
             throw new VaultError(403, "not allowed with this token");
       }
       if (current !== null && !isBoard(path)) this.snapshot(path, current, opts.keepVersion);

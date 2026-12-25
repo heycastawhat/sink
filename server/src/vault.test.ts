@@ -399,3 +399,17 @@ test("a PDF is still found by its text when its folder moves, without reading it
   await vault.indexAttachments();
   expect(reads).toBe(1);
 });
+
+test("a private note's file with a name from a Mac can't be trashed, moved or embedded by an assistant", async () => {
+  const pdf = "Résumé.pdf".normalize("NFD");
+  mkdirSync(file("Work"));
+  writeFileSync(file(`Work/${pdf}`), "x");
+  writeFileSync(file("Secret.md"), "---\nprivate: true\n---\n![[Résumé.pdf]]");
+  await vault.scan();
+  await assistantWrites.run(true, async () => {
+    await expect(vault.trash(`Work/${pdf}`)).rejects.toMatchObject({ status: 404 });
+    await expect(vault.move(`Work/${pdf}`, "Mine.pdf")).rejects.toMatchObject({ status: 404 });
+    // Embedded in a note it can see, the file would be visible too.
+    await expect(vault.write("Mine.md", "![[Résumé.pdf]]", null)).rejects.toMatchObject({ status: 403 });
+  });
+});
