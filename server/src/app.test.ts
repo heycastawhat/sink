@@ -3338,3 +3338,23 @@ describe("oauth refresh tokens", () => {
     expect((setup.auth.listTokens("abc123") as { scope: string }[]).filter((t) => t.scope === "mcp")).toHaveLength(0);
   });
 });
+
+test("the calendar feed says when its zone's clocks change", () => {
+  const feed = (zone: string) =>
+    icsFeed([{ path: "A.md", raw: "- [ ] Bins 🔁 every week 📅 2026-11-02 (@2026-11-02 18:30)", text: "Bins", due: "2026-11-02", remind_at: localTime("2026-11-02T18:30", zone), note_title: "A", mtime: 0 }], zone);
+  const year = new Date().getUTCFullYear();
+  for (const zone of ["Pacific/Auckland", "America/New_York", "Asia/Kolkata", "Europe/London"]) {
+    const ics = feed(zone);
+    expect(ics.indexOf("BEGIN:VTIMEZONE")).toBeGreaterThan(0);
+    expect(ics.indexOf("END:VTIMEZONE")).toBeLessThan(ics.indexOf("BEGIN:VEVENT"));
+    expect(ics).toContain(`TZID:${zone}\r\n`);
+    // As a calendar app reads it: the offset of the last change before a clock time.
+    const changes = [...ics.matchAll(/BEGIN:(?:STANDARD|DAYLIGHT)\r\nDTSTART:(\d{8}T\d{6})\r\nTZOFFSETFROM:[+-]\d{4}\r\nTZOFFSETTO:([+-]\d\d)(\d\d)\r\n/g)];
+    for (let day = 0; day < 365 * 9; day += 3) {
+      const time = new Date(Date.UTC(year, 0, 1 + day, 12)).toISOString().slice(0, 16);
+      const [, , h, m] = changes.findLast(([, start]) => start! <= time.replace(/[-:]/g, ""))!;
+      expect(Date.parse(`${time}:00${h}:${m}`)).toBe(localTime(time, zone)!);
+    }
+  }
+  expect(feed("UTC")).not.toContain("VTIMEZONE");
+});
