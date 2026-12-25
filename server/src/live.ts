@@ -607,8 +607,8 @@ export class Room {
     let note: Note;
     try {
       note = await this.hub.vault.read(this.path);
-    } catch (err) {
-      if (err instanceof VaultError && err.status === 404) return this.gone();
+    } catch {
+      // Not there: deleted or halfway through a rename. Either has its own event (see onEvent), so it's not called gone here.
       return;
     }
     // A write of ours started or landed meanwhile: what was read may be older than it.
@@ -682,6 +682,7 @@ export class LiveHub {
       this.rooms.get(e.path)?.gone();
       this.rooms.set(e.path, room);
       room.moved(e.path);
+      void assistantWrites.exit(() => room.checkFile());
       return;
     }
     if (e.type === "note.deleted") this.vault.db.query("DELETE FROM live_docs WHERE path = ?").run(e.path);

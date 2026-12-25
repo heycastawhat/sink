@@ -8,7 +8,7 @@ import { Auth } from "./auth";
 import { Oidc } from "./oidc";
 import { createApp } from "./app";
 import { Users } from "./users";
-import { Vault } from "./notes";
+import { Vault, VaultError } from "./notes";
 import { diffDelta, liveFor, liveSocket, SYNC_STEP1, SYNC_STEP2, UPDATE } from "./live";
 
 const PUBLIC = "https://sink.test";
@@ -485,6 +485,22 @@ describe("live editing", () => {
     kim.insert(0, "---\npublish: true\n---\n");
     expect((await kim.next("refused")).error).toMatch(/properties/);
     await until(() => kim.text === "text\n", "undone");
+  });
+
+  test("a note saved and renamed at once isn't taken for deleted, and shows the save", async () => {
+    const note = await put("From.md", "old\n");
+    const a = await open("From.md");
+    const read = s.vault.read.bind(s.vault);
+    // The rename is done on disk, and not announced yet, when the room goes to look at what was saved.
+    s.vault.read = async (path) => {
+      if (path === "From.md") throw new VaultError(404, "note not found");
+      return read(path);
+    };
+    await s.vault.write("From.md", "new\n", note.hash);
+    await Bun.sleep(20);
+    await s.vault.move("From.md", "To.md");
+    await until(() => a.text === "new\n", "the save");
+    expect(a.messages.filter((m) => m.t === "gone")).toEqual([]);
   });
 
   test("moved and deleted notes, and their stored documents", async () => {
