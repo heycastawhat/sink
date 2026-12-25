@@ -239,6 +239,7 @@ export function renderPeople(el, people) {
  *   WebSocket-like: readyState, send, close, onmessage, onclose; on close, `status` is the HTTP status if it never opened.
  * - base: { text, hash }: what the editor was loaded with, so typing before the socket is up isn't lost
  * - resume: the live document snapshot for a restored draft from this tab
+ * - onCommit(): edits made offline are in the document now, about to be sent
  * - onStatus(text, kind), onPeople(people), onSaved(hash), onGone(), onMoved(path), onReadOnly(), onRefused(message)
  * - onUnavailable(): live editing can't be had here (an older server); the caller saves the old way
  * - expectedGuid: only reconnect to this document; another document at the path is treated as gone
@@ -349,25 +350,27 @@ export function liveSession(opts) {
   }
   useDoc(new Y.Doc());
 
-  function editorToDoc(changes, individual = false) {
-    doc.transact(() => {
+  function editorToDoc(changes, individual = false, target = doc) {
+    const text = target.getText('t');
+    target.transact(() => {
       let shift = 0;
       changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
         const at = fromA + shift;
-        if (toA > fromA) ytext().delete(at, toA - fromA);
-        if (inserted.length) ytext().insert(at, inserted.toString());
+        if (toA > fromA) text.delete(at, toA - fromA);
+        if (inserted.length) text.insert(at, inserted.toString());
         shift += inserted.length - (toA - fromA);
       }, individual);
     }, LOCAL);
   }
 
-  /** Edits made while disconnected go into the document as one net change, so an undone edit leaves its text alone. */
+  /** Edits made while disconnected go into the document as one net change, so an undone edit leaves its text alone. True if there were any. */
   function commitOffline() {
     const edits = offlineChanges;
     offlineChanges = null;
-    if (!edits) return;
+    if (!edits) return false;
     const changes = netOfflineChanges(edits, ytext().toString(), view.state.doc.toString());
     if (!changes.empty) editorToDoc(changes, true);
+    return !changes.empty;
   }
 
   /**
@@ -377,12 +380,15 @@ export function liveSession(opts) {
   function bind() {
     const server = ytext().toString();
     const local = view.state.doc.toString();
+    const { selection } = view.state;
     if (local !== server) view.dispatch({ changes: diffChanges(local, server), annotations: [fromDoc.of(true), Transaction.addToHistory.of(false)] });
     bound = true;
     // (Already in: the same edit saved some other way, like the last save as the page closed.)
     if (local !== base && local !== server) {
       const mine = diffChanges(base, local).map(diffChanges(base, server), true);
       if (!mine.empty) view.dispatch({ changes: mine, annotations: Transaction.addToHistory.of(false) });
+      // Text taken out and put back leaves the caret in front of it.
+      if (view.state.doc.toString() === local) view.dispatch({ selection });
     }
     // Nothing of ours to send: what the editor holds is saved (a draft kept for it can go).
     if (!pending()) opts.onSaved?.(hash);
@@ -515,7 +521,7 @@ export function liveSession(opts) {
       offlineChanges = null;
       made = confirmed = 0;
       useDoc(new Y.Doc({ guid: d.guid }));
-    } else commitOffline();
+    } else if (commitOffline()) opts.onCommit?.();
     send(frame(SYNC_STEP1, Y.encodeStateVector(doc)));
     if (keepNext) send(JSON.stringify({ t: 'keep' }));
     keepNext = false;
@@ -667,6 +673,16 @@ export function liveSession(opts) {
       commitOffline();
       return { guid: doc.guid, state: Y.encodeStateAsUpdate(doc) };
     },
+    /** The same, but offline edits only go into a copy: undoing one later still leaves the text it touched alone. */
+    draft() {
+      if (!bound || destroyed) return null;
+      const state = Y.encodeStateAsUpdate(doc);
+      if (!offlineChanges) return { guid: doc.guid, state };
+      const copy = new Y.Doc({ guid: doc.guid });
+      Y.applyUpdate(copy, state);
+      editorToDoc(netOfflineChanges(offlineChanges, ytext().toString(), view.state.doc.toString()), true, copy);
+      return { guid: doc.guid, state: Y.encodeStateAsUpdate(copy) };
+    },
     /** Connects now (with `start: false`): `base` is the file as it was just saved. */
     start(next) {
       if (started) return;
@@ -722,4 +738,62 @@ export function liveSession(opts) {
     },
     destroy,
   };
+}
+
+const textFrom = (...states) => {
+  const doc = new Y.Doc();
+  for (const state of states) Y.applyUpdate(doc, state);
+  const text = doc.getText('t').toString();
+  doc.destroy();
+  return text;
+};
+
+/**
+ * Brings the server's document up to a draft's (`{ guid, state }`), with no editor. True once the file has it; false if
+ * that isn't possible: no live editing here, another document there now, or others changed the note while the draft has
+ * edits it lacks (a conflict). Throws if it was sent and the answer never came: sending it again adds nothing twice,
+ * but saving its text some other way could.
+ */
+export function sendDraftDoc(url, { guid, state }, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(new URL(url, location.href).href.replace(/^http/, 'ws'));
+    socket.binaryType = 'arraybuffer';
+    let sent = false;
+    let there = false;
+    const done = (ok) => {
+      clearTimeout(timer);
+      socket.onclose = socket.onmessage = null;
+      socket.close();
+      if (sent && !ok) reject(new Error('no answer to a draft'));
+      else resolve(ok);
+    };
+    const save = () => {
+      sent = there = true;
+      socket.send('{"t":"save"}');
+    };
+    const timer = setTimeout(done, timeoutMs, false);
+    socket.onclose = () => done(false);
+    socket.onmessage = (e) => {
+      if (typeof e.data !== 'string') {
+        const data = new Uint8Array(e.data);
+        if (data[0] !== SYNC_STEP2) return;
+        const theirs = data.subarray(1);
+        const merged = textFrom(theirs, state);
+        if (merged === textFrom(theirs)) return save();
+        if (merged !== textFrom(state)) return done(false);
+        sent = true;
+        return socket.send(frame(UPDATE, state));
+      }
+      const msg = JSON.parse(e.data);
+      if (msg.t === 'hello') {
+        if (msg.guid !== guid) return done(false);
+        socket.send(frame(SYNC_STEP1, Y.encodeStateVector(new Y.Doc())));
+      } else if (msg.t === 'refused') {
+        // Undone by the server.
+        sent = false;
+        done(false);
+      } else if (msg.t === 'ack') save();
+      else if (msg.t === 'saved' && there && !msg.dirty) done(true);
+    };
+  });
 }

@@ -5,9 +5,9 @@
 import { Compartment } from '@codemirror/state';
 import { copyText, cut, decodeLink, esc, fitMenu, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
 import { backlinksHtml, mentionsHtml, onLinkMention } from './backlinks.js';
-import { api, ApiError, Unauthorized } from './api.js';
+import { api, ApiError, setAccount, Unauthorized } from './api.js';
 import { createEditor } from './editor.js';
-import { liveSession, renderPeople } from './live.js';
+import { liveSession, renderPeople, sendDraftDoc } from './live.js';
 import { deferredEditorText } from './deferred-editor-text.js';
 import { searchTerms } from './search-terms.js';
 import { registry, onRegistryChange } from './plugin-api.js';
@@ -130,6 +130,7 @@ function changeMeta(path, changes, toggle = false) {
 export function setDraftOwner(subject) {
   if (subject !== draftOwner) recentRevisions.clear();
   draftOwner = subject;
+  setAccount(subject);
 }
 
 let toast = (msg) => console.log(msg);
@@ -1113,10 +1114,13 @@ async function moveCard(path) {
 async function trashCard(path) {
   if (screen.path === path) return $('note-delete').click();
   try {
+    // Unsent edits go to the trash with it, so putting it back has them.
+    await sendDraft(draftOwner, path).catch(() => {});
+    const left = rawUnsaved(path);
     const { trashed_to } = await api.trashNote(path);
     recentRevisions.delete(path);
     clearUnsaved(path);
-    toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to) });
+    toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to, left) });
     loadNotes();
   } catch (err) {
     toast(err.message);
@@ -1275,6 +1279,7 @@ const screen = {
   live: null, // the live co-editing session (live.js), while the note is open on the server for it
   deletedGuid: null,
   retainedDraft: null, // the stash of a conflict copy that failed on opening, kept while live saves clear the rest
+  conflictId: null, // the conflict copy being made, until it's known to be
   stashed: null, // the draft kept for this note, as this editor last wrote or restored it
   restoredLiveDraft: undefined, // after a restore, only clear drafts this session wrote
 };
@@ -1409,6 +1414,8 @@ export async function newBoard() {
   }
 }
 
+const liveUrl = (path) => `/api/live?path=${encodeURIComponent(path)}${draftOwner == null ? '' : `&subject=${encodeURIComponent(draftOwner)}`}`;
+
 /**
  * Live co-editing for the open note: everyone with it open (here, in other tabs and devices, on its share link) types
  * into the same copy and sees each other's cursors. The server saves; a new note joins once its first save makes a file.
@@ -1424,7 +1431,11 @@ function startLive({ expectedGuid, restored, resume } = {}) {
     base: { text: screen.saved, hash: screen.hash },
     expectedGuid,
     resume,
-    url: () => `/api/live?path=${encodeURIComponent(screen.path)}`,
+    url: () => liveUrl(screen.path),
+    // The draft kept offline has these edits under identities of its own: sent later as well, they'd be in twice.
+    onCommit: () => {
+      if (screen.live === session) stashUnsaved();
+    },
     onStatus: (text, kind) => {
       if (screen.live === session && (!expectedGuid || session.bound)) setStatus(text, kind);
     },
@@ -1459,7 +1470,8 @@ function startLive({ expectedGuid, restored, resume } = {}) {
       renderPeople($('note-people'), []);
       setStatus('Deleted elsewhere', 'error');
       // If this was a rejected restore probe, wait for the next change or poll before trying again.
-      if (session.guid) refreshOpenNote();
+      if (session.guid && dirty()) api.note(screen.path).catch(followMoved(screen.path));
+      else if (session.guid) refreshOpenNote();
     },
     onUnavailable: () => {
       if (screen.live !== session) return;
@@ -1643,12 +1655,28 @@ function stashUnsaved(closing = false) {
       queue(draftOwner, newId(), { kind: 'note', folder: screen.folder, title: conflictTitle(screen.path), text: other.closed ? other.text : text });
       if (!other.closed) return;
     }
-    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now(), tab: tabId, closed: closing || undefined });
-    localStorage.setItem(draftKey(screen.path), draft);
-    screen.stashed = draft;
-    if (live() && screen.restoredLiveDraft !== undefined) screen.restoredLiveDraft = draft;
+    const draft = { base, text, sent: live()?.sent, at: Date.now(), tab: tabId, closed: closing || undefined, conflict: screen.conflictId ?? undefined };
+    const doc = closing ? live()?.snapshot() : live()?.draft();
+    const keep = (value) => {
+      const raw = JSON.stringify(value);
+      localStorage.setItem(draftKey(screen.path), raw);
+      screen.stashed = raw;
+    };
+    try {
+      keep({ ...draft, live: doc && doc.state.length <= MAX_DRAFT_DOC ? packDoc(doc) : undefined });
+    } catch {
+      keep(draft);
+    }
+    if (live() && screen.restoredLiveDraft !== undefined) screen.restoredLiveDraft = screen.stashed;
   } catch {}
 }
+
+// A draft made in a live document keeps that document too: sent back into the server's, what the server got before the
+// connection went isn't added again. Without it (too big, or no room) the text is still there to save.
+const MAX_DRAFT_DOC = 200_000;
+const packDoc = ({ guid, state }) => ({ guid, update: btoa(Array.from(state, (b) => String.fromCharCode(b)).join('')) });
+const unpackDoc = ({ guid, update }) => ({ guid, state: Uint8Array.from(atob(update), (c) => c.charCodeAt(0)) });
+
 function clearUnsaved(path, owner = draftOwner) {
   try {
     const hadDraft = rawUnsaved(path, owner) != null;
@@ -1663,13 +1691,22 @@ function clearSaved() {
   if (raw === screen.stashed || (!closed && tab === tabId)) clearUnsaved(screen.path);
 }
 function moveUnsaved(from, to) {
-  const raw = rawUnsaved(from);
-  if (raw == null) return;
+  let raw = rawUnsaved(from);
+  if (raw == null || from === to) return;
   try {
-    localStorage.setItem(draftKey(to), raw);
+    // One there already, of an earlier note there or typed since the move: the older is kept as a note of its own.
+    const [ours, theirs] = [parseUnsaved(raw), readUnsaved(to)];
+    if (ours && theirs && ours.text !== theirs.text) {
+      const older = ours.at > theirs.at ? theirs : ours;
+      if (draftOwner == null) return;
+      queue(draftOwner, newId(), { kind: 'note', folder: folderOf(to), title: conflictTitle(to), text: older.text });
+      if (older === ours) raw = null;
+    }
+    if (raw) localStorage.setItem(draftKey(to), raw);
     clearUnsaved(from);
   } catch {}
 }
+
 function parseUnsaved(raw) {
   try {
     const draft = JSON.parse(raw);
@@ -1773,42 +1810,60 @@ async function sendNewNote(owner, { id }) {
   return navigator.locks.request(noteLock(id), { ifAvailable: true }, (lock) => !!lock && postNewNote(owner, id));
 }
 
+/** Makes a note once however often it's sent, with the text as it is now. */
+async function createOnce(note, init) {
+  const made = await api.createNote(note, init);
+  // An earlier try had got through: `content` is what it saved.
+  if (made.content == null || normalizeLineEndings(made.content) === normalizeLineEndings(note.content)) return made;
+  return { ...made, ...(await api.saveNote(made.path, note.content, made.hash, init)) };
+}
+
 async function postNewNote(owner, id) {
   const item = waiting(owner).find((it) => it.id === id);
   if (!item) return false;
-  const made = await api.createNote({ folder: item.folder, title: item.title ?? draftTitle(item.text), content: item.text, client_id: item.id });
-  // An earlier try had got through: `content` is what it saved.
-  if (made.content != null && normalizeLineEndings(made.content) !== item.text) await api.saveNote(made.path, item.text, made.hash);
+  await createOnce({ folder: item.folder, title: item.title ?? draftTitle(item.text), content: item.text, client_id: item.id });
   unqueue(owner, item.id, item);
   if (readNewDraft(item.id)?.text === item.text) sessionStorage.removeItem(newDraftKey(item.id));
   return true;
 }
 
 /** Without locks (plain http) there's no telling whether a tab has the note open: its draft waits for the next open. */
-const sendDraft = (owner, path) =>
-  navigator.locks?.request(noteLock(path), { ifAvailable: true }, async (lock) => {
+async function sendDraft(owner, path) {
+  let movedTo;
+  const sent = await navigator.locks?.request(noteLock(path), { ifAvailable: true }, async (lock) => {
     const raw = rawUnsaved(path, owner);
     const draft = parseUnsaved(raw);
     if (!lock || !draft) return false;
     // The note can't open until this is done, so it doesn't wait long.
     const init = { signal: AbortSignal.timeout(15_000) };
     try {
-      await api.saveNote(path, draft.text, draft.base, init);
+      await api.saveNote(path, draft.text, draft.base, init, { live: draft.live });
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 409)) throw err;
       const current = err.body?.current;
+      // Where it went, if the server knows.
+      movedTo = !current && err.body?.moved_to;
+      if (movedTo) return false;
       // Not there: maybe renamed, which the change stream says once it's back (or just did, and the draft has moved).
       if (!current && (missingChanges || rawUnsaved(path, owner) !== raw)) return false;
+      const now = current && normalizeLineEndings(current.content);
+      if (now === normalizeLineEndings(draft.text) || (current && draft.live && (await sendDraftDoc(liveUrl(path), unpackDoc(draft.live))))) {
+        // Already there, or in now: the server had only some of it.
+      }
       // What this tab had sent before its connection dropped, and nothing else: no conflict.
-      if (current && normalizeLineEndings(current.content) === draft.sent) await api.saveNote(path, draft.text, current.hash, init);
-      else if (!current || normalizeLineEndings(current.content) !== normalizeLineEndings(draft.text)) {
-        const copy = await api.createNote({ folder: folderOf(path), title: conflictTitle(path), content: draft.text, client_id: `conflict-${draft.at}` }, init);
+      else if (current && now === draft.sent) await api.saveNote(path, draft.text, current.hash, init, { live: draft.live });
+      else {
+        const copy = await createOnce({ folder: folderOf(path), title: conflictTitle(path), content: draft.text, client_id: draft.conflict ?? `conflict-${draft.at}` }, init);
         toast(`${fileName(path)} changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
       }
     }
     if (rawUnsaved(path, owner) === raw) clearUnsaved(path, owner);
     return true;
   });
+  if (!movedTo || owner !== draftOwner) return sent;
+  moveUnsaved(path, movedTo);
+  return sendDraft(owner, movedTo);
+}
 
 function applyLook() {
   const el = $('note-screen');
@@ -1956,8 +2011,20 @@ export async function openNote(path, { line } = {}) {
     do ours = await takeDraft(note.path, parseUnsaved((raw = rawUnsaved(note.path))));
     while (raw !== rawUnsaved(note.path));
     if (seq !== openSeq) return;
+    // The file has changed since, maybe only by some of the draft itself, which the server got before the connection went.
+    const left = ours && !offline ? parseUnsaved(raw) : null;
+    if (left?.live && left.base !== note.hash && left.sent !== normalizeLineEndings(note.content)) {
+      // Sent and not answered (null), the server may have it: it stays to be sent again, which adds nothing twice.
+      const merged = await sendDraftDoc(liveUrl(note.path), unpackDoc(left.live), 5000).catch(() => null);
+      if (merged) {
+        if (rawUnsaved(note.path) === raw) clearUnsaved(note.path);
+        note = await read();
+      }
+      ours = merged === false;
+      if (seq !== openSeq) return;
+    }
     const content = normalizeLineEndings(note.content);
-    Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, stashed: null });
+    Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, conflictId: null, stashed: null });
     adoptLegacyDraft({ path: note.path, hash: note.hash, content });
     const liveDraft = recentRevisions.get(note.path)?.liveDraft;
     rememberRevision(note.mtime);
@@ -1976,7 +2043,7 @@ export async function openNote(path, { line } = {}) {
         Object.assign(screen, { hash: liveDraft.base.hash, saved: liveDraft.base.content });
         matchingBase = true;
       }
-      if (matchingBase && matchingSnapshot) liveDoc = liveDraft.snapshot;
+      if (matchingBase) liveDoc = matchingSnapshot ? liveDraft.snapshot : stash.live && unpackDoc(stash.live);
       if (draftText === content && !liveDoc) {
         if (!offline || matchingBase) clearUnsaved(note.path);
       } else if (matchingBase) {
@@ -1987,7 +2054,7 @@ export async function openNote(path, { line } = {}) {
         // The note changed elsewhere since: keep them as a sibling note, like a conflict.
         // If that fails too (still offline), the stash stays for next time and the note opens anyway.
         try {
-          const copy = await api.createNote({ folder: folderOf(note.path), title: conflictTitle(note.path), content: stash.text, client_id: `conflict-${stash.at}` });
+          const copy = await createOnce({ folder: folderOf(note.path), title: conflictTitle(note.path), content: stash.text, client_id: stash.conflict ?? `conflict-${stash.at}` });
           clearUnsaved(note.path);
           toast(`Changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
           loadNotes();
@@ -2031,6 +2098,14 @@ export async function openNote(path, { line } = {}) {
   } catch (err) {
     if (err instanceof Unauthorized) throw err;
     if (seq !== openSeq) return;
+    if (err.status === 404 && err.body?.moved_to) {
+      // An old link, or a draft's old path.
+      const to = err.body.moved_to;
+      moveUnsaved(path, to);
+      opened.rename(path, to);
+      if (location.hash.split('?')[0] === noteHash(path)) history.replaceState(history.state, '', noteHash(to, line));
+      return await openNote(to, { line });
+    }
     if (switching && screen.editor) {
       // A failed read hasn't displaced the previous tab.
       history.replaceState(history.state, '', screen.path ? noteHash(screen.path) : draftHash(screen.folder, screen.draftId));
@@ -2233,7 +2308,7 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
   holdNote(id);
   // Clean shared text out of the address once it's in the draft.
   history.replaceState(history.state, '', draftHash(folder, id));
-  Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true, stashed: null });
+  Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true, conflictId: null, stashed: null });
   const show = () => {
     showScreen();
     mountEditor(text);
@@ -2356,9 +2431,20 @@ async function doSave() {
     }
     afterSave();
   } catch (err) {
-    if (!screen.path && (err instanceof Unauthorized || unreachable(err))) queueNewDraft();
+    const switched = err instanceof ApiError && err.status === 412;
+    if (!screen.path && (err instanceof Unauthorized || unreachable(err) || switched)) queueNewDraft();
     if (err instanceof Unauthorized) throw err;
+    if (switched) {
+      // Kept for the account it was written in, and sent when that one is back.
+      if (screen.path) stashUnsaved();
+      return setStatus('Not saved: signed in as someone else', 'error');
+    }
     if (err instanceof ApiError && err.status === 409 && err.body?.current) return resolveConflict(text, err.body.current);
+    if (err instanceof ApiError && err.status === 409 && err.body?.moved_to && screen.path) {
+      follow(screen.path, err.body.moved_to);
+      screen.timer = setTimeout(save);
+      return;
+    }
     if (err instanceof ApiError && err.status === 409 && screen.path) return resolveConflict(text, null);
     // NAS down or offline: keep the text locally and keep trying.
     screen.failures++;
@@ -2393,7 +2479,7 @@ function conflictTitle(path) {
 async function resolveConflict(mine, current) {
   if (current) current.content = normalizeLineEndings(current.content);
   if (current && current.content === mine) {
-    Object.assign(screen, { hash: current.hash, saved: mine });
+    Object.assign(screen, { hash: current.hash, saved: mine, conflictId: null });
     rememberRevision(current.mtime);
     return afterSave();
   }
@@ -2402,7 +2488,9 @@ async function resolveConflict(mine, current) {
     // What's in the editor now, including anything typed while the save was out.
     mine = screen.editor.getText();
     const path = screen.path;
-    const copy = await api.createNote({ folder: screen.folder, title: conflictTitle(path), content: mine });
+    screen.conflictId ??= `conflict-${newId()}`;
+    const copy = await createOnce({ folder: screen.folder, title: conflictTitle(path), content: mine, client_id: screen.conflictId });
+    screen.conflictId = null;
     clearUnsaved(path);
     if (current && screen.editor.getText() === mine) {
       Object.assign(screen, { hash: current.hash, saved: current.content, pinned: current.pinned, private: current.private, color: current.color });
@@ -2421,6 +2509,7 @@ async function resolveConflict(mine, current) {
     loadNotes();
   } catch (err) {
     setStatus("Can't save", 'error');
+    stashUnsaved();
     toast(`Conflict, and couldn't save a copy: ${err.message}`);
   }
 }
@@ -2449,7 +2538,9 @@ async function refreshOpenNote() {
     if (editor.getText() !== content) editor.setText(content);
     applyLook();
     setStatus(`Updated ${relative(note.mtime)}`);
-  } catch {}
+  } catch (err) {
+    followMoved(path)(err);
+  }
 }
 
 function startPolling() {
@@ -2468,6 +2559,38 @@ let changes = null;
 let lastChange = '';
 // The stream was up and dropped: renames made since aren't known yet.
 let missingChanges = false;
+
+/** Moved elsewhere (another tab, the phone, Obsidian): follow it, or the next save would hit the old path. */
+function follow(from, path) {
+  repathRevision(from, path);
+  moveUnsaved(from, path);
+  if (!screen.path || screen.path !== from) return;
+  opened.rename(from, path);
+  Object.assign(screen, { path, folder: folderOf(path) });
+  history.replaceState(history.state, '', noteHash(path));
+  applyLook();
+  // Back from a dropped connection, the live session can look at the old path, and call it deleted, before this.
+  if (screen.deletedGuid && screen.editor) {
+    screen.live = startLive({ expectedGuid: screen.deletedGuid });
+    // The draft here is this tab's own: it can go once it's sent.
+    if (rawUnsaved(screen.path) === screen.stashed) screen.restoredLiveDraft = screen.stashed;
+    screen.editor.view.dispatch({ effects: liveExtension.reconfigure(screen.live.extension) });
+  }
+}
+
+/** The server said the open note isn't at `path`, and maybe where it went. */
+const followMoved = (path) => (err) => {
+  if (err.body?.moved_to && screen.editor && screen.path === path) follow(path, err.body.moved_to);
+};
+
+/** A move heard of late: by now the old name can be a newer note's, and what's unsent there made on that one. */
+async function followLate(from, path) {
+  const base = screen.path === from ? screen.hash : readUnsaved(from)?.base;
+  const hash = (path) => api.note(path).then((note) => note.hash, () => null);
+  if (base && (await hash(from)) === base && (await hash(path)) !== base) return;
+  follow(from, path);
+}
+
 /** Starts listening, once signed in (a signed-out stream is refused and the browser gives up on it). */
 export function listenForChanges(again = false) {
   if ((changes && !again) || typeof EventSource === 'undefined') return;
@@ -2490,33 +2613,25 @@ export function listenForChanges(again = false) {
       return;
     }
     if (change.type === 'note.deleted') recentRevisions.delete(change.path);
+    const show = () => {
+      if (screen.path && (change.path === screen.path || change.from === screen.path)) refreshOpenNote();
+      else if (screen.editor && change.path) screen.editor.refreshEmbed?.(change.from ?? change.path);
+      refreshSoon();
+    };
     if (change.type === 'note.moved') {
-      repathRevision(change.from, change.path);
-      moveUnsaved(change.from, change.path);
+      // One at a time: a note can have moved twice.
+      if (missingChanges) return void (following = following.then(() => followLate(change.from, change.path)).then(show, show));
+      follow(change.from, change.path);
     }
-    // Moved elsewhere (another tab, the phone, Obsidian): follow it, or the next save would hit the old path.
-    if (screen.path && change.type === 'note.moved' && change.from === screen.path) {
-      opened.rename(screen.path, change.path);
-      Object.assign(screen, { path: change.path, folder: folderOf(change.path) });
-      history.replaceState(history.state, '', noteHash(change.path));
-      applyLook();
-      // Back from a dropped connection, the live session can look at the old path, and call it deleted, before this.
-      if (screen.deletedGuid && screen.editor) {
-        screen.live = startLive({ expectedGuid: screen.deletedGuid });
-        // The draft here is this tab's own: it can go once it's sent.
-        if (rawUnsaved(screen.path) === screen.stashed) screen.restoredLiveDraft = screen.stashed;
-        screen.editor.view.dispatch({ effects: liveExtension.reconfigure(screen.live.extension) });
-      }
-    }
-    if (screen.path && (change.path === screen.path || change.from === screen.path)) refreshOpenNote();
-    else if (screen.editor && change.path) screen.editor.refreshEmbed?.(change.from ?? change.path);
-    refreshSoon();
+    show();
   });
+  let following = Promise.resolve();
   // Every connection starts with "ready". After the first, the stream dropped and came back, and whatever changed
   // in between was never sent: catch up on everything shown.
   let connected = again;
-  source.addEventListener('ready', (e) => {
+  source.addEventListener('ready', async (e) => {
     lastChange = e.lastEventId;
+    await following;
     missingChanges = false;
     status('online');
     retryPendingMeta();
@@ -3015,11 +3130,13 @@ function wireScreen() {
     // No "are you sure?": the snackbar's Undo (and the Trash page) put it back.
     await flush();
     const { path, editor } = screen;
+    if (dirty()) stashUnsaved();
+    const left = rawUnsaved(path);
     try {
       const { trashed_to } = await api.trashNote(path);
       recentRevisions.delete(path);
       clearUnsaved(path);
-      toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to) });
+      toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to, left) });
       // Unless you've gone somewhere else while it was on its way.
       if (screen.editor === editor) {
         screen.saved = editor.getText();
@@ -3050,9 +3167,16 @@ function wireScreen() {
 
 const trashState = { items: [], days: 0, loaded: false };
 
-async function restore(trashPath) {
+/** `draft`: edits to it that never reached the server, to send now. */
+async function restore(trashPath, draft) {
   try {
     const restored = await api.restoreNote(trashPath);
+    if (draft && rawUnsaved(restored.path) == null) {
+      try {
+        localStorage.setItem(draftKey(restored.path), draft);
+      } catch {}
+      replayOutbox();
+    }
     toast(`Restored “${restored.title ?? restored.path.split('/').pop()}”`);
     await loadNotes();
     if (!$('trash').hidden) loadTrash();

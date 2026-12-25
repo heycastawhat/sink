@@ -19,6 +19,10 @@ async function request(path, options = {}) {
   return body;
 }
 
+// The account this page is showing: another tab can sign in as someone else, and a note open here isn't theirs.
+let subject;
+export const setAccount = (account) => (subject = account ?? undefined);
+
 const p = (path) => `path=${encodeURIComponent(path)}`;
 
 const json = (method, body) => ({
@@ -58,13 +62,13 @@ export const api = {
   linkMention: (path, target, start, text, baseHash) =>
     request('/notes/mentions/link', json('POST', { path, target, start, text, base_hash: baseHash })),
   saveNote: (path, content, baseHash, init = {}, extra = {}) =>
-    request(`/notes/file?${p(path)}`, { ...json('PUT', { content, base_hash: baseHash, ...extra }), ...init }),
+    request(`/notes/file?${p(path)}`, { ...json('PUT', { content, base_hash: baseHash, expected_subject: subject, ...extra }), ...init }),
   versions: (path) => request(`/notes/versions?${p(path)}`),
   shareOf: (path) => request(`/notes/share?${p(path)}`),
   share: (path, editable) => request('/notes/share', json('POST', { path, editable })),
   unshare: (path) => request(`/notes/share?${p(path)}`, { method: 'DELETE' }),
   version: (path, id) => request(`/notes/versions/${id}?${p(path)}`),
-  createNote: (body, init) => request('/notes', { ...json('POST', body), ...init }),
+  createNote: (body, init) => request('/notes', { ...json('POST', { expected_subject: subject, ...body }), ...init }),
   clip: (url, folder) => request('/clip', json('POST', { url, folder })),
   noteMeta: (path, body) => request(`/notes/meta?${p(path)}`, json('PATCH', body)),
   moveNote: (from, to) => request('/notes/move', json('POST', { from, to })),

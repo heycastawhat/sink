@@ -31,13 +31,16 @@ const TYPES: Record<string, string> = {
 
 const pathQuery = z.object({ path: z.string().min(1).max(1024) });
 // keep_version: always keep the text being replaced as a version (restoring an old one shouldn't lose the current).
+// expected_subject: the account the client thinks it's signed in as; another tab may have switched since.
 const saveBody = z.object({
+  expected_subject: z.string().optional(),
   content: z.string(),
   base_hash: z.string().max(64).nullable(),
   keep_version: z.boolean().optional(),
   live: z.object({ guid: z.uuid(), update: z.base64().max(16 * 1024 * 1024) }).optional(),
 });
 const createBody = z.object({
+  expected_subject: z.string().optional(),
   folder: z.string().max(1024).default(""),
   // Cut to a file name's length by the vault. The Android app's conflict copies are titled with the whole old name.
   title: z.string().trim().max(1000).default(""),
@@ -90,6 +93,8 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
     return (next.publish && !was?.publish) || (next.searchable && !was?.searchable);
   };
   const app = new Hono<AuthEnv>();
+  const switched = (c: Context<AuthEnv>, expected?: string) =>
+    expected !== undefined && expected !== c.get("subject") ? c.json({ error: "The signed-in account changed" }, 412) : null;
 
   /**
    * Vault errors become their status; the 409 on a stale save carries the file as it is now. One about `note` (a path)
@@ -185,6 +190,8 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
       const q = pathQuery.safeParse(c.req.query());
       const body = saveBody.safeParse(await c.req.json().catch(() => null));
       if (!q.success || !body.success) return c.json({ error: "invalid request" }, 400);
+      const refused = switched(c, body.data.expected_subject);
+      if (refused) return refused;
       if (await publishes(c, q.data.path, body.data.content)) return c.json({ error: "not allowed with this token" }, 403);
       const { content, base_hash, keep_version, live } = body.data;
       if (live) {
@@ -217,8 +224,8 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
         .safeParse(await c.req.json().catch(() => null));
       if (!q.success || !body.success) return c.json({ error: "invalid request" }, 400);
       const { expected_subject, ...changes } = body.data;
-      if (expected_subject !== undefined && expected_subject !== c.get("subject"))
-        return c.json({ error: "The signed-in account changed" }, 412);
+      const refused = switched(c, expected_subject);
+      if (refused) return refused;
       // Publishing is sharing with everyone: not for assistants' tokens, as sharing isn't. Nor is choosing what they see.
       if (c.get("scope") !== "full" && (body.data.publish !== undefined || body.data.searchable !== undefined || body.data.private !== undefined))
         return c.json({ error: "not allowed with this token" }, 403);
@@ -230,7 +237,9 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
     run(c, async () => {
       const body = createBody.safeParse(await c.req.json().catch(() => null));
       if (!body.success) return c.json({ error: "invalid body" }, 400);
-      const { folder, title, content, client_id } = body.data;
+      const { folder, title, content, client_id, expected_subject } = body.data;
+      const refused = switched(c, expected_subject);
+      if (refused) return refused;
       if (await publishes(c, null, content)) return c.json({ error: "not allowed with this token" }, 403);
       const create = () => vault.create(folder, title, content);
       const made = await once(vault.db, client_id, create);
