@@ -201,6 +201,12 @@ s.it("a maths block in a list renders all its lines, and /math starts on a line 
   expect(await text(page)).toContain("\nend \n```math\n");
 });
 
+s.it("a mistake in a diagram shows in its block, not at the bottom of the page too", async () => {
+  const page = await phone("```mermaid\nflowchart LR\n  A --> --> B\n```\n\nend", { plugins: [{ id: "diagrams", bundled_client: true }] });
+  await page.locator(".cm-plugin-error").waitFor();
+  expect(await page.locator("body > [id*=mermaid]").count()).toBe(0);
+});
+
 s.it("a board's new canvas colour is saved, and opening one changes nothing", async () => {
   const board = '# Excalidraw Data\n\n%%\n## Drawing\n```json\n{"elements":[],"appState":{"viewBackgroundColor":"#fffce8"}}\n```\n%%\n';
   const page = await phone(board, { board: true });
