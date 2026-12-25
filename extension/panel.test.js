@@ -24,7 +24,7 @@ function element(id) {
 globalThis.document = { getElementById: element, createElement: element, addEventListener() {} };
 globalThis.addEventListener = () => {};
 globalThis.chrome = { storage: {
-  local: { async get() { return { cfg: { token: 'test', server: 'https://example.test' } }; }, async set() {}, async remove() {} },
+  local: { onChanged: { addListener() {} }, async get() { return { cfg: { token: 'test', server: 'https://example.test' } }; }, async set() {}, async remove() {} },
   session: { onChanged: { addListener() {} }, async get() { return {}; } },
 } };
 let request;
@@ -90,6 +90,7 @@ async function openPanel({ local, api, windowId = 1 }) {
     windows: { async getCurrent() { return { id: windowId }; } },
     storage: {
       local: {
+        onChanged: { addListener(fn) { on.local = fn; } },
         async get(keys) { return structuredClone(keys ? Object.fromEntries([keys].flat().map((k) => [k, local[k]])) : local); },
         async set(values) { Object.assign(local, structuredClone(values)); },
         async remove(keys) { for (const key of [keys].flat()) delete local[key]; },
@@ -370,4 +371,39 @@ test('a server address with no https:// says so instead of doing nothing', async
   element('setup').submit({ preventDefault() {} });
   expect(element('setup-error').hidden).toBe(false);
   expect(element('setup-error').textContent).toContain('https://');
+});
+
+test("text another window couldn't save is offered on signing out, not thrown away", async () => {
+  const local = { ...signedIn(), last: 'Trip.md' };
+  const server = fakeServer('socks');
+  await openPanel({ local, api: server.api });
+  // The other window closed on a note that had changed elsewhere, so the background worker had to leave its text.
+  local['draft-other'] = { path: 'Trip.md', hash: '#old', saved: 'old', text: 'socks, hat', server: 'https://example.test' };
+  element('draft').value = '';
+  element('recovery').hidden = true;
+  await element('sign-out').click();
+  await Bun.sleep(5);
+  expect(local.cfg.token).toBe('');
+  expect(element('draft').value).toBe('socks, hat');
+  expect(element('recovery').hidden).toBe(false);
+});
+
+test("text in a window left on the last account isn't sent to the one signed in since", async () => {
+  const { sendDrafts } = await import('./src/save.js');
+  const local = { ...signedIn(), last: 'Trip.md' };
+  const server = fakeServer('socks');
+  const on = await openPanel({ local, api: server.api });
+  editor.edit("the first account's idea");
+  for (const token of ['', 'second']) {
+    const was = local.cfg;
+    local.cfg = { ...was, token };
+    on.local?.({ cfg: { oldValue: was, newValue: local.cfg } });
+    await Bun.sleep(5);
+  }
+  on.pagehide();
+  await sendDrafts();
+  expect(server.text).toBe('socks');
+  expect(server.posted).toEqual([]);
+  expect(element('draft').value).toBe("the first account's idea");
+  expect(local.cfg.token).toBe('second');
 });

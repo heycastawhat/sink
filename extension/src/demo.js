@@ -94,8 +94,13 @@ function article(html, url) {
   return { title, markdown };
 }
 
-/** The API calls the panel makes, answered from the demo vault: same paths, bodies and errors as the server. */
-export async function demoApi(path, { method = 'GET', body } = {}) {
+/**
+ * The API calls the panel makes, answered from the demo vault: same paths, bodies and errors as the server. One at a
+ * time, in every window, as each reads the whole vault and writes it back.
+ */
+export const demoApi = (path, opts) => navigator.locks.request('demo', () => answer(path, opts));
+
+async function answer(path, { method = 'GET', body } = {}) {
   const vault = await load();
   const url = new URL(path, 'https://demo.invalid/');
   const route = `${method} ${url.pathname}`;

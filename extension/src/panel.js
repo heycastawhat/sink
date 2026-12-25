@@ -105,8 +105,9 @@ async function signOut(expired = false) {
   const kept = await drafts(draftOf());
   // Another window may have signed in again since: what's stored is that account's now.
   const ours = !expired || (await chrome.storage.local.get('cfg')).cfg?.token === cfg.token;
-  // A revoked token can't save. Offer the drafts for manual recovery without sending them to the next account.
-  const lost = !expired ? [] : [...(ours ? kept.map(([, d]) => d.text) : []), ...(editor && editor.getText() !== note.saved ? [editor.getText()] : [])];
+  // A revoked token can't save, and a draft still here couldn't be. Offer them for manual recovery without sending them
+  // to the next account.
+  const lost = [...(ours ? kept.map(([, d]) => d.text) : []), ...(expired && editor && editor.getText() !== note.saved ? [editor.getText()] : [])];
   if (lost.length) {
     $('draft').value = lost.join('\n\n');
     $('recovery').hidden = false;
@@ -583,6 +584,8 @@ $('todo-form').addEventListener('submit', async (e) => {
 });
 
 chrome.storage.session.onChanged.addListener((changes) => changes.job?.newValue && runJob(changes.job.newValue));
+// Signed out in another window, perhaps to sign in as someone else: what's typed here isn't that account's.
+chrome.storage.local.onChanged.addListener(({ cfg: c }) => c && cfg.token && c.newValue?.token !== cfg.token && signOut(true));
 // Closing the panel mid-edit: save what's there.
 addEventListener('pagehide', () => {
   const text = editor?.getText();

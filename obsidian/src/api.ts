@@ -1,3 +1,5 @@
+import { vaultPath } from "./paths";
+
 /** Sink's HTTP API as the plugin uses it. `Http` is `requestUrl` in Obsidian (no CORS on mobile) and a test server in tests. */
 export type Http = (req: {
   url: string;
@@ -38,21 +40,49 @@ export class SinkApi {
     private base: string,
     private token: string,
     private http: Http,
+    /** The server's own name for each file and folder, by the name Obsidian has for it. */
+    private names = new Map<string, string>(),
+    /** requestUrl waits forever, and one sync runs at a time. Long, so a big vault's scan isn't given up on. */
+    private timeoutMs = 5 * 60_000,
   ) {}
+
+  /** Takes the names in a listing. Where two are one to Obsidian, the one spelled its way is the file it means. */
+  learn(paths: string[]) {
+    this.names.clear();
+    for (const path of paths) {
+      for (let end = path.length; end > 0; end = path.lastIndexOf("/", end - 1)) {
+        const name = path.slice(0, end);
+        const here = vaultPath(name);
+        if (name === here || !this.names.has(here)) this.names.set(here, name);
+      }
+    }
+  }
+
+  /** The server's path for one of Obsidian's. A new file goes in the folder that's there. */
+  real(path: string): string {
+    const slash = path.lastIndexOf("/");
+    return this.names.get(path) ?? (slash < 0 ? path : `${this.real(path.slice(0, slash))}${path.slice(slash)}`);
+  }
 
   private async call(method: string, path: string, init: { query?: Record<string, string>; json?: unknown; body?: ArrayBuffer } = {}) {
     const query = init.query ? "?" + new URLSearchParams(init.query) : "";
     let res;
+    let timer: ReturnType<typeof setTimeout>;
     try {
-      res = await this.http({
+      const request = this.http({
         url: `${this.base}/api${path}${query}`,
         method,
         headers: this.token ? { authorization: `Bearer ${this.token}` } : {},
         contentType: init.json !== undefined ? "application/json" : init.body ? "application/octet-stream" : undefined,
         body: init.json !== undefined ? JSON.stringify(init.json) : init.body,
       });
+      // A big file on a slow connection is still on its way long after a note would be.
+      const wait = path === "/notes/attachment" ? this.timeoutMs * 6 : this.timeoutMs;
+      res = await Promise.race([request, new Promise<never>((_, reject) => (timer = setTimeout(reject, wait)))]);
     } catch {
       throw new OfflineError("can't reach the server");
+    } finally {
+      clearTimeout(timer!);
     }
     if (res.status === 401 && this.token) throw new AuthError("signed out");
     if (res.status >= 502) throw new OfflineError(`server unavailable (${res.status})`);
@@ -88,44 +118,44 @@ export class SinkApi {
   }
 
   getNote(path: string) {
-    return this.json<NoteFile>("GET", "/notes/file", { query: { path } });
+    return this.json<NoteFile>("GET", "/notes/file", { query: { path: this.real(path) } });
   }
 
   putNote(path: string, content: string, base: string | null, keepVersion = false) {
-    return this.json<FileMeta>("PUT", "/notes/file", { query: { path }, json: { content, base_hash: base, ...(keepVersion && { keep_version: true }) } });
+    return this.json<FileMeta>("PUT", "/notes/file", { query: { path: this.real(path) }, json: { content, base_hash: base, ...(keepVersion && { keep_version: true }) } });
   }
 
   async getFile(path: string): Promise<ArrayBuffer> {
-    return (await this.call("GET", "/notes/attachment", { query: { path } })).arrayBuffer;
+    return (await this.call("GET", "/notes/attachment", { query: { path: this.real(path) } })).arrayBuffer;
   }
 
   putFile(path: string, bytes: ArrayBuffer, base: string | null) {
-    return this.json<FileMeta>("PUT", "/notes/attachment", { query: { path, ...(base && { base_hash: base }) }, body: bytes });
+    return this.json<FileMeta>("PUT", "/notes/attachment", { query: { path: this.real(path), ...(base && { base_hash: base }) }, body: bytes });
   }
 
   async move(from: string, to: string) {
-    await this.call("POST", "/notes/move", { json: { from, to } });
+    await this.call("POST", "/notes/move", { json: { from: this.real(from), to: this.real(to) } });
   }
 
   /** To Sink's trash. Already gone is fine. */
   async trash(path: string, base: string) {
     try {
-      await this.call("DELETE", "/notes/file", { query: { path, base_hash: base } });
+      await this.call("DELETE", "/notes/file", { query: { path: this.real(path), base_hash: base } });
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 404)) throw err;
     }
   }
 
   async versions(path: string): Promise<Version[]> {
-    return (await this.json<{ items: Version[] }>("GET", "/notes/versions", { query: { path } })).items;
+    return (await this.json<{ items: Version[] }>("GET", "/notes/versions", { query: { path: this.real(path) } })).items;
   }
 
   async version(path: string, id: number): Promise<{ id: number; at: number; content: string }> {
-    return this.json("GET", `/notes/versions/${id}`, { query: { path } });
+    return this.json("GET", `/notes/versions/${id}`, { query: { path: this.real(path) } });
   }
 
   async share(path: string): Promise<string> {
-    return (await this.json<{ id: string }>("POST", "/notes/share", { json: { path } })).id;
+    return (await this.json<{ id: string }>("POST", "/notes/share", { json: { path: this.real(path) } })).id;
   }
 
   async logout() {

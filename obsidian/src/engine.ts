@@ -1,6 +1,6 @@
 import { ApiError, AuthError, Conflict, OfflineError, type SinkApi } from "./api";
 import { sha256, type Bytes } from "./hash";
-import { conflictPath, isConflictCopy, isNote, syncable } from "./paths";
+import { conflictPath, isConflictCopy, isNote, syncable, vaultPath } from "./paths";
 import { massDeletes, plan, type Hashes } from "./plan";
 
 export type LocalFile = { path: string; mtime: number; size: number };
@@ -116,7 +116,16 @@ export class SyncEngine {
   private async remote(): Promise<Map<string, string>> {
     const [notes, files] = await Promise.all([this.api.notes(), this.api.files()]);
     // A name the server lists but won't serve (put there by another sync tool) would fail on every pull.
-    return new Map([...notes, ...files].filter((f) => syncable(f.path)).map((f) => [f.path, f.hash]));
+    const listed = [...notes, ...files].filter((f) => syncable(f.path));
+    this.api.learn(listed.map((f) => f.path));
+    const out = new Map<string, string>();
+    for (const { path, hash } of listed) {
+      const here = vaultPath(path);
+      if (this.api.real(here) === path) out.set(here, hash);
+      else if (!this.result.errors.some((e) => e.path === path))
+        this.result.errors.push({ path, message: "another file on Sink has the same name to Obsidian; rename one of them there" });
+    }
+    return out;
   }
 
   private async hashes(files: LocalFile[]): Promise<Map<string, string>> {

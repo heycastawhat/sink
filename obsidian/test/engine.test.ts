@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { OfflineError } from "../src/api";
-import { trackFolderRename, trackRename } from "../src/engine";
-import { bridge, device, server, type Server } from "./helpers";
+import { OfflineError, SinkApi } from "../src/api";
+import { emptyState, SyncEngine, trackFolderRename, trackRename } from "../src/engine";
+import { bridge, device, DirLocal, server, type Server } from "./helpers";
 
 let s: Server;
 beforeEach(() => {
@@ -454,4 +454,16 @@ test("an edit made just after a pull writes the file still reaches the server", 
   await d.sync({ scan: true });
   await d.sync({ scan: true });
   expect(s.read("Live.md")).toBe("from the server, typed on");
+});
+
+test("a server that takes a request and never answers counts as offline, and the next sync works", async () => {
+  let hung: string | null = "/api/notes?brief=true";
+  const http = bridge(s, (req) => (hung && req.url.endsWith(hung) ? new Promise<void>(() => {}) : undefined));
+  const local = new DirLocal();
+  const state = emptyState();
+  const sync = (timeoutMs?: number) => new SyncEngine(local, new SinkApi("https://sink.test", s.token, http, undefined, timeoutMs), state).sync();
+  local.edit("a.md", "a");
+  expect((await sync(20)).offline).toBe(true);
+  hung = null;
+  expect(await sync()).toMatchObject({ offline: false, pushed: 1 });
 });
