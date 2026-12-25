@@ -770,9 +770,12 @@ async function moveFolderTo(folder, to) {
   if (to === folder) return;
   try {
     const { path } = await api.moveNote(folder, to);
-    for (const notePath of [...recentRevisions.keys()]) {
-      if (notePath.startsWith(folder + '/')) repathRevision(notePath, path + notePath.slice(folder.length));
-    }
+    const move = (paths, to) => {
+      for (const p of paths) if (p.startsWith(folder + '/')) to(p, path + p.slice(folder.length));
+    };
+    move([...recentRevisions.keys()], repathRevision);
+    move(ownEntries(localStorage, draftPrefix, draftOwner).map(([p]) => p), moveUnsaved);
+    move(Object.keys(opened.read()), (from, to) => opened.rename(from, to));
     await loadNotes();
     if (state.folder === folder || state.folder.startsWith(folder + '/')) navigate(folderHash(path + state.folder.slice(folder.length)));
     return path;

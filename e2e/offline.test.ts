@@ -304,3 +304,27 @@ s.it("a note taken after the session ended is kept for signing in again", async 
   await page.reload();
   await eventually(() => expect(s.sink.read("Expired/Call the bank.md")).toBe("# Call the bank\n"));
 });
+
+s.it("renaming a folder takes its notes' unsent edits and Recent times along", async () => {
+  await s.sink.note("Old name/Note.md", "# N\n\nStart");
+  // Without Web Locks (plain http) a closed note's draft waits for the note to be opened.
+  const p = await profile(() => {
+    Object.defineProperty(navigator, "locks", { value: undefined });
+  });
+  const page = await p.open("#/n/Old name/Note.md");
+  await page.locator(editor).click();
+  await Bun.sleep(800);
+  await p.cut();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" EDIT");
+  await page.evaluate(() => void (location.hash = "#/notes/Old%20name"));
+  await page.locator("#note-screen").waitFor({ state: "hidden" });
+  await p.restore(page);
+  await page.locator('[data-folder-act="rename"]').click();
+  await page.locator("dialog input").fill("New name");
+  await page.keyboard.press("Enter");
+  await eventually(async () => expect(await page.evaluate(() => location.hash)).toBe("#/notes/New%20name"));
+  expect(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem("sink:opened")!)))).toEqual(["New name/Note.md"]);
+  await page.locator('.note-card[data-path="New name/Note.md"]').click();
+  await eventually(() => expect(s.sink.read("New name/Note.md")).toBe("# N\n\nStart EDIT"));
+});
