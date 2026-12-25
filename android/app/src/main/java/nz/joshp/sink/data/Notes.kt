@@ -559,7 +559,10 @@ class NoteStore internal constructor(private val filesDir: File) {
     internal fun switchTo(account: String): NoteStore {
         val current = account()
         if (current == account) return this
-        val mine = setAside(account)
+        // From before servers had ids, the subject is all that was recorded: it's this server's then.
+        val subject = account.substringAfter('\n')
+        val mine = setAside(account).takeIf { it.exists() || current == subject } ?: setAside(subject)
+        if (current == subject && !mine.exists()) return this.also { it.setAccount(account) }
         if (current != null || mine.exists()) {
             move(dir, setAside(current ?: "unknown-${UUID.randomUUID()}"))
             if (mine.exists()) move(mine, dir)

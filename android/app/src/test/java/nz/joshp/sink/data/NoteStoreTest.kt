@@ -59,6 +59,27 @@ class NoteStoreTest {
         assertEquals(listOf("from ben"), again.switchTo("ben").allPending().map { it.key })
     }
 
+    @Test fun `the same subject on two servers is two accounts`() {
+        val home = NoteStore(files.root).switchTo("home\nann")
+        home.putPending(edit("at home"))
+        val work = home.switchTo("work\nann")
+        assertEquals(emptyList<PendingEdit>(), work.allPending())
+        work.putPending(edit("at work"))
+        assertEquals(listOf("at home"), work.switchTo("home\nann").allPending().map { it.key })
+        assertEquals(listOf("at work"), NoteStore(files.root).switchTo("work\nann").allPending().map { it.key })
+    }
+
+    @Test fun `notes recorded by subject alone go to that subject once its server has an id`() {
+        val store = NoteStore(files.root).switchTo("ann")
+        store.putPending(edit("mine"))
+        assertEquals(listOf("mine"), store.switchTo("home\nann").allPending().map { it.key })
+        assertEquals("home\nann", NoteStore(files.root).account())
+        // Another subject's stay set aside, by subject alone too.
+        val ben = NoteStore(files.newFolder()).switchTo("ben").also { it.putPending(edit("from ben")) }.switchTo("home\nann")
+        assertEquals(emptyList<PendingEdit>(), ben.allPending())
+        assertEquals(listOf("from ben"), ben.switchTo("home\nben").allPending().map { it.key })
+    }
+
     @Test fun `signing back in to the same account keeps its edits`() {
         val store = NoteStore(files.root).switchTo("ann")
         store.putPending(edit("mine"))

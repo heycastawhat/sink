@@ -121,6 +121,9 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
 
     private var searchJob: Job? = null
 
+    /** The store says whose notes these are, on which server; else it's asked once. */
+    private var accountKnown = store.account()?.contains('\n') == true
+
     /** Changes from the server's live stream, for an open note to pick up (see [listen]). */
     val changes = MutableSharedFlow<Change>(extraBufferCapacity = 32)
 
@@ -217,7 +220,11 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
                 if (api()?.token != api.token) return@launch
                 store.saveList(list)
                 runCatching { store.savePlugins(api.pluginsJson()) }
-                if (store.account() == null) runCatching { api.account()?.let { if (store.account() == null) store.setAccount(it) } }
+                if (!accountKnown) runCatching {
+                    // Not another account's: only what an older version, or server, left unsaid.
+                    api.account()?.let { if (store.account().let { was -> was == null || was == it.substringAfter('\n') }) store.setAccount(it) }
+                    accountKnown = true
+                }
                 _state.update { it.copy(notes = list.notes, files = list.files, folders = list.folders, loaded = true, offline = false, error = null) }
                 if (_state.value.query.isNotBlank()) search()
             } catch (e: ApiException) {
