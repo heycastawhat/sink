@@ -1010,10 +1010,40 @@ export class Vault {
   }
 
   /**
+   * A search that found nothing, with its half-typed words completed from the text they're in; null if there's nothing
+   * to complete. The index holds word stems, so "organiz" isn't the start of anything there: "organization" is "organ".
+   */
+  private completed(fts: string): string | null {
+    let any = false;
+    const terms = [...fts.matchAll(/"([^"]+)"\*?/g)].map(([term, word]) => {
+      // Stems only differ from the start of the word further in than this.
+      if (!term.endsWith("*") || word!.length < 4) return term;
+      const texts = this.db
+        .query<{ text: string }, [string]>(
+          `SELECT * FROM (SELECT title || ' ' || body AS text FROM notes n WHERE text LIKE ?1 AND ${this.shown} LIMIT 200)
+           UNION ALL SELECT * FROM (SELECT text FROM attachment_text WHERE text LIKE ?1 LIMIT 200)`,
+        )
+        .all(`%${word}%`);
+      const whole = new Set<string>();
+      for (const { text } of texts) for (const [w] of text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}])${word}[\\p{L}\\p{N}]*`, "giu"))) whole.add(w.toLowerCase());
+      if (!whole.size) return term;
+      any = true;
+      return `(${[...whole].slice(0, 50).map((w) => `"${w}"`).join(" OR ")})`;
+    });
+    return any ? terms.join(" AND ") : null;
+  }
+
+  /**
    * Notes whose own text matches, then notes embedding (`![[file]]`) a PDF or image whose text matches. Those name
    * the attachment, and their snippet starts with its file name so every client shows where the words were.
    */
   search(fts: string, limit: number, filters?: SearchFilters) {
+    const items = this.searchNotes(fts, limit, filters);
+    const whole = items.length ? null : this.completed(fts);
+    return whole ? this.searchNotes(whole, limit, filters) : items;
+  }
+
+  private searchNotes(fts: string, limit: number, filters?: SearchFilters) {
     // Filtering happens after the query, so with filters it isn't cut to the limit first (a vault's matches are few).
     const sqlLimit = filters ? -1 : limit;
     const keep = this.keeper(filters);
@@ -1063,6 +1093,12 @@ export class Vault {
 
   /** Documents whose text matches, with a snippet. */
   searchDocuments(fts: string, limit: number, filters?: SearchFilters) {
+    const items = this.searchDocs(fts, limit, filters);
+    const whole = items.length ? null : this.completed(fts);
+    return whole ? this.searchDocs(whole, limit, filters) : items;
+  }
+
+  private searchDocs(fts: string, limit: number, filters?: SearchFilters) {
     // Attachments and PDFs outside the requested folder can outrank every visible document.
     const rows = this.db
       .query<{ path: string; mtime: number; snippet: string }, [string]>(

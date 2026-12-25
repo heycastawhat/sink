@@ -574,3 +574,20 @@ test("text in a picture is found from a note that embeds it by part of its path"
   await vault.create("", "Not", "![](g/s.png) ![](xs.png) ![](img)");
   expect(found("boarding").sort()).toEqual(["Name.md", "Trips/Japan/Part.md", "Trips/Japan/Up.md", "Whole.md"]);
 });
+
+test("a half-typed word finds what the whole one does", async () => {
+  await vault.create("", "Charity", "# Charity\n\nA small organization for relational poetry.");
+  await vault.create("", "Private", "---\nprivate: true\n---\norganizing committees");
+  await vault.create("", "Other", "nothing to see");
+  vault.extractor = async () => "Reorganized happiness Categorization";
+  await vault.writeFile("Files/Scan.pdf", new Uint8Array(1), null);
+  await vault.indexAttachments();
+  for (const word of ["organization", "relational"])
+    for (let n = 1; n <= word.length; n++) expect([word.slice(0, n), found(word.slice(0, n))]).toEqual([word.slice(0, n), expect.arrayContaining(["Charity.md"])]);
+  expect(found("poetry small organiz")).toEqual(["Charity.md"]);
+  expect(vault.search(toFtsQuery("organiz")!, 5).find((n) => n.path === "Charity.md")!.snippet).toContain("[organization]");
+  expect(assistantWrites.run(true, () => found("organiz"))).toEqual(["Charity.md"]);
+  expect(found("ganiz")).toEqual([]);
+  expect(found("nothing organiz")).toEqual([]);
+  for (const q of ["categorizat", "happine"]) expect(vault.searchDocuments(toFtsQuery(q)!, 5).map((d) => d.path)).toEqual(["Files/Scan.pdf"]);
+});
