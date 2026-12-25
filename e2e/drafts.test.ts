@@ -426,3 +426,26 @@ s.it("text an older version kept without saying whose it was is offered, not put
   await eventually(() => expect(s.sink.read("Legacy/Note.md")).toBe("Start old"));
   expect(await page.evaluate(() => localStorage.getItem("sink:unsaved:Legacy/Note.md"))).toBeNull();
 });
+
+s.it("one from before the note changed is offered as a copy, and kept until that's saved", async () => {
+  const key = "sink:unsaved:Legacy/Changed.md";
+  await s.sink.note("Legacy/Changed.md", "Theirs");
+  const page = await s.browser.open("#/notes");
+  await page.evaluate(([k, v]) => localStorage.setItem(k!, v!), [key, JSON.stringify({ base: "older", text: "Mine", at: 1 })]);
+  await page.route("**/api/notes", (r) => (r.request().method() === "POST" ? r.abort() : r.continue()));
+  const copies = () => s.sink.files().filter((f) => f.startsWith("Legacy/Changed (conflict"));
+  const open = async () => {
+    await page.evaluate(() => void (location.hash = "#/notes"));
+    await page.evaluate(() => void (location.hash = "#/n/Legacy/Changed.md"));
+    await page.getByText("Save as a copy", { exact: true }).click();
+  };
+  await open();
+  await page.getByText("still in this browser").waitFor();
+  expect(await page.evaluate((k) => localStorage.getItem(k), key)).not.toBeNull();
+  expect(copies()).toEqual([]);
+  await page.unroute("**/api/notes");
+  await open();
+  await eventually(() => expect(copies().map((f) => s.sink.read(f))).toEqual(["Mine"]));
+  expect(s.sink.read("Legacy/Changed.md")).toBe("Theirs");
+  await eventually(async () => expect(await page.evaluate((k) => localStorage.getItem(k), key)).toBeNull());
+});

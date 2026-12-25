@@ -1838,22 +1838,31 @@ function offerLegacyDraft(note) {
   if (draftOwner == null || rawUnsaved(note.path) != null) return;
   const raw = rawUnsaved(note.path, null);
   const draft = parseUnsaved(raw);
-  if (!draft || (draft.base !== note.hash && normalizeLineEndings(draft.text) !== note.content)) return;
+  if (!draft) return;
   const drop = () => {
-    try {
-      localStorage.removeItem(draftKey(note.path, null));
-    } catch {}
+    if (rawUnsaved(note.path, null) === raw) clearUnsaved(note.path, null);
   };
   if (normalizeLineEndings(draft.text) === note.content) return drop();
-  toast('This browser has unsaved text for this note from before an update.', {
-    action: 'Restore',
-    duration: 20_000,
-    onAction: () => {
+  const offer = (action, onAction) => toast('This browser has unsaved text for this note from before an update.', { action, duration: 20_000, onAction });
+  if (draft.base === note.hash) {
+    offer('Restore', () => {
       if (screen.path !== note.path || !screen.editor || dirty()) return;
       screen.editor.setText(draft.text);
       drop();
-    },
-  });
+    });
+  } else {
+    // The note has changed since.
+    offer('Save as a copy', async () => {
+      try {
+        const copy = await createOnce({ folder: folderOf(note.path), title: conflictTitle(note.path), content: draft.text, client_id: `conflict-${draft.at ?? draft.base}` });
+        drop();
+        toast(`Saved as “${fileName(copy.path)}”.`, { duration: 8000 });
+        loadNotes();
+      } catch {
+        toast('Couldn’t save the copy. The text is still in this browser.');
+      }
+    });
+  }
 }
 function clearLiveDraft() {
   if (screen.restoredLiveDraft !== undefined) {
