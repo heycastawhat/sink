@@ -237,3 +237,19 @@ test("a reminder time with no date to go on is refused, not dropped", () =>
     const added = await post("/todos", { path, text: "bread tomorrow", time: "17:00", natural: true, today: "2026-01-01" });
     expect(added.body).toMatchObject({ raw: "- [ ] bread 📅 2026-01-02 (@2026-01-02 17:00)", time: "17:00" });
   }));
+
+test("ticking an undated repeating todo twice from the same list ticks it once", () =>
+  todoApi(async (vault, post) => {
+    const path = "Tasks.md";
+    const raw = "- [ ] Water plants 🔁 every day";
+    const { mtime } = await vault.write(path, `${raw}\n`, null);
+    await Bun.sleep(5);
+    const tick = (seen?: number) => post("/todos/toggle", { path, line: 0, raw, done: true, mtime: seen });
+    expect((await tick(mtime)).body.next).toBe(raw);
+    const once = (await vault.read(path)).content;
+    expect((await tick(mtime)).status).toBe(409);
+    expect((await vault.read(path)).content).toBe(once);
+    // From a list loaded since, it's the new copy that's meant; an app that doesn't say is taken at its word.
+    expect((await tick((await vault.read(path)).mtime)).status).toBe(200);
+    expect((await tick()).status).toBe(200);
+  }));

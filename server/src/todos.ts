@@ -461,6 +461,8 @@ const toggleBody = z.object({
   done: z.boolean(),
   // Undoing a tick: the next copy of a recurring todo that tick added, to take back out.
   next: z.string().max(10_000).optional(),
+  // The note's mtime in the list the client saw.
+  mtime: z.number().optional(),
 });
 const editBody = z.object({
   path: z.string().min(1).max(1024),
@@ -530,7 +532,7 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
    * rewrite the note's lines, and saves. `change` returns where the line ended up. Retries once if a save lands between
    * our read and write.
    */
-  async function rewrite(path: string, line: number, raw: string, change: (lines: string[], at: number, cr: string) => number) {
+  async function rewrite(path: string, line: number, raw: string, change: (lines: string[], at: number, cr: string, mtime: number) => number) {
     for (let attempt = 0; ; attempt++) {
       const note = await vault.read(path);
       const lines = note.content.split("\n");
@@ -541,7 +543,7 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
         if (matches.length !== 1) throw new VaultError(409, "todo changed; reload");
         at = matches[0]!;
       }
-      at = change(lines, at, lines[at]!.endsWith("\r") ? "\r" : "");
+      at = change(lines, at, lines[at]!.endsWith("\r") ? "\r" : "", note.mtime);
       try {
         await vault.write(path, lines.join("\n"), note.hash);
         return { at, raw: strip(lines[at]!) };
@@ -561,13 +563,15 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
   app.post("/todos/toggle", async (c) => {
     const body = toggleBody.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid body" }, 400);
-    const { path, line, raw, done, next } = body.data;
+    const { path, line, raw, done, next, mtime } = body.data;
     if (!TASK.test(raw)) return c.json({ error: "not a todo" }, 400);
     let added: string | null = null;
     try {
-      const out = await rewrite(path, line, raw, (lines, at, cr) => {
+      const out = await rewrite(path, line, raw, (lines, at, cr, now) => {
         lines[at] = setDone(raw, done, today()) + cr;
         added = done && parseTask(raw, at, timeZone)?.status === "open" ? nextOccurrence(raw, today()) : null;
+        // With no date to move, the next copy is the same line in the same place: a tick sent twice would tick that too.
+        if (added === raw && mtime !== undefined && mtime !== now) throw new VaultError(409, "todo changed; reload");
         if (added) {
           lines.splice(at, 0, added + cr);
           return at + 1;
