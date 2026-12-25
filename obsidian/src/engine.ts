@@ -25,8 +25,11 @@ export interface Local {
 
 /** What the last sync left each path as. mtime and size are the local file's then, so an untouched file isn't read again. */
 export type Tracked = { hash: string; mtime: number; size: number };
-/** `sent`: the hash of each save on its way up, in case it lands and the answer doesn't. */
-export type SyncState = { files: Record<string, Tracked>; renames: { from: string; to: string }[]; sent: Record<string, string> };
+/**
+ * `sent`: the hash of each save on its way up, in case it lands and the answer doesn't. `held`: deletions waiting for a
+ * say-so, which other files coming or going mustn't let through.
+ */
+export type SyncState = { files: Record<string, Tracked>; renames: { from: string; to: string }[]; sent: Record<string, string>; held?: string[] };
 export const emptyState = (): SyncState => ({ files: {}, renames: [], sent: {} });
 
 export type SyncResult = {
@@ -200,11 +203,16 @@ export class SyncEngine {
 
     const synced: Hashes = new Map(Object.entries(this.state.files).map(([path, t]) => [path, t.hash]));
     const p = plan(local, remote, synced);
-    const held = massDeletes(p, synced.size);
-    if (!opts.confirmDeletes && (held.local || held.remote)) {
-      this.result.blocked = held;
-      if (held.local) p.deleteLocal = [];
-      if (held.remote) p.deleteRemote = [];
+    const many = massDeletes(p, synced.size);
+    const waiting = new Set(this.state.held);
+    const hold = (deletes: { path: string }[], all: number) => (opts.confirmDeletes ? [] : deletes.filter((d) => all || waiting.has(d.path)).map((d) => d.path));
+    const [heldHere, heldThere] = [hold(p.deleteLocal, many.local), hold(p.deleteRemote, many.remote)];
+    this.state.held = [...heldHere, ...heldThere];
+    if (this.state.held.length) {
+      this.result.blocked = { local: heldHere.length, remote: heldThere.length };
+      const held = new Set(this.state.held);
+      p.deleteLocal = p.deleteLocal.filter((d) => !held.has(d.path));
+      p.deleteRemote = p.deleteRemote.filter((d) => !held.has(d.path));
     }
     this.taken = new Set([...local.keys(), ...remote.keys()]);
 
@@ -279,17 +287,15 @@ export class SyncEngine {
 
   /**
    * Moves on the server what was renamed here. If its copy has changed since, that comes along: the plan then sees an
-   * ordinary edit there, to pull or keep beside one made here.
+   * ordinary edit there, to pull or keep beside one made here. If it can't be shown to be the same note, both stay.
    */
   private async applyRenames(local: Map<string, LocalFile>, remote: Map<string, string>): Promise<boolean> {
     let moved = false;
-    // Renamed there too, with another note at its old name since? That one isn't what was renamed here.
-    const elsewhere = new Set([...remote].filter(([path]) => !this.state.files[path] && !local.has(path)).map(([, hash]) => hash));
     while (this.state.renames.length) {
       const { from, to } = this.state.renames[0]!;
       const s = this.state.files[from];
       const there = remote.get(from);
-      if (s && there && (there === s.hash || !elsewhere.has(s.hash)) && !remote.has(to) && !this.state.files[to] && !local.has(from) && local.has(to)) {
+      if (s && there && !remote.has(to) && !this.state.files[to] && !local.has(from) && local.has(to) && (there === s.hash || (await this.wasHere(from, s.hash)))) {
         try {
           await this.api.move(from, to);
           this.state.files[to] = s;
@@ -305,6 +311,18 @@ export class SyncEngine {
       this.o.save?.();
     }
     return moved;
+  }
+
+  /** The note at `path` on the server once had this text. If not, it can be another one, put there after ours was renamed there too. */
+  private async wasHere(path: string, hash: string): Promise<boolean> {
+    if (!isNote(path)) return false;
+    try {
+      // History goes with a note that's moved or trashed.
+      for (const { id } of (await this.api.versions(path)).slice(0, 20)) if ((await sha256((await this.api.version(path, id)).content)) === hash) return true;
+    } catch (err) {
+      if (err instanceof OfflineError || err instanceof AuthError) throw err;
+    }
+    return false;
   }
 
   private async pull(path: string, before: string | null, listed: string) {

@@ -193,7 +193,7 @@ describe("syncing a vault with a real Sink server", () => {
     d.local.rename("A.md", "B.md");
     trackRename(d.state, "A.md", "B.md");
     d.local.edit("Index.md", "see [[B]]");
-    await s.edit("A.md", "v2 on the server");
+    await s.save("A.md", "v2 on the server");
     expect(await d.sync({ scan: true })).toMatchObject({ pulled: 1, conflicts: [], errors: [] });
     expect(s.paths()).toEqual(["B.md", "Index.md"]);
     expect(d.local.paths()).toEqual(["B.md", "Index.md"]);
@@ -210,7 +210,7 @@ describe("syncing a vault with a real Sink server", () => {
     d.local.rename("A.md", "B.md");
     trackRename(d.state, "A.md", "B.md");
     d.local.edit("B.md", "mine");
-    await s.edit("A.md", "theirs");
+    await s.save("A.md", "theirs");
     expect((await d.sync({ scan: true })).conflicts).toEqual(["B (conflict 2026-11-02).md"]);
     expect(s.paths()).toEqual(["B (conflict 2026-11-02).md", "B.md"]);
     expect(s.read("B.md")).toBe("theirs");
@@ -233,6 +233,34 @@ describe("syncing a vault with a real Sink server", () => {
     expect(s.read("A.md")).toBe("another note");
     expect(s.read("B.md")).toBe("v1");
     expect(s.read("C.md")).toBe("v1");
+  });
+
+  test("nor when the note renamed there has been edited since", async () => {
+    const d = device(s);
+    d.local.edit("A.md", "v1");
+    await d.sync();
+    d.local.rename("A.md", "B.md");
+    trackRename(d.state, "A.md", "B.md");
+    await s.vault.move("A.md", "C.md");
+    await s.save("C.md", "v2");
+    await s.vault.write("A.md", "another note", null);
+    await d.sync();
+    for (const side of [s, d.local]) expect(Object.fromEntries(side.paths().map((p) => [p, side.read(p)]))).toEqual({ "A.md": "another note", "B.md": "v1", "C.md": "v2" });
+  });
+
+  test("held deletions stay held when other files come, until confirmed or put back", async () => {
+    const d = device(s);
+    for (const n of [1, 2, 3, 4]) d.local.edit(`${n}.md`, `${n}`);
+    await d.sync();
+    for (const n of [1, 2, 3]) await d.local.trash(`${n}.md`);
+    await s.vault.write("New.md", "new", null);
+    expect((await d.sync()).blocked).toEqual({ local: 0, remote: 3 });
+    expect((await d.sync()).blocked).toEqual({ local: 0, remote: 3 });
+    expect(s.paths()).toHaveLength(5);
+    d.local.edit("1.md", "1");
+    expect((await d.sync()).blocked).toEqual({ local: 0, remote: 2 });
+    expect((await d.sync({ confirmDeletes: true })).blocked).toBeNull();
+    expect(s.paths()).toEqual(["1.md", "4.md", "New.md"]);
   });
 
   test("two devices renaming and editing at random never lose a line", async () => {

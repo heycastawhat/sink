@@ -43,6 +43,10 @@ export function server() {
       bump(join(vaultDir, path));
       await vault.scan();
     },
+    /** An edit made in Sink itself. */
+    async save(path: string, content: string) {
+      await vault.write(path, content, (await vault.read(path)).hash);
+    },
     async remove(path: string) {
       (await import("node:fs")).rmSync(join(vaultDir, path));
       await vault.scan();
