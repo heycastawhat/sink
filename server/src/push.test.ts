@@ -94,6 +94,18 @@ describe("reminders", () => {
     expect(sent.map((x) => x.payload.path)).toEqual(["A.md"]);
   });
 
+  test("a very long todo's reminder fits in a push message", async () => {
+    subscribe(T("2026-11-01T00:00:00Z"));
+    await s.vault.write("A.md", `- [ ] ${"電話".repeat(700)} (@2026-11-06 18:00)\n`, null);
+    const sizes: number[] = [];
+    // A real subscription's key, for a real encryption.
+    const { publicKey } = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]) as CryptoKeyPair;
+    const p256dh = Buffer.from(await crypto.subtle.exportKey("raw", publicKey)).toString("base64url");
+    await sendReminders([s.db], async (sub, payload) => (sizes.push((await encrypt(payload, { ...sub, p256dh })).length), 201), T("2026-11-06T18:00:00Z"));
+    expect(sizes).toHaveLength(1);
+    expect(sizes[0]).toBeLessThanOrEqual(4096);
+  });
+
   test("sends each reminder once, when it's due", async () => {
     subscribe(T("2026-11-01T00:00:00Z"));
     await s.vault.write("Jobs.md", "# Jobs\n\n- [ ] Call mum (@2026-11-06 18:00)\n- [ ] Pay rates 📅 2026-11-07\n- [x] Done (@2026-11-06 18:00)\n", null);

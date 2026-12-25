@@ -16,9 +16,10 @@ import { VaultError, type Vault } from "./notes";
  */
 
 export const TODO_FILE = "Todo.md";
-const TASK = /^(\s*(?:[-*+]|\d+[.)])\s+\[)(.)(\]\s+)(.*)$/;
+const TASK = /^([\s>]*(?:[-*+]|\d+[.)])\s+\[)(.)(\]\s+)(.*)$/;
 const DATE = String.raw`\d{4}-\d{2}-\d{2}`;
-const FIELD = new RegExp(String.raw`\s*(?:[📅⏳🛫✅➕❌]️?\s*${DATE}|[⏫🔼🔽🔺⏬]️?|🔁️?[^📅⏳🛫✅➕❌⏫🔼🔽🔺⏬(#]*|\(@${DATE}(?:[ T]\d{1,2}:\d{2})?\))`, "gu");
+// Whitespace is only tried from where a run of it starts (here and below): from every character of a long run is quadratic.
+const FIELD = new RegExp(String.raw`(?:(?<!\s)\s+)?(?:[📅⏳🛫✅➕❌]️?\s*${DATE}|[⏫🔼🔽🔺⏬]️?|🔁️?[^📅⏳🛫✅➕❌⏫🔼🔽🔺⏬(#]*|\(@${DATE}(?:[ T]\d{1,2}:\d{2})?\))`, "gu");
 
 export type Todo = {
   line: number;
@@ -37,12 +38,12 @@ export type Todo = {
 const PRIORITIES = ["🔺", "⏫", "🔼", "", "🔽", "⏬"];
 const dateField = (mark: string, rest: string) => new RegExp(`${mark}\\uFE0F?\\s*(${DATE})`, "u").exec(rest)?.[1] ?? null;
 
-const BLOCK_ID = /\s+\^[\w-]+[ \t]*$/;
+const BLOCK_ID = /(?<!\s)\s+\^[\w-]+[ \t]*$/;
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/;
 
 /**
- * Every task line in a note, skipping frontmatter, code (fenced, or indented four spaces outside a list) and HTML
- * comments. Lines are 0-based.
+ * Every task line in a note, in quotes and callouts (`> - [ ]`) too, skipping frontmatter, code (fenced, or indented
+ * four spaces outside a list) and HTML comments. Lines are 0-based.
  */
 export function parseTodos(content: string, timeZone: string): Todo[] {
   const lines = content.split("\n");
@@ -50,23 +51,44 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
   let fence: string | null = null;
   // Inside an `<!-- ... -->` that began on an earlier line.
   let comment = false;
-  // Where the last list item sat, so a nested item four spaces in is a child, not an indented code block; -1 outside a list.
-  let listAt = -1;
+  // How many quotes deep that fence or comment opened: the end of the quote ends it.
+  let openedAt = 0;
+  // Where the last list item sat at each depth of quote, so a nested item four spaces in is a child, not an indented
+  // code block; -1 (or nothing) outside a list.
+  const listAt: number[] = [];
+  const indentOf = (l: string) => /^[ \t]*/.exec(l)![0].replaceAll("\t", "    ").length;
   let i = 0;
   if (lines[0]?.trimEnd() === "---") {
     const end = lines.findIndex((l, n) => n > 0 && l.trimEnd() === "---");
     if (end > 0) i = end + 1;
   }
   for (; i < lines.length; i++) {
-    const line = lines[i]!.replace(/\r$/, "");
+    const full = lines[i]!.replace(/\r$/, "");
+    const quote = /^(?:[ \t]*>)*/.exec(full)![0];
+    const depth = quote.split(">").length - 1;
+    if (depth < openedAt) {
+      fence = null;
+      comment = false;
+      openedAt = 0;
+    }
+    if (!fence && !comment) {
+      listAt.length = depth + 1;
+      if (depth) {
+        if (indentOf(full) >= 4 && (listAt[0] ?? -1) < 0) continue;
+        if (!indentOf(full)) listAt[0] = -1;
+      }
+    }
+    // In a fence outside a quote, a ">" is part of the code.
+    const line: string = depth && (!fence || openedAt) ? full.slice(quote.length).replace(/^[ \t]/, "") : full;
     // A fence in a comment or indented code is literal, just as a comment in a fence is.
-    const indent = /^[ \t]*/.exec(line)![0].replaceAll("\t", "    ").length;
-    if (!fence && !comment && indent >= 4 && listAt < 0) continue;
-    const f = !comment && /^\s*(`{3,}(?![^`]*`)|~~~+)/.exec(line);
+    const indent = indentOf(line);
+    if (!fence && !comment && indent >= 4 && (listAt[depth] ?? -1) < 0) continue;
+    const f = !comment && /^\s*(`{3,}(?=[^`]*$)|~~~+)/.exec(line);
     if (f) {
       if (!fence) {
         fence = f[1]!;
-        if (!indent) listAt = -1;
+        openedAt = depth;
+        if (!indent) listAt[depth] = -1;
       }
       // Only a bare run of the same mark, at least as long, closes it: "```js" inside a fence is content.
       else if (f[1]![0] === fence[0] && f[1]!.length >= fence.length && !line.trim().slice(f[1]!.length).trim()) fence = null;
@@ -75,11 +97,12 @@ export function parseTodos(content: string, timeZone: string): Todo[] {
     if (fence) continue;
     const inComment: boolean = comment;
     for (const mark of (inComment ? line : line.replace(/(?<!`)(`+)(?!`).{0,2000}?(?<!`)\1(?!`)/g, "")).matchAll(/<!--|-->/g)) comment = mark[0] === "<!--";
+    if (!inComment) openedAt = comment ? depth : 0;
     if (inComment) continue;
     const item = LIST_ITEM.test(line);
-    if (item) listAt = indent;
-    else if (line.trim() && indent === 0) listAt = -1;
-    const todo = parseTask(line, i, timeZone);
+    if (item) listAt[depth] = indent;
+    else if (line.trim() && indent === 0) listAt[depth] = -1;
+    const todo = parseTask(full, i, timeZone);
     if (todo) out.push(todo);
   }
   return out;
@@ -181,11 +204,13 @@ const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "
 const DAY_NAMES = String.raw`(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day|nesday|sday|rsday|urday)?`;
 // Whole month names only: "buy 3 novels" isn't the 3rd of November.
 const MONTH_NAMES = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b`;
-const TAIL_TIME = new RegExp(String.raw`\s+(?:at\s+)?(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})$`, "i");
+const TAIL_TIME = new RegExp(String.raw`\s+(?:at\s+|by\s+)?(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})$`, "i");
 const TAIL_DATE = new RegExp(
   String.raw`\s+(?:on\s+|by\s+|due\s+)?(today|tonight|tomorrow|tmrw|next week|in \d+ (?:days?|weeks?|months?)|(?:next\s+)?${DAY_NAMES}|\d{4}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)?\s+${MONTH_NAMES}|${MONTH_NAMES}\s+\d{1,2}(?:st|nd|rd|th)?)$`,
   "i",
 );
+/** "every other friday" is a repeat we can't write, not a todo called "bins every other" due on Friday. */
+const EVERY_NTH = /\bevery\s+(?:other|second|third|fourth|last|\d+(?:st|nd|rd|th))$/i;
 const TAIL_EVERY = /\s+(every\s+(?:(?!\bevery\b).)+)$/i;
 
 function clock(word: string): string | null {
@@ -240,12 +265,14 @@ export function parseQuick(input: string, today: string): { text: string; due?: 
   let due: string | undefined;
   let time: string | undefined;
   let every: string | undefined;
+  let tonight = false;
+  const cut = (at: number) => text.slice(0, at).replace(/\s*,$/, "");
   for (let changed = true; changed; ) {
     changed = false;
     const t = !time && TAIL_TIME.exec(text);
     if (t && clock(t[1]!)) {
       time = clock(t[1]!)!;
-      text = text.slice(0, t.index);
+      text = cut(t.index);
       changed = true;
       continue;
     }
@@ -257,20 +284,22 @@ export function parseQuick(input: string, today: string): { text: string; due?: 
     if (e && first) {
       every = e[1]!.toLowerCase();
       due = first;
-      text = text.slice(0, e.index);
+      text = cut(e.index);
       changed = true;
       continue;
     }
     const d = !due && !every && TAIL_DATE.exec(text);
-    if (d && day(d[1]!, today)) {
+    if (d && day(d[1]!, today) && !EVERY_NTH.test(text.slice(0, d.index))) {
       due = day(d[1]!, today)!;
-      if (/^tonight$/i.test(d[1]!) && !time) time = "19:00";
-      text = text.slice(0, d.index);
+      tonight = /^tonight$/i.test(d[1]!);
+      text = cut(d.index);
       changed = true;
     }
   }
   // Nothing left but the date ("tomorrow"): keep it all as the text.
   if (!text.trim()) return { text: input.trim() };
+  // Only now: the time can come before it ("drinks 8pm tonight").
+  if (tonight) time ??= "19:00";
   // A time alone ("call at 4pm") is today's.
   if (time && !due) due = today;
   return { text: text.trim(), due, time, every };
@@ -285,11 +314,12 @@ const fromDayNumber = (n: number) => new Date(n * DAY_MS).toISOString().slice(0,
 const addDays = (d: string, n: number) => fromDayNumber(dayNumber(d) + n);
 
 /** Whether a YYYY-MM-DD is a day the calendar has: 2026-02-31 matches the pattern but would roll over to March. */
-function realDate(d: string): boolean {
+export function realDate(d: string): boolean {
   const [y, m, day] = d.split("-").map(Number) as [number, number, number];
   const t = new Date(Date.UTC(y, m - 1, day));
   return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === day;
 }
+const clockTime = z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/);
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(realDate);
 
 /** Month arithmetic the way Tasks (moment) does it: the 31st plus a month is the last day of a short month. */
@@ -436,13 +466,13 @@ const editBody = z.object({
   raw: z.string().max(10_000),
   text: z.string().trim().min(1).max(2000).optional(),
   due: isoDate.nullable().optional(),
-  time: z.string().regex(/^\d{1,2}:\d{2}$/).nullable().optional(),
+  time: clockTime.nullable().optional(),
   status: z.enum(["open", "done", "cancelled"]).optional(),
 });
 const addBody = z.object({
   text: z.string().trim().min(1).max(2000),
   due: isoDate.optional(),
-  time: z.string().regex(/^\d{1,2}:\d{2}$/).optional(),
+  time: clockTime.optional(),
   path: z.string().max(1024).optional(),
   // Read a date, time or repeat off the end of the text ("call mum tomorrow 6pm") when none is given.
   natural: z.boolean().optional(),

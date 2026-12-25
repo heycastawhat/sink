@@ -162,3 +162,35 @@ test("a line of backticks, as a share link's visitor could write, doesn't stall 
   // Only a run of the same length closes inline code, so this comment is one.
   expect(parseTodos("a `<!-- ``` b\n- [ ] hidden\n-->\n- [ ] `<!--` shown", "UTC").map((t) => t.line)).toEqual([3]);
 });
+
+test("todos in quotes and callouts count, and code and comments in them end with the quote", () => {
+  const texts = (md: string) => parseTodos(md, "UTC").map((t) => t.text);
+  expect(texts("> [!todo] Trip\n> - [ ] passport 📅 2026-12-01\n>   - [x] visa\n>> 1. [ ] deeper\n>- [ ] tight")).toEqual(["passport", "visa", "deeper", "tight"]);
+  expect(texts("> ```\n> - [ ] code\n> ```\n> - [ ] after\n\n>     - [ ] indented code\n")).toEqual(["after"]);
+  expect(texts("> ```\n> - [ ] code\n\n- [ ] the quote ended the fence")).toEqual(["the quote ended the fence"]);
+  expect(texts("> <!--\n> - [ ] hidden\n\n- [ ] the quote ended the comment")).toEqual(["the quote ended the comment"]);
+  expect(texts("```\n> - [ ] code\n> ```\n- [ ] still code\n```\n- [ ] out")).toEqual(["out"]);
+  expect(texts("- parent\n  > - [ ] quoted child\n    - [ ] child\n\nText\n\n    > - [ ] code")).toEqual(["quoted child", "child"]);
+  expect(nextOccurrence("> - [ ] Bins 🔁 every week 📅 2026-12-01", "2026-12-01")).toBe("> - [ ] Bins 🔁 every week 📅 2026-12-08");
+  expect(setDone("> - [ ] Bins", true, "2026-12-01")).toBe("> - [x] Bins ✅ 2026-12-01");
+});
+
+test("a line of spaces or backticks doesn't stall the server", () => {
+  const start = performance.now();
+  expect(parseTodos("- [ ] a" + " ".repeat(100_000) + "x", "UTC")[0]!.text).toBe("a x");
+  parseTodos("`".repeat(100_000) + "x`", "UTC");
+  expect(performance.now() - start).toBeLessThan(2000);
+});
+
+test("quick add keeps a time given before 'tonight', reads 'by 5pm', and drops the comma before a time", () => {
+  const q = (s: string) => parseQuick(s, "2026-12-23");
+  expect(q("drinks 8pm tonight")).toMatchObject({ text: "drinks", due: "2026-12-23", time: "20:00" });
+  expect(q("drinks tonight")).toMatchObject({ text: "drinks", due: "2026-12-23", time: "19:00" });
+  expect(q("submit report by 5pm")).toMatchObject({ text: "submit report", due: "2026-12-23", time: "17:00" });
+  expect(q("call mum tomorrow, 6pm")).toMatchObject({ text: "call mum", due: "2026-12-24", time: "18:00" });
+});
+
+test("quick add leaves a repeat it can't write as typed", () => {
+  expect(parseQuick("bins every other friday", "2026-12-23")).toEqual({ text: "bins every other friday" });
+  expect(parseQuick("bins every 2nd tuesday", "2026-12-23")).toEqual({ text: "bins every 2nd tuesday" });
+});
