@@ -17,6 +17,8 @@ export interface Local {
   readBytes(path: string): Promise<ArrayBuffer>;
   writeText(path: string, text: string, before: string | null): Promise<boolean>;
   writeBytes(path: string, bytes: ArrayBuffer, before: ArrayBuffer | null): Promise<boolean>;
+  /** Changes only the case of a name, its own or a folder's. Where case doesn't matter that can't be a new file and a deletion. */
+  recase(from: string, to: string): Promise<void>;
   /** To the vault's own trash, as when the user deletes it. */
   trash(path: string): Promise<void>;
 }
@@ -179,9 +181,10 @@ export class SyncEngine {
 
   private async round(opts: { confirmDeletes?: boolean }): Promise<boolean> {
     this.again = false;
-    const files = await this.local.list();
-    const stats = new Map(files.map((f) => [f.path, f]));
+    let files = await this.local.list();
     let remote = await this.remote();
+    if (await this.recase(files, remote)) files = await this.local.list();
+    const stats = new Map(files.map((f) => [f.path, f]));
     // A save that landed though its answer was lost is ours, not an edit made there. (No mtime: the file may have changed since.)
     for (const [path, hash] of Object.entries(this.state.sent)) {
       if (remote.get(path) === hash) this.state.files[path] = { hash, mtime: -1, size: -1 };
@@ -232,6 +235,31 @@ export class SyncEngine {
       ]);
     }
     return this.again;
+  }
+
+  /** Follows names whose case was changed on the server. */
+  private async recase(files: LocalFile[], remote: Map<string, string>): Promise<boolean> {
+    const gone = files.filter((f) => this.state.files[f.path] && !remote.has(f.path));
+    if (!gone.length) return false;
+    const here = new Set(files.map((f) => f.path));
+    const added = new Map([...remote.keys()].filter((p) => !here.has(p) && !this.state.files[p]).map((p) => [p.toLowerCase(), p]));
+    let changed = false;
+    for (const { path: from } of gone) {
+      const to = added.get(from.toLowerCase());
+      if (!to) continue;
+      try {
+        await this.local.recase(from, to);
+      } catch {
+        continue;
+      }
+      added.delete(from.toLowerCase());
+      this.state.files[to] = this.state.files[from]!;
+      delete this.state.files[from];
+      // The vault reports it like any rename, but this one came from the server.
+      this.state.renames = this.state.renames.filter((r) => r.from !== from || r.to !== to);
+      changed = true;
+    }
+    return changed;
   }
 
   /** A move rewrites links in other notes there. Edits waiting here go up first, or both sides would have changed those notes. */

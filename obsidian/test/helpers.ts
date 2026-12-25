@@ -146,6 +146,10 @@ export class DirLocal implements Local {
     return true;
   }
 
+  async recase(from: string, to: string) {
+    this.rename(from, to);
+  }
+
   async trash(path: string) {
     mkdirSync(dirname(join(this.dir, ".trash", path)), { recursive: true });
     renameSync(this.abs(path), join(this.dir, ".trash", path));

@@ -56,6 +56,9 @@ class App {
   on: Record<string, (f: TAbstractFile, old: string) => void> = {};
   loadLocalStorage = (key: string) => JSON.parse(localStorage.getItem(`app-${key}`) ?? "null");
   saveLocalStorage = (key: string, data: unknown) => localStorage.setItem(`app-${key}`, JSON.stringify(data));
+  /** Whether the disk is one where A.md and a.md are one file (Windows, a Mac, Android). */
+  ignoreCase = false;
+  private taken = (path: string) => [...this.files.keys()].some((p) => p === path || (this.ignoreCase && p.toLowerCase() === path.toLowerCase()));
   signIn!: (p: { code: string }) => void;
   workspace = { onLayoutReady: (fn: () => void) => fn(), getActiveFile: () => null };
   fileManager = { trashFile: async (f: TFile) => void this.files.delete(f.path) };
@@ -67,9 +70,17 @@ class App {
     getAbstractFileByPath: (path: string) => this.files.get(path) ?? null,
     read: async (f: TFile) => new TextDecoder().decode(f.data),
     readBinary: async (f: TFile) => f.data.slice().buffer,
-    createFolder: async (path: string) => void this.files.set(normalizePath(path), new TFolder(normalizePath(path))),
+    getAllLoadedFiles: () => [...this.files.values()],
+    createFolder: async (path: string) => {
+      if (this.taken(normalizePath(path))) throw new Error("Folder already exists.");
+      this.files.set(normalizePath(path), new TFolder(normalizePath(path)));
+    },
+    rename: async (f: TAbstractFile, to: string) => {
+      if (this.taken(to) && f.path.toLowerCase() !== to.toLowerCase()) throw new Error("Destination file already exists!");
+      this.renameFolder(f.path, to);
+    },
     create: async (path: string, data: string | ArrayBuffer) => {
-      if (this.files.has(normalizePath(path))) throw new Error("File already exists.");
+      if (this.taken(normalizePath(path))) throw new Error("File already exists.");
       this.put(normalizePath(path), data);
     },
     createBinary: async (path: string, data: ArrayBuffer) => this.vault.create(path, data),
@@ -312,6 +323,50 @@ test("names Obsidian spells its own way (a Mac's accents, its screenshots) sync 
   await p.syncNow();
   expect(new TextDecoder().decode((app.files.get("Caf\u00e9/M\u00fcsli.md") as TFile).data)).toBe("oats, nuts, milk");
   expect(p.statusText()).toBe("synced");
+});
+
+for (const ignoreCase of [true, false])
+  test(`names whose case changed on the server change here, ${ignoreCase ? "where case doesn't matter" : "and where it does"}`, async () => {
+    const s = server();
+    http = bridge(s);
+    await s.edit("shopping.md", "milk");
+    await s.edit("work/plan.md", "plan");
+    await s.edit("work/deep/more.md", "more");
+    const app = new App();
+    app.ignoreCase = ignoreCase;
+    const p = await start(app, settings(s));
+    app.put("work/plan.md", "plan, edited here");
+    await s.vault.move("shopping.md", "Shopping.md");
+    await s.edit("Shopping.md", "milk, eggs");
+    await s.vault.move("work", "Work");
+    await p.syncNow();
+    expect(p.statusText()).toBe("synced");
+    const notes = ["Shopping.md", "Work/deep/more.md", "Work/plan.md"];
+    expect([...app.files.keys()].filter((f) => f.endsWith(".md")).sort()).toEqual(notes);
+    expect(new TextDecoder().decode((app.files.get("Shopping.md") as TFile).data)).toBe("milk, eggs");
+    expect(s.paths()).toEqual(notes);
+    expect(s.read("Work/plan.md")).toBe("plan, edited here");
+    expect(p.data.state.renames).toEqual([]);
+    expect(s.has(".trash")).toBe(false);
+    await p.syncNow();
+    expect(p.last).toMatchObject({ pulled: 0, pushed: 0, deleted: 0, errors: [] });
+  });
+
+test("a note left behind in a folder whose case changed for the rest isn't deleted", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("work/a.md", "a");
+  await s.edit("work/b.md", "b");
+  const app = new App();
+  app.ignoreCase = true;
+  const p = await start(app, settings(s));
+  await s.vault.move("work/a.md", "Work/a.md");
+  await p.syncNow();
+  await p.syncNow();
+  expect(p.statusText()).toBe("synced");
+  expect([...app.files.keys()].sort()).toEqual(["Work", "Work/a.md", "Work/b.md"]);
+  expect(s.paths()).toEqual(["Work/a.md", "Work/b.md"]);
+  expect(s.has(".trash")).toBe(false);
 });
 
 test("a server that already has both spellings of a name keeps both", async () => {
