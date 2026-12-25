@@ -1352,8 +1352,14 @@ export class Vault {
     }
     // Links to what moved follow it, as in Obsidian. A failure here leaves a link stale, never the move undone.
     // Private notes that link here are kept up to date too, whoever moved it: the caller never sees them.
+    // Read once: a big folder has a great many notes to do this for.
+    // In JS: SQLite's lower() leaves non-ASCII letters alone, so `B/Été.md` wouldn't count as another `Été`.
+    const notes = this.db
+      .query<{ path: string }, []>("SELECT path FROM notes")
+      .all()
+      .map(({ path }) => ({ path, ref: path.replace(/\.md$/i, "").toLowerCase().normalize() }));
     for (const old of moved) {
-      await assistantWrites.exit(() => this.relink(old, isNote ? to : to + old.slice(from.length))).catch((err) =>
+      await assistantWrites.exit(() => this.relink(old, isNote ? to : to + old.slice(from.length), notes)).catch((err) =>
         console.warn(`[notes] couldn't update links to ${old}: ${(err as Error).message}`),
       );
     }
@@ -1387,30 +1393,27 @@ export class Vault {
    * links by path always; `[[Name]]` by name only when it was renamed and no other note has its old name (else
    * the link may mean that one). Headings and aliases are kept. Titles used as links are left alone.
    */
-  private async relink(from: string, to: string) {
+  private async relink(from: string, to: string, notes: { path: string; ref: string }[]) {
     const oldFull = from.replace(/\.md$/i, "").toLowerCase().normalize();
     const parts = oldFull.split("/");
     const oldName = parts.at(-1)!;
     const newFull = to.replace(/\.md$/i, "");
     const newName = newFull.split("/").pop()!;
     const renamed = newName.toLowerCase().normalize() !== oldName;
-    // In JS: SQLite's lower() leaves non-ASCII letters alone, so `B/Été.md` wouldn't count as another `Été`.
-    const others = this.db
-      .query<{ path: string }, [string]>("SELECT path FROM notes WHERE path != ?")
-      .all(to)
-      .map((r) => r.path.replace(/\.md$/i, "").toLowerCase().normalize());
-    const nameIsOurs = !others.some((o) => o.split("/").pop() === oldName);
-    // Another note already has the new name: only the path says which one is meant (as in linkMention).
-    const newRef = others.some((o) => o.split("/").pop() === newName.toLowerCase().normalize()) ? newFull : newName;
     const refs = parts.map((_, i) => parts.slice(i).join("/"));
     const srcs = this.db
       .query<{ src: string }, string[]>(`SELECT DISTINCT src FROM links WHERE target IN (${refs.map(() => "?").join(", ")})`)
       .all(...refs)
       .map((r) => r.src);
+    if (!srcs.length) return;
+    const others = notes.filter((n) => n.path !== to).map((n) => n.ref);
+    const byName = renamed && !others.some((o) => o.split("/").pop() === oldName);
+    // Another note already has the new name: only the path says which one is meant (as in linkMention).
+    const newRef = byName && others.some((o) => o.split("/").pop() === newName.toLowerCase().normalize()) ? newFull : newName;
     for (const src of srcs) {
       try {
         const note = await this.read(src);
-        const next = rewriteLinks(note.content, { oldFull, oldName, newFull, newName: newRef, byName: renamed && nameIsOurs, others });
+        const next = rewriteLinks(note.content, { oldFull, oldName, newFull, newName: newRef, byName, others });
         if (next !== note.content) await this.write(src, next, note.hash);
       } catch (err) {
         console.warn(`[notes] couldn't update links to ${from} in ${src}: ${(err as Error).message}`);
