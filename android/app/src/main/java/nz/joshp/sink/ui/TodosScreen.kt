@@ -394,6 +394,7 @@ private fun TodoRow(t: Todo, today: String, actions: TodoActions, modifier: Modi
                     ticked = it
                     actions.toggle(t, it)
                 },
+                modifier = Modifier.semantics { contentDescription = t.text.ifEmpty { "Empty task" } },
             )
             Column(Modifier.weight(1f).padding(top = 12.dp).then(if (done) Modifier else Modifier.clickable { actions.onEdit(t) })) {
                 StrikeText(t.text.ifEmpty { "(empty)" }, ticked, MaterialTheme.typography.bodyLarge)
