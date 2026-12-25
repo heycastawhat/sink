@@ -441,3 +441,28 @@ s.it("a crashed tab's unsent edit survives the note being saved where it's still
     expect(texts("Crash")).toEqual(["# N\n\nStart from A", "# N\n\nStart from B"]);
   });
 });
+
+s.it("another tab sending a new note's older text doesn't write over what its own tab just saved", async () => {
+  const p = await profile();
+  const a = await p.open("#/new?folder=Race");
+  await a.locator(editor).waitFor();
+  const b = await p.open("#/settings");
+  await b.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await p.cut();
+  await a.keyboard.type("# Race");
+  await eventually(async () => expect(await stored(a, "# Race")).toBe(true));
+  await a.keyboard.type(" and the rest");
+  // The reply to the tab's own save is slow, so its older queued text is still there.
+  await a.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const response = await route.fetch();
+    await Bun.sleep(3000);
+    await route.fulfill({ response });
+  });
+  await p.restore();
+  await eventually(() => expect(texts("Race")).toEqual(["# Race and the rest"]), 20_000);
+  await b.evaluate(() => void window.dispatchEvent(new Event("online")));
+  await Bun.sleep(5000);
+  expect(texts("Race")).toEqual(["# Race and the rest"]);
+  expect(await a.locator(editor).innerText()).toContain("and the rest");
+}, 60_000);

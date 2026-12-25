@@ -1744,9 +1744,16 @@ async function sendTodo(owner, item) {
   return true;
 }
 
-async function sendNewNote(owner, item) {
-  // Open here, or about to be: the editor saves it.
-  if ((screen.editor && !screen.path && screen.draftId === item.id) || location.hash.includes(item.id)) return false;
+async function sendNewNote(owner, { id }) {
+  // Open here, or about to be: the editor saves it. So does another tab's, which holds its lock.
+  if ((screen.editor && !screen.path && screen.draftId === id) || location.hash.includes(id)) return false;
+  if (!navigator.locks) return postNewNote(owner, id);
+  return navigator.locks.request(noteLock(id), { ifAvailable: true }, (lock) => !!lock && postNewNote(owner, id));
+}
+
+async function postNewNote(owner, id) {
+  const item = waiting(owner).find((it) => it.id === id);
+  if (!item) return false;
   const made = await api.createNote({ folder: item.folder, title: item.title ?? draftTitle(item.text), content: item.text, client_id: item.id });
   // An earlier try had got through: `content` is what it saved.
   if (made.content != null && normalizeLineEndings(made.content) !== item.text) await api.saveNote(made.path, item.text, made.hash);
@@ -2192,11 +2199,14 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
     return path && openNote(path.split('/').map(decodeURIComponent).join('/'));
   }
   if (validDraftId(id)) {
+    await holdNote(id);
+    if (seq !== openSeq) return;
     const draft = readNewDraft(id) ?? waiting(draftOwner).find((item) => item.id === id);
     if (draft) ({ folder, text } = draft);
     // Sent since: a new note under its id would be taken for more of that one.
     else id = newId();
   } else id = newId();
+  holdNote(id);
   // Clean shared text out of the address once it's in the draft.
   history.replaceState(history.state, '', draftHash(folder, id));
   Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true, stashed: null });
