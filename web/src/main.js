@@ -672,6 +672,8 @@ async function renderSettings() {
   renderPeople();
   renderPublic();
   renderSync();
+  showImport('keep');
+  showImport('notion');
   pushSubscription().then((push) => {
     if (!push) return;
     $('reminders-row').hidden = false;
@@ -943,28 +945,38 @@ async function syncReminders() {
   localStorage.setItem(PUSH_ACCOUNT, me.subject);
 }
 
+// What each import last said. Leaving Settings and coming back redraws the page while one is still running.
+const imports = {};
+function showImport(kind) {
+  const [status, now] = [$(`${kind}-status`), imports[kind]];
+  if (!status || !now) return;
+  status.hidden = false;
+  status.textContent = now.text;
+  $(`${kind}-import`).disabled = now.running;
+}
+
 /** Google Keep and Notion imports from Settings: loaded only when used. */
 async function runImport(kind, input) {
   const files = [...input.files];
   input.value = '';
   if (!files.length) return;
-  const status = $(`${kind}-status`);
-  const button = $(`${kind}-import`);
-  status.hidden = false;
-  status.textContent = 'Reading…';
-  button.disabled = true;
+  const show = (text, running = true) => {
+    imports[kind] = { text, running };
+    showImport(kind);
+  };
+  show('Reading…');
   try {
     const run = kind === 'keep' ? (await import('./keep-import.js')).importKeep : (await import('./notion-import.js')).importNotion;
-    const r = await run(files, (done, total) => (status.textContent = `Importing ${done} of ${total}…`));
-    status.textContent =
+    const r = await run(files, (done, total) => show(`Importing ${done} of ${total}…`));
+    show(
       [`Imported ${r.imported} note${r.imported === 1 ? '' : 's'}`, r.skipped && `skipped ${r.skipped} already here`, r.failed && `${r.failed} failed`]
         .filter(Boolean)
-        .join(', ') + '.';
+        .join(', ') + '.',
+      false,
+    );
     notes.loadNotes();
   } catch (err) {
-    status.textContent = err.message;
-  } finally {
-    button.disabled = false;
+    show(err.message, false);
   }
 }
 

@@ -52,7 +52,8 @@ export async function readZip(file) {
     const local = view.getUint32(at + 42, true);
     const name = names.decode(buf.subarray(at + 46, at + 46 + nameLen));
     at += 46 + nameLen + extraLen + commentLen;
-    if (name.endsWith('/')) continue;
+    // Finder adds a hidden copy of each file's Mac attributes ("__MACOSX/._Page.md") when it zips a folder.
+    if (name.endsWith('/') || name.startsWith('__MACOSX/')) continue;
     entries.set(name, async () => {
       // The local header repeats the name and has its own extra field, so the data starts after both.
       const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
@@ -75,16 +76,18 @@ export function readFiles(files) {
 
 /** The file name the server gives a note with this title (server/src/notes.ts fileNameFor), without ".md". */
 export function fileNameFor(title) {
-  const name = title
+  const full = title
     .replace(/[\\/:*?"<>|#^[\]\u0000-\u001f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/^\.+/, '')
-    .slice(0, 100)
-    // Never half an emoji.
-    .replace(/[\ud800-\udbff]$/, '')
-    .trim();
-  return name || 'Untitled';
+    .replace(/^\.+/, '');
+  // Cut where the server cuts: whole characters, up to 100 of them and 200 bytes.
+  let name = '';
+  for (const ch of full) {
+    if (name.length + ch.length > 100 || new TextEncoder().encode(name + ch).length > 200) break;
+    name += ch;
+  }
+  return name.trim() || 'Untitled';
 }
 
 export const yamlString = (s) => (/^[\w .-]+$/.test(s) && !/^(true|false|null|yes|no)$/i.test(s) ? s : JSON.stringify(s));
@@ -122,7 +125,10 @@ export function keepToMarkdown(k) {
  * called as it goes. Returns how many notes were imported, skipped as already there, and failed.
  */
 export async function importKeep(files, progress = () => {}) {
-  const entries = files.length === 1 && /\.zip$/i.test(files[0].name) ? await readZip(files[0]) : readFiles(files);
+  // Takeout splits a big export into several zips.
+  const isZip = (f) => /\.zip$/i.test(f.name);
+  const entries = readFiles([...files].filter((f) => !isZip(f)));
+  for (const f of [...files].filter(isZip)) for (const [name, read] of await readZip(f)) entries.set(name, read);
   const notes = [...entries.keys()].filter((n) => /\.json$/i.test(n) && !/Labels\.txt$/i.test(n));
   // Images are found by file name, next to the JSON that mentions them.
   const byName = new Map([...entries.keys()].map((n) => [n.split('/').pop(), n]));
@@ -155,7 +161,9 @@ export async function importKeep(files, progress = () => {}) {
     try {
       let content = note.content;
       for (const a of k.attachments ?? []) {
-        const file = byName.get(String(a.filePath).split('/').pop());
+        const name = String(a.filePath).split('/').pop();
+        // Takeout calls some images "x.jpeg" in the JSON and "x.jpg" in the zip.
+        const file = byName.get(name) ?? byName.get(name.replace(/\.jpeg$/i, '.jpg'));
         if (!file) continue;
         const bytes = await entries.get(file)();
         const { embed } = await api.attach(new File([bytes], a.filePath.split('/').pop(), { type: a.mimetype || '' }));

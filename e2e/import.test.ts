@@ -56,6 +56,59 @@ s.it("importing the same Keep export twice skips a long title cut inside an emoj
   expect(await signedIn(() => importKeep(files))).toEqual({ imported: 0, skipped: 1, failed: 0 });
 });
 
+const zipOf = (files: Record<string, string>, name = "export.zip") => {
+  const zip = new ZipWriter();
+  for (const [n, text] of Object.entries(files)) zip.add(n, new TextEncoder().encode(text));
+  return new File([zip.finish()], name);
+};
+
+s.it("a Keep export split over two zips imports whole, with images Takeout names .jpeg but saves as .jpg", async () => {
+  const { importKeep } = await import("../web/src/keep-import.js");
+  const files = [
+    zipOf({ "Takeout/Keep/Photo.json": JSON.stringify({ title: "Photo", textContent: "Look", attachments: [{ filePath: "1a2b.jpeg", mimetype: "image/jpeg" }] }) }, "takeout-001.zip"),
+    zipOf({ "Takeout/Keep/1a2b.jpg": "jpg", "Takeout/Keep/Second.json": JSON.stringify({ title: "Second", textContent: "Two" }) }, "takeout-002.zip"),
+  ];
+  expect(await signedIn(() => importKeep(files))).toEqual({ imported: 2, skipped: 0, failed: 0 });
+  expect(s.sink.read("Keep/Photo.md")).toContain("![[1a2b.jpeg]]");
+  expect(s.sink.read("Keep/Second.md")).toContain("Two");
+});
+
+s.it("a Notion export zipped again by macOS brings in no hidden copies", async () => {
+  expect(
+    await notion({
+      [`Export-1a2b/Zipped ${id(7)}.md`]: "# Zipped\n",
+      [`__MACOSX/Export-1a2b/._Zipped ${id(7)}.md`]: "Mac OS X attributes",
+    }),
+  ).toEqual({ imported: 1, skipped: 0, failed: 0 });
+  expect(s.sink.files().filter((f) => f.includes("Zipped"))).toEqual(["Notion/Zipped.md"]);
+});
+
+s.it("links to a Notion page with a long name in Chinese reach it", async () => {
+  const long = "字".repeat(70);
+  await notion({ [`Index ${id(8)}.md`]: `[Long](${encodeURIComponent(`${long} ${id(9)}.md`)})\n`, [`${long} ${id(9)}.md`]: "# Long\n" });
+  const target = /\[\[([^|\]]+)\|/.exec(s.sink.read("Notion/Index.md")!)![1];
+  expect(s.sink.files()).toContain(`${target}.md`);
+});
+
+s.it("an import still shows its progress after leaving Settings and coming back", async () => {
+  const page = await s.browser.open("#/settings");
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  await page.route("**/api/notes", async (route) => {
+    if (route.request().method() === "POST") await held;
+    await route.continue();
+  });
+  await page.locator("#keep-file").setInputFiles({ name: "note.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ title: "Slow", textContent: "x" })) });
+  await eventually(async () => expect(await page.locator("#keep-status").textContent()).toContain("Importing"));
+  await page.evaluate(() => (location.hash = "#/todos"));
+  await page.locator("#todo-form").waitFor();
+  await page.evaluate(() => (location.hash = "#/settings"));
+  await eventually(async () => expect(await page.locator("#keep-status").textContent()).toContain("Importing"));
+  expect(await page.locator("#keep-import").evaluate((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+  release();
+  await eventually(async () => expect(await page.locator("#keep-status").textContent()).toBe("Imported 1 note."));
+});
+
 s.it("a public page keeps the text of links to a heading in the same note", async () => {
   await s.sink.api("/publish", { method: "PUT", json: { handle: "sam" } });
   await s.sink.note("Guide.md", "---\npublish: true\n---\n# Guide\n\nSee [[#Setup]] first.\n\n## Setup\n");
