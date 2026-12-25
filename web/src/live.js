@@ -288,7 +288,7 @@ export function liveSession(opts) {
     new Promise((resolve) => {
       const end = Date.now() + ms;
       const check = () => {
-        if (ok() || destroyed || Date.now() > end) {
+        if (ok() || destroyed || Date.now() >= end) {
           waiters.delete(check);
           resolve();
         }
