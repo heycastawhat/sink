@@ -1621,8 +1621,8 @@ describe("notes", () => {
   test("live events: a stream that comes back hears of the renames it missed", async () => {
     const token = await login();
     await send(token, "POST", "/api/notes", { folder: "Old", title: "Open", content: "# Open\n" });
-    const ready = async (headers = {}) => {
-      const reader = (await setup.app.request("/api/events", { headers: { authorization: `Bearer ${token}`, ...headers } })).body!.getReader();
+    const ready = async (headers = {}, query = "") => {
+      const reader = (await setup.app.request(`/api/events${query}`, { headers: { authorization: `Bearer ${token}`, ...headers } })).body!.getReader();
       let seen = "";
       while (!seen.includes("event: ready")) seen += new TextDecoder().decode((await reader.read()).value);
       await reader.cancel();
@@ -1633,6 +1633,7 @@ describe("notes", () => {
     const seen = await ready({ "last-event-id": last });
     expect(seen).toContain('{"type":"note.moved","path":"New/Open.md","from":"Old/Open.md"}');
     expect(await ready({ "last-event-id": /[^]*^id: (\d+)$/m.exec(seen)![1]! })).not.toContain("note.moved");
+    expect(await ready({}, `?since=${last}`)).toContain("note.moved");
     expect(await ready()).not.toContain("note.moved");
   });
 

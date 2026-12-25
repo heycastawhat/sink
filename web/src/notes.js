@@ -2389,10 +2389,12 @@ function startPolling() {
  */
 let changeTimer;
 let changes = null;
+let lastChange = '';
 /** Starts listening, once signed in (a signed-out stream is refused and the browser gives up on it). */
 export function listenForChanges(again = false) {
   if ((changes && !again) || typeof EventSource === 'undefined') return;
-  const source = (changes = new EventSource('/api/events'));
+  // The browser says where it got to when it reconnects by itself, but not in a stream opened anew.
+  const source = (changes = new EventSource(`/api/events${lastChange && `?since=${lastChange}`}`));
   const status = (state) => document.dispatchEvent(new CustomEvent('sink:sync', { detail: state }));
   source.addEventListener('error', () => {
     status('reconnecting');
@@ -2401,6 +2403,7 @@ export function listenForChanges(again = false) {
   });
   if (!again) window.addEventListener('online', retryPendingMeta);
   source.addEventListener('change', (e) => {
+    lastChange = e.lastEventId;
     let change;
     try {
       change = JSON.parse(e.data);
@@ -2433,7 +2436,8 @@ export function listenForChanges(again = false) {
   // Every connection starts with "ready". After the first, the stream dropped and came back, and whatever changed
   // in between was never sent: catch up on everything shown.
   let connected = again;
-  source.addEventListener('ready', () => {
+  source.addEventListener('ready', (e) => {
+    lastChange = e.lastEventId;
     status('online');
     retryPendingMeta();
     replayOutbox();

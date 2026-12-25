@@ -39,7 +39,7 @@ export function eventRoutes(vault: Vault, active: (tokenId: string) => boolean, 
       stream.onAbort(() => {
         open = false;
       });
-      const last = Number(c.req.header("last-event-id") || Infinity);
+      const last = Number(c.req.header("last-event-id") || c.req.query("since") || Infinity);
       for (const m of moves) if (m.id > last) send(m.e, m.id);
       await stream.writeSSE({ event: "ready", data: "{}", id: String(id) });
       try {
