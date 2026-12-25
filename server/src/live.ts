@@ -138,7 +138,8 @@ export class Room {
   private editingAs: string | null = null;
   readonly peers = new Map<string, Peer>();
   private colorIndex = 0;
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Running from the start: whoever the room was opened for may never join. */
+  private idleTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => void this.closeIfIdle(), IDLE_CLOSE_MS);
   closed = false;
 
   constructor(
@@ -188,7 +189,8 @@ export class Room {
 
   join(init: PeerInit): Peer {
     if (this.closed) throw new LiveError(503, "the note closed, try again");
-    if (this.peers.size >= MAX_PEERS) throw new LiveError(503, "too many people in this note");
+    // Visitors only: a busy share link mustn't keep the note's owner out of it.
+    if (init.view === "body" && this.peers.size >= MAX_PEERS) throw new LiveError(503, "too many people in this note");
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
     const peer: Peer = { ...init, conn: random(), color: COLORS[this.colorIndex++ % COLORS.length]!, cursor: null, budget: { start: Date.now(), count: 0 } };
@@ -293,11 +295,16 @@ export class Room {
     this.bodyStr = textOf(this.body!).toString();
     if (!isPeer(origin)) return;
     const fm = frontmatterLength(this.str);
-    const full = this.str.slice(0, fm) + this.bodyStr;
+    // A closing `---` with no newline after it would join the visitor's first line onto it.
+    const gap = fm && this.bodyStr && this.str[fm - 1] !== "\n" ? "\n" : "";
+    const full = this.str.slice(0, fm) + gap + this.bodyStr;
     const refused = full.length > MAX_NOTE_BYTES ? "note too large" : (origin.allow?.(this.str, full) ?? null);
     if (refused) return this.refuse(origin, this.body!, this.bodyStr, before, refused);
     this.editingAs = origin.principal;
-    this.doc.transact(() => this.text.applyDelta(shiftDelta(delta, fm)), BRIDGE);
+    this.doc.transact(() => {
+      if (gap) this.text.insert(fm, gap);
+      this.text.applyDelta(shiftDelta(delta, fm + gap.length));
+    }, BRIDGE);
     this.editingAs = null;
     origin.onEdit?.();
   }

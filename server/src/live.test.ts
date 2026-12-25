@@ -552,6 +552,64 @@ describe("live editing", () => {
     expect(b.text).not.toContain("late");
   });
 
+  test("a room nobody joins closes", async () => {
+    await put("Asked.md", "x\n");
+    const { id } = await share("Asked.md");
+    expect((await s.app.request(`/api/public/share/${id}/live`)).status).toBe(426);
+    expect((liveFor(s.vault).room("Asked.md") as any)?.idleTimer).not.toBeNull();
+  });
+
+  test("a share link stopped while its socket opens doesn't get in", async () => {
+    await put("Race.md", "secret plans\n");
+    const { id } = await share("Race.md");
+    const read = s.vault.read.bind(s.vault);
+    s.vault.read = async (path) => {
+      const note = await read(path);
+      s.db.query("DELETE FROM shares").run();
+      return note;
+    };
+    const kim = new Client().connect(`${s.ws}/api/public/share/${id}/live?name=Kim`);
+    clients.push(kim);
+    await until(() => kim.closed, "closed");
+    expect(kim.text).toBe("");
+  });
+
+  test("a visitor can type into a shared note that's all frontmatter, with no newline after it", async () => {
+    await put("Props.md", "---\ntags: [a]\n---");
+    const { id } = await share("Props.md");
+    const owner = await open("Props.md");
+    const kim = await openShare(id, "Kim");
+    kim.insert(0, "hi");
+    kim.insert(2, " there");
+    await until(() => owner.text.endsWith("there"), "kim's typing");
+    expect(owner.text).toBe("---\ntags: [a]\n---\nhi there");
+    expect(kim.text).toBe("hi there");
+  });
+
+  test("a visitor can move an image, or undo deleting one", async () => {
+    await put("Move.md", "![[map.png]]\ntext\n");
+    const { id } = await share("Move.md");
+    const kim = await openShare(id, "Kim");
+    kim.delete(0, 13);
+    await save(kim);
+    kim.insert(5, "![[map.png]]\n");
+    await save(kim);
+    expect(kim.messages.filter((m) => m.t === "refused")).toEqual([]);
+    expect(file("Move.md")).toBe("text\n![[map.png]]\n");
+  });
+
+  test("a share link full of readers doesn't keep the owner out", async () => {
+    await put("Popular.md", "x\n");
+    const { id } = await share("Popular.md");
+    for (let i = 0; i < 50; i++) await openShare(id);
+    const late = new Client().connect(`${s.ws}/api/public/share/${id}/live`);
+    clients.push(late);
+    expect((await late.next("refused")).status).toBe(503);
+    const owner = await open("Popular.md");
+    owner.insert(0, "y");
+    expect((await save(owner)).dirty).toBe(false);
+  });
+
   test("an editable share link's visitor can paste an image in, and only an image", async () => {
     await put("Pics.md", "text\n");
     const share = (await (await post("/api/notes/share", { path: "Pics.md", editable: true })).json()) as any;
