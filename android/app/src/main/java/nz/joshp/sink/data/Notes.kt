@@ -376,8 +376,11 @@ fun Api?.cachedAttachment(dir: File, ref: String, fetch: Api.() -> Pair<String, 
     val typeFile = File(dir, "$id.type")
     if (!file.isFile) {
         val (type, bytes) = runCatching { this?.fetch() }.getOrNull() ?: return null
-        file.writeBytes(bytes)
         typeFile.writeText(type)
+        // Whole or not there: a download cut short, or still being written for another view, would show as a broken image.
+        val part = File.createTempFile(id, ".part", dir)
+        part.writeBytes(bytes)
+        part.renameTo(file)
     }
     return file to (typeFile.takeIf { it.isFile }?.readText()?.substringBefore(';') ?: "application/octet-stream")
 }

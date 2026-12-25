@@ -7,6 +7,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import kotlin.concurrent.thread
 
 class NoteStoreTest {
     @get:Rule val files = TemporaryFolder()
@@ -78,5 +79,15 @@ class NoteStoreTest {
             assertEquals(listOf("from ann"), ann.allPending().map { it.key })
             ann.switchTo("ben")
         }
+    }
+
+    @Test fun `an image still being cached for one view isn't read half written by another`() {
+        val bytes = ByteArray(64 * 1024 * 1024)
+        val api: Api? = Api(Session("http://127.0.0.1:1", "t"))
+        val writer = thread { api.cachedAttachment(files.root, "Photo.jpg") { "image/jpeg" to bytes } }
+        val seen = mutableListOf<Pair<Long, String>>()
+        while (writer.isAlive) (null as Api?).cachedAttachment(files.root, "Photo.jpg")?.let { seen += it.first.length() to it.second }
+        writer.join()
+        assertEquals(emptyList<Pair<Long, String>>(), seen.filter { it != bytes.size.toLong() to "image/jpeg" })
     }
 }
