@@ -3496,7 +3496,6 @@ test("the calendar feed says when its zone's clocks change", () => {
   }
   expect(feed("UTC")).not.toContain("VTIMEZONE");
 });
-});
 
 describe("compression", () => {
   const fetchApp = (app: ReturnType<typeof createApp>, path: string, headers: Record<string, string> = {}) =>
