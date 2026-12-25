@@ -807,6 +807,8 @@ async function moveFolder(folder) {
 /** Folders go to the trash whole; Undo brings the whole folder back. */
 async function deleteFolder(folder) {
   const n = notesIn(folder);
+  // A note open from it (Split) goes with everything typed, or that would come back as a conflict copy.
+  await flush();
   try {
     const { trashed_to } = await api.trashNote(folder);
     navigate(folderHash(folderOf(folder)));

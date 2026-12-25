@@ -245,3 +245,19 @@ s.it("links to a heading, a board, a PDF or a note not listed yet open it, and m
   await eventually(async () => expect(await hash()).toBe("#/n/Links/Target.md"));
   expect(s.sink.files()).toEqual(before);
 });
+
+s.it("deleting a folder takes what was just typed in its open note, and Undo brings it all back", async () => {
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "split" } });
+  await s.sink.note("Bin/Note.md", "# Note\n\nStart");
+  const page = await s.browser.open("#/notes/Bin");
+  await page.locator(".note-card").click();
+  await page.locator("#note-status", { hasText: "Saved" }).waitFor();
+  await page.locator(editor).click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" and more");
+  await page.locator('[data-folder-act="delete"]').click();
+  await page.locator("m3e-snackbar", { hasText: "Moved" }).getByText("Undo").click();
+  await eventually(() => expect(s.sink.read("Bin/Note.md")).toBe("# Note\n\nStart and more"));
+  expect(s.sink.files().filter((f) => f.startsWith("Bin/"))).toEqual(["Bin/Note.md"]);
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
+});
