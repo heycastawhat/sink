@@ -413,3 +413,13 @@ test("a private note's file with a name from a Mac can't be trashed, moved or em
     await expect(vault.write("Mine.md", "![[Résumé.pdf]]", null)).rejects.toMatchObject({ status: 403 });
   });
 });
+
+test("in: and # find folders and tags with accents stored split, as a Mac names them", async () => {
+  mkdirSync(file("Été".normalize("NFD")));
+  writeFileSync(file("Été/Plage.md".normalize("NFD")), "sable #café".normalize("NFD"));
+  await vault.scan();
+  for (const q of ["in:Été sable", "#café sable", "IN:été #CAFÉ sable"]) {
+    const { text, filters } = parseSearch(q.normalize("NFC"));
+    expect(vault.search(toFtsQuery(text)!, 5, filters!)).toHaveLength(1);
+  }
+});

@@ -146,9 +146,9 @@ export function parseSearch(q: string): { text: string; filters: SearchFilters |
   const filters: SearchFilters = { folders: [], tags: [], todo: false };
   const text = q.replace(/(^|\s)(?:in:(?:"([^"]*)"|(\S+))|(is:todo)|#([\p{L}\p{N}_/-]+))(?=\s|$)/giu, (all, space: string, quoted, folder, todo, tag) => {
     if (todo) filters.todo = true;
-    else if (tag) filters.tags.push(tag.toLowerCase());
+    else if (tag) filters.tags.push(tag.toLowerCase().normalize());
     else {
-      const name = (quoted ?? folder).trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+      const name = (quoted ?? folder).trim().replace(/^\/+|\/+$/g, "").toLowerCase().normalize();
       // `in:""` names no folder: left out rather than matching nothing.
       if (name) filters.folders.push(name);
     }
@@ -215,7 +215,7 @@ export function readFrontmatter(yaml: string): {
       }
     }
   }
-  out.tags = out.tags.map((t) => t.replace(/^#/, "")).filter(Boolean);
+  out.tags = out.tags.map((t) => t.replace(/^#/, "").normalize()).filter(Boolean);
   out.aliases = out.aliases.filter(Boolean);
   return out;
 }
@@ -229,7 +229,8 @@ const CODE_OR_COMMENT = new RegExp(`(?<code>${CODE.source})|%%[\\s\\S]*?(?:%%|(?
 /** `#tags` in the text, Obsidian rules: not in code, not all digits, may nest with `/`. */
 export function inlineTags(body: string): string[] {
   // Without quote marks, so a fence in a quote or callout starts its line too.
-  const text = body.replace(/^[ \t]*(?:>[ \t]?)+/gm, "").replace(CODE, " ");
+  // Composed, or an accent stored as a mark of its own would end the tag.
+  const text = body.normalize().replace(/^[ \t]*(?:>[ \t]?)+/gm, "").replace(CODE, " ");
   const tags = [...text.matchAll(/(?:^|[\s(])#([\p{L}\p{N}_\-/]+)/gu)].map((m) => m[1]!.replace(/\/+$/, ""));
   return tags.filter((t) => t && !/^[\d/]+$/.test(t));
 }
@@ -771,7 +772,7 @@ export class Vault {
     if (!filters) return () => true;
     const open = filters.todo ? new Set(this.db.query<{ path: string }, []>("SELECT DISTINCT path FROM todos WHERE status = 'open'").all().map((t) => t.path)) : null;
     return (r) => {
-      const path = r.path.toLowerCase();
+      const path = r.path.toLowerCase().normalize();
       if (filters.folders.length && !filters.folders.some((f) => path.startsWith(f + "/"))) return false;
       if (open && !open.has(r.path)) return false;
       if (!filters.tags.length) return true;
@@ -783,7 +784,7 @@ export class Vault {
   /** Documents (PDFs) in the folders a search names; none when it asks for tags or todos, which a PDF has none of. */
   documentMatches(path: string, filters: SearchFilters): boolean {
     if (filters.tags.length || filters.todo) return false;
-    return !filters.folders.length || filters.folders.some((f) => path.toLowerCase().startsWith(f + "/"));
+    return !filters.folders.length || filters.folders.some((f) => path.toLowerCase().normalize().startsWith(f + "/"));
   }
 
   /** Every note, pinned first then newest, each with the start of its text and its first image for a card preview. */
