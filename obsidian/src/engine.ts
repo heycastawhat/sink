@@ -118,12 +118,20 @@ export class SyncEngine {
     // A name the server lists but won't serve (put there by another sync tool) would fail on every pull.
     const listed = [...notes, ...files].filter((f) => syncable(f.path));
     this.api.learn(listed.map((f) => f.path));
+    const hashes = new Map(listed.map((f) => [f.path, f.hash]));
     const out = new Map<string, string>();
     for (const { path, hash } of listed) {
       const here = vaultPath(path);
-      if (this.api.real(here) === path) out.set(here, hash);
+      const used = this.api.real(here);
+      if (used === path) out.set(here, hash);
       else if (!this.result.errors.some((e) => e.path === path))
-        this.result.errors.push({ path, message: "another file on Sink has the same name to Obsidian; rename one of them there" });
+        this.result.errors.push({
+          path,
+          message:
+            hashes.get(used) === hash
+              ? "Sink has this file twice, with the same content and names that look the same. Delete either one in Sink; the other stays."
+              : "Sink has two different files with names that look the same, and only one can be in Obsidian. Rename either one in Sink and both will be.",
+        });
     }
     return out;
   }

@@ -328,4 +328,31 @@ test("a server that already has both spellings of a name keeps both", async () =
   expect(s.read("Cafe\u0301.md")).toBe("a Mac's");
   expect(s.read("Caf\u00e9.md")).toBe("the vault's");
   expect([...app.files.keys()]).toEqual(["Caf\u00e9.md"]);
+
+  // Doing as it says settles it, whichever of the two is renamed.
+  expect(p.last.errors[0].message).toContain("Rename either one");
+  await s.vault.move("Caf\u00e9.md", "Tea.md");
+  await p.syncNow();
+  expect(p.statusText()).toBe("synced");
+  const text = (path: string) => new TextDecoder().decode((app.files.get(path) as TFile).data);
+  expect([text("Caf\u00e9.md"), text("Tea.md")]).toEqual(["a Mac's", "the vault's"]);
+  expect(s.paths()).toEqual(["Cafe\u0301.md", "Tea.md"]);
 });
+
+for (const gone of ["Cafe\u0301.md", "Caf\u00e9.md"])
+  test(`the same note under both spellings is settled by deleting ${gone.length === 8 ? "the one Obsidian uses" : "the other"}`, async () => {
+    const s = server();
+    http = bridge(s);
+    await s.edit("Cafe\u0301.md", "menu");
+    await s.edit("Caf\u00e9.md", "menu");
+    const app = new App();
+    const p = await start(app, settings(s));
+    expect(p.last.errors[0].message).toContain("Delete either one");
+    expect(s.paths()).toHaveLength(2);
+    await s.vault.trash(gone);
+    await p.syncNow();
+    expect(p.statusText()).toBe("synced");
+    expect(p.last).toMatchObject({ pulled: 0, pushed: 0, deleted: 0 });
+    expect(app.files.has("Caf\u00e9.md")).toBe(true);
+    expect(s.paths()).toHaveLength(1);
+  });
