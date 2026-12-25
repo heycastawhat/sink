@@ -1971,7 +1971,7 @@ export async function openNote(path, { line } = {}) {
         // The note changed elsewhere since: keep them as a sibling note, like a conflict.
         // If that fails too (still offline), the stash stays for next time and the note opens anyway.
         try {
-          const copy = await api.createNote({ folder: folderOf(note.path), title: conflictTitle(note.path), content: stash.text });
+          const copy = await api.createNote({ folder: folderOf(note.path), title: conflictTitle(note.path), content: stash.text, client_id: `conflict-${stash.at}` });
           clearUnsaved(note.path);
           toast(`Changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
           loadNotes();

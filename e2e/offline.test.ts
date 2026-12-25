@@ -490,3 +490,26 @@ s.it("a new note's last words are kept when its tab closes right after them", as
   await p.open("#/notes");
   await eventually(() => expect(texts("Gone")).toEqual(["# Typed and gone"]));
 });
+
+s.it("a conflict copy whose reply was lost isn't made again when the note opens next", async () => {
+  await s.sink.note("Copy/Note.md", "theirs");
+  const p = await profile();
+  const page = await p.open("#/settings");
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await page.evaluate(([k, v]) => localStorage.setItem(k!, v!), [`sink:account-unsaved:${JSON.stringify(["e2e-user", "Copy/Note.md"])}`, JSON.stringify({ base: "old", text: "mine", at: 3 })]);
+  let lose = true;
+  await p.context.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() !== "POST" || !lose) return route.fallback();
+    lose = false;
+    await route.fetch();
+    await route.abort();
+  });
+  await page.evaluate(() => void (location.hash = "#/n/Copy/Note.md"));
+  await ready(page);
+  await home(page);
+  await page.evaluate(() => void (location.hash = "#/n/Copy/Note.md"));
+  await ready(page);
+  await Bun.sleep(1500);
+  expect(lose).toBe(false);
+  expect(texts("Copy")).toEqual(["mine", "theirs"]);
+});
