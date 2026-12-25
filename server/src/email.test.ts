@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach } from "bun:test";
-import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "./db";
@@ -263,5 +263,25 @@ describe("the mailbox watcher", () => {
     // The same message again (it couldn't be moved the first time) is still filed once.
     await drain(mailbox({ 5: bare("First") }).client);
     expect(vault.list().notes.map((n) => n.path).sort()).toEqual(["Inbox/First.md", "Inbox/Other.md"]);
+  });
+
+  test("storage failing after the attachments are saved doesn't leave copies of them behind", async () => {
+    const { vault, drain } = setup();
+    const file = (name: string, text: string) => ({ name, type: "text/plain", data: Buffer.from(text) });
+    const box = mailbox({
+      1: mail({ subject: "First", messageId: "<1@x>", attachments: [file("a.txt", "one"), file("b.txt", "two")] }),
+      2: mail({ subject: "Second", messageId: "<2@x>", attachments: [file("a.txt", "three")] }),
+    });
+    const create = vault.create.bind(vault);
+    vault.create = async () => {
+      throw new VaultError(503, "notes storage unavailable");
+    };
+    for (let i = 0; i < 3; i++) await drain(box.client);
+    vault.create = create;
+    await drain(box.client);
+    expect(box.moved).toEqual({ 1: "Done", 2: "Done" });
+    expect(readdirSync(join(vault.dir, "attachments")).sort()).toEqual(["a 1.txt", "a.txt", "b.txt"]);
+    expect((await vault.read("Inbox/First.md")).content).toContain("![[a.txt]]\n![[b.txt]]");
+    expect((await vault.read("Inbox/Second.md")).content).toContain("![[a 1.txt]]");
   });
 });
