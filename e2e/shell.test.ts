@@ -93,3 +93,11 @@ s.it("a public page's long titles stay on a phone's screen", async () => {
   await page.locator("#public-list a").waitFor();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
 });
+
+s.it("opening Settings after the session ended goes to the sign-in screen", async () => {
+  const page = await s.browser.open();
+  await page.locator("#sync-status[data-state=online]").waitFor();
+  await page.context().clearCookies();
+  await page.evaluate(() => (location.hash = "#/settings"));
+  await page.locator("#login").waitFor();
+});

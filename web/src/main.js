@@ -689,6 +689,8 @@ async function renderSettings() {
       .map(([icon, label, value]) => `<div class="fact">${ic(icon)}<span class="fact-label">${label}</span><span class="fact-value">${esc(value)}</span></div>`)
       .join('');
   } catch (err) {
+    // Signed out elsewhere: on to the sign-in screen (the unhandledrejection listener).
+    if (err instanceof Unauthorized) throw err;
     $('server-info').textContent = err.message;
   }
 }
