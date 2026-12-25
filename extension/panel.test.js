@@ -102,7 +102,7 @@ async function openPanel({ local, api, windowId = 1 }) {
       },
     },
   };
-  globalThis.fetch = async (url, opts = {}) => api(`${opts.method} ${url.replace('https://example.test/api', '')}`, opts.body && JSON.parse(opts.body));
+  globalThis.fetch = async (url, opts = {}) => api(`${opts.method} ${url.replace('https://example.test/api', '')}`, opts.body && JSON.parse(opts.body), opts.signal);
   editor = null;
   await import(`./src/panel.js?${++boots}`);
   await Bun.sleep(5);
@@ -406,4 +406,79 @@ test("text in a window left on the last account isn't sent to the one signed in 
   expect(server.posted).toEqual([]);
   expect(element('draft').value).toBe("the first account's idea");
   expect(local.cfg.token).toBe('second');
+});
+
+// Requests that never answer end after `ms`, as a browser's do after the panel's own limit.
+async function hanging(ms, run) {
+  const { timeout } = AbortSignal;
+  AbortSignal.timeout = () => timeout.call(AbortSignal, ms);
+  try {
+    await run((signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))));
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
+}
+const leftBehind = () =>
+  Object.fromEntries(['one', 'two', 'three'].map((text, i) => [`draft-${i}`, { path: null, hash: null, saved: '', id: text, text, server: 'https://example.test' }]));
+
+test("a server that never answers doesn't keep the panel from opening with the text left in it", () =>
+  hanging(50, async (never) => {
+    const local = { ...signedIn(), ...leftBehind() };
+    const asked = [];
+    await openPanel({ local, api: (route, body, signal) => (asked.push(route.split(' ')[0]), never(signal)) });
+    while (!editor) await Bun.sleep(1);
+    expect(editor.getText()).toBe('one');
+    // Asked for the notes, and once that failed didn't wait on each piece of text.
+    expect(asked).toEqual(['GET', 'POST']);
+    while (!/retrying|will save/.test(element('status').textContent)) await Bun.sleep(1);
+    expect(Object.values(local).filter((d) => d?.text).map((d) => d.text)).toEqual(['two', 'three']);
+  }));
+
+test('one unanswered draft is enough to give up on the rest, and all are kept', () =>
+  hanging(10, async (never) => {
+    const { sendDrafts } = await import('./src/save.js');
+    const local = { ...signedIn(), ...leftBehind() };
+    await openPanel({ local: signedIn(), api: () => Response.json({ notes: [] }) });
+    chrome.storage.local.get = async (key) => (key ? { [key]: local[key] } : local);
+    let asked = 0;
+    globalThis.fetch = (url, opts) => (asked++, never(opts.signal));
+    await sendDrafts();
+    expect(asked).toBe(1);
+    expect(Object.keys(local).filter((k) => k.startsWith('draft'))).toHaveLength(3);
+  }));
+
+test('a note made from text left behind is the one that opens', async () => {
+  const local = { ...signedIn(), 'draft-0': leftBehind()['draft-0'] };
+  const made = [];
+  await openPanel({
+    local,
+    api: (route, body) => {
+      if (route === 'GET /notes') return Response.json({ notes: made });
+      const note = { path: 'Inbox/one.md', hash: 'h', content: 'one' };
+      if (route === 'POST /notes') made.push(note);
+      return Response.json(note);
+    },
+  });
+  expect(made).toHaveLength(1);
+  expect(editor.getText()).toBe('one');
+  expect(element('note-name').textContent).toBe('one');
+});
+
+test("an answer cut short isn't taken for a save", async () => {
+  const server = fakeServer('socks');
+  const { api } = server;
+  let cut = true;
+  await openPanel({ local: { ...signedIn(), last: 'Trip.md' }, api: (route, body) => {
+    const res = api(route, body);
+    if (!route.startsWith('PUT') || !cut) return res;
+    cut = false;
+    return new Response('{"path":"Tr');
+  } });
+  editor.edit('socks, hat');
+  await element('new').click();
+  expect(element('status').textContent).toMatch(/retrying|will save/);
+  editor.edit('socks, hat, map');
+  await element('new').click();
+  expect(server.text).toBe('socks, hat, map');
+  expect(server.posted).toEqual([]);
 });
