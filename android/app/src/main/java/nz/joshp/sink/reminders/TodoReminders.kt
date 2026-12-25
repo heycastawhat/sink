@@ -27,13 +27,14 @@ import nz.joshp.sink.ui.MainActivity
 
 private val REMINDER_DAY = Regex("""\(@(\d{4}-\d{2}-\d{2})""")
 private val DUE_DAY = Regex("""📅\uFE0F?\s*(\d{4}-\d{2}-\d{2})""")
+private val SCHEDULED_DAY = Regex("""⏳\uFE0F?\s*(\d{4}-\d{2}-\d{2})""")
 
 /**
  * The server's wall clock now, which its times are in (the phone may be in another zone): what the line says, plus the
  * time since the moment the server said that was.
  */
 internal fun serverNow(raw: String, remindAt: Long, now: Long): LocalDateTime? = runCatching {
-    val day = (REMINDER_DAY.find(raw) ?: DUE_DAY.find(raw))!!.groupValues[1]
+    val day = (REMINDER_DAY.find(raw) ?: DUE_DAY.find(raw) ?: SCHEDULED_DAY.find(raw))!!.groupValues[1]
     LocalDateTime.parse("${day}T${reminderTime(raw) ?: "09:00"}").plus(Duration.ofMillis(now - remindAt))
 }.getOrNull()
 
