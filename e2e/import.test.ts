@@ -83,6 +83,15 @@ s.it("a Notion export zipped again by macOS brings in no hidden copies", async (
   expect(s.sink.files().filter((f) => f.includes("Zipped"))).toEqual(["Notion/Zipped.md"]);
 });
 
+s.it("a Notion property that starts with a dash is still YAML", async () => {
+  await notion({
+    [`Bugs ${id(1)}.csv`]: "Name,Owner,Notes\nCrash,-,- twice\n",
+    [`Bugs ${id(1)}/Crash ${id(2)}.md`]: "# Crash\n\nOwner: -\nNotes: - twice\n\nBody\n",
+  });
+  const front = /^---\n([^]*?)\n---\n/.exec(s.sink.read("Notion/Bugs/Crash.md")!)![1];
+  expect(Bun.YAML.parse(front)).toEqual({ Owner: "-", Notes: "- twice" });
+});
+
 s.it("links to a Notion page with a long name in Chinese reach it", async () => {
   const long = "字".repeat(70);
   await notion({ [`Index ${id(8)}.md`]: `[Long](${encodeURIComponent(`${long} ${id(9)}.md`)})\n`, [`${long} ${id(9)}.md`]: "# Long\n" });
@@ -92,11 +101,14 @@ s.it("links to a Notion page with a long name in Chinese reach it", async () => 
 
 s.it("an import still shows its progress after leaving Settings and coming back", async () => {
   const page = await s.browser.open("#/settings");
-  let release!: () => void;
-  const held = new Promise<void>((r) => (release = r));
-  await page.route("**/api/notes", async (route) => {
-    if (route.request().method() === "POST") await held;
-    await route.continue();
+  // Held in the page: a request that goes by way of the service worker can miss Playwright's routes.
+  await page.evaluate(() => {
+    const real = window.fetch;
+    const held = new Promise<void>((r) => ((window as any).release = r));
+    window.fetch = (async (url: string, init?: RequestInit) => {
+      if (url === "/api/notes" && init?.method === "POST") await held;
+      return real(url, init);
+    }) as typeof fetch;
   });
   await page.locator("#keep-file").setInputFiles({ name: "note.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ title: "Slow", textContent: "x" })) });
   await eventually(async () => expect(await page.locator("#keep-status").textContent()).toContain("Importing"));
@@ -105,7 +117,7 @@ s.it("an import still shows its progress after leaving Settings and coming back"
   await page.evaluate(() => (location.hash = "#/settings"));
   await eventually(async () => expect(await page.locator("#keep-status").textContent()).toContain("Importing"));
   expect(await page.locator("#keep-import").evaluate((b) => (b as HTMLButtonElement).disabled)).toBe(true);
-  release();
+  await page.evaluate(() => (window as any).release());
   await eventually(async () => expect(await page.locator("#keep-status").textContent()).toBe("Imported 1 note."));
 });
 

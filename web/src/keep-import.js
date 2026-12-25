@@ -90,7 +90,7 @@ export function fileNameFor(title) {
   return name.trim() || 'Untitled';
 }
 
-export const yamlString = (s) => (/^[\w .-]+$/.test(s) && !/^(true|false|null|yes|no)$/i.test(s) ? s : JSON.stringify(s));
+export const yamlString = (s) => (/^(?!-( |$))[\w .-]+$/.test(s) && !/^(true|false|null|yes|no)$/i.test(s) ? s : JSON.stringify(s));
 
 /** One Keep note (Takeout's JSON) as markdown, without its images. */
 export function keepToMarkdown(k) {
