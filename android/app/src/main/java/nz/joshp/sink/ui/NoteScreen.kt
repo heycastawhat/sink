@@ -166,6 +166,7 @@ import nz.joshp.sink.data.NoteSaver
 import nz.joshp.sink.data.LiveHandoff
 import nz.joshp.sink.data.frontmatterMeta
 import nz.joshp.sink.data.LiveSocket
+import nz.joshp.sink.data.liveCloseStatus
 import nz.joshp.sink.data.LiveState
 import nz.joshp.sink.data.MetaChange
 import nz.joshp.sink.data.MetaResult
@@ -190,7 +191,6 @@ private const val SAVE_DELAY_MS = 700L
 private const val DRAFT_DELAY_MS = 3000L
 private const val POLL_MS = 30_000L
 private const val DELETED_ELSEWHERE = "Deleted elsewhere"
-private const val STILL_QUEUED = "This note has edits still on their way to the server. Try again once they're saved."
 private const val EDITOR_URL = "https://appassets.androidplatform.net/editor.html"
 
 /** The editor page's callbacks (see web/src/embed-editor.js). They arrive on a binder thread. */
@@ -420,11 +420,35 @@ fun NoteScreen(
         }
     }
 
+    /** The note is somewhere else than this screen last showed: a save found it there, or [followMove] did. */
+    fun showPath() {
+        val from = shownPath
+        val to = ed.path ?: return
+        if (from == to) return
+        live.retiredBase = live.retiredBase?.let { if (it.first == from) it.copy(first = to) else it }
+        shownPath = to
+        if (from != null) vm.renameOpened(from, to)
+    }
+
+    /** Moved elsewhere (the web, another phone): follow it, or the next save would hit the old path. */
+    suspend fun followMove(from: String, to: String) = saveLock.withLock {
+        if (store.pending(from) == null && ed.follow(from, to, store.pending(to))) {
+            showPath()
+            // Back from a dropped connection, the live session can look at the old path, and call it deleted, before
+            // this. refreshOpen picks it up again; what was typed since goes as an ordinary save.
+            if (ed.deletedLiveNote && (ed.dirty || ed.queued != null || !live.canResume)) {
+                ed.deletedLiveNote = false
+                status = if (ed.dirty) "Editing…" else "Saved"
+            }
+        }
+    }
+
     suspend fun applyConflict(result: SaveResult.Conflict) {
         readEditor()
         val theirs = result.theirs
         val copy = result.copy
         ed.adoptConflict(result)
+        if (ed.path != copy?.path) showPath()
         status = when {
             copy != null -> CONFLICT_STATUS
             ed.dirty -> "Editing…"
@@ -464,7 +488,7 @@ fun NoteScreen(
                 is QueuedSave.Conflict -> if (ed.matchesConflict(outcome)) {
                     applyConflict(outcome.result())
                 }
-                is QueuedSave.Saved -> ed.acknowledge(outcome)
+                is QueuedSave.Saved -> if (ed.acknowledge(outcome)) showPath()
                 null -> Unit
             }
         }
@@ -489,6 +513,9 @@ fun NoteScreen(
                         ed.path = result.meta.path
                         shownPath = result.meta.path
                         store.clearPending(ed.draftKey)
+                    } else if (ed.path == edit.path) {
+                        ed.movedTo(result.meta.path)
+                        showPath()
                     }
                     ed.hash = result.meta.hash
                     ed.saved = edit.text
@@ -501,7 +528,10 @@ fun NoteScreen(
                     if (ed.dirty) continue
                 }
                 is SaveResult.Acknowledged -> {
-                    if (ed.acknowledge(result.outcome)) continue
+                    if (ed.acknowledge(result.outcome)) {
+                        showPath()
+                        continue
+                    }
                 }
                 SaveResult.Offline -> {
                     ed.queued = edit
@@ -562,7 +592,7 @@ fun NoteScreen(
                 override fun opened() = send("window.sink.live.opened()")
                 override fun text(text: String) = send("window.sink.live.text(${JsonPrimitive(text)})")
                 override fun binary(bytes: ByteString) = send("window.sink.live.binary('${bytes.base64()}')")
-                override fun closed(status: Int) = send("window.sink.live.closed($status)")
+                override fun closed(status: Int, fromSink: Boolean) = send("window.sink.live.closed(${liveCloseStatus(status, fromSink, live.state.bound)})")
             })
         }
     }
@@ -581,10 +611,17 @@ fun NoteScreen(
         val p = ed.path ?: return
         fun canRefresh() = !ed.closed && !ed.liveMode && ed.loaded && ed.path == p && !ed.dirty &&
             ed.queued == null && saveJob?.isActive != true && !saveLock.isLocked && store.pending(p) == null
-        if (!canRefresh() || (ed.deletedLiveNote && !live.canResume)) return
+        if (!canRefresh()) return
         val hash = ed.hash
-        val n = runCatching { api()?.note(p) }.getOrNull() ?: return
-        if (!canRefresh() || ed.hash != hash) return
+        val got = runCatching { api()?.note(p) }
+        (got.exceptionOrNull() as? ApiException)?.movedTo?.let { to ->
+            NoteSaver.follow(store, p, to)
+            followMove(p, to)
+            if (ed.path == to) refreshOpen()
+            return
+        }
+        val n = got.getOrNull() ?: return
+        if (!canRefresh() || ed.hash != hash || (ed.deletedLiveNote && !live.canResume)) return
         if (ed.deletedLiveNote) {
             val args = buildJsonObject {
                 put("path", p)
@@ -606,6 +643,26 @@ fun NoteScreen(
         }
     }
 
+    fun readAndSave(w: WebView, then: () -> Unit, saveLatest: () -> Unit = ::saveInBackground) {
+        val previous = ed.current
+        val hash = ed.hash
+        val finish: (String) -> Unit = { latest ->
+            if (ed.hash == hash || latest != previous) ed.current = latest
+            saveLatest()
+            then()
+        }
+        val base = live.retiredBase
+        if (base != null && base.first == ed.path && base.second == hash) {
+            w.evaluateJavascript("window.sink.retiredEdit()") { raw ->
+                val retired = raw?.let { runCatching { json.decodeFromString<RetiredEdit>(it) }.getOrNull() }
+                retired?.live?.let { ed.retireLive(base.first, base.second, it) }
+                finish(retired?.text ?: ed.current)
+            }
+        } else {
+            readEditorText({ ed.current }, { script, done -> w.evaluateJavascript(script) { done(it) } }, finish)
+        }
+    }
+
     fun onLive(raw: String) {
         val s = runCatching { json.decodeFromString<LiveState>(raw) }.getOrNull() ?: return
         live.state = s
@@ -624,9 +681,13 @@ fun NoteScreen(
             }
             return
         }
-        if (s.unavailable && !s.bound) {
+        if (s.unavailable) {
             exitLive()
-            if (ed.dirty) scheduleSave()
+            val w = web
+            if (s.bound && w != null) {
+                // Refused on the way back in (signed out, say): the page has what it couldn't send, and what it's based on.
+                readAndSave(w, { if (!saveLock.isLocked) status = if (ed.dirty) "Editing…" else "Saved" })
+            } else if (ed.dirty) scheduleSave()
             return
         }
         if (s.bound) ed.deletedLiveNote = false
@@ -663,26 +724,6 @@ fun NoteScreen(
         }
     }
 
-    fun readAndSave(w: WebView, then: () -> Unit, saveLatest: () -> Unit = ::saveInBackground) {
-        val previous = ed.current
-        val hash = ed.hash
-        val finish: (String) -> Unit = { latest ->
-            if (ed.hash == hash || latest != previous) ed.current = latest
-            saveLatest()
-            then()
-        }
-        val base = live.retiredBase
-        if (base != null && base.first == ed.path && base.second == hash) {
-            w.evaluateJavascript("window.sink.retiredEdit()") { raw ->
-                val retired = raw?.let { runCatching { json.decodeFromString<RetiredEdit>(it) }.getOrNull() }
-                retired?.live?.let { ed.retireLive(base.first, base.second, it) }
-                finish(retired?.text ?: ed.current)
-            }
-        } else {
-            readEditorText({ ed.current }, { script, done -> w.evaluateJavascript(script) { done(it) } }, finish)
-        }
-    }
-
     /**
      * The page's renderer died. Left alone, the WebView takes the whole app down with it, so drop it, save the last
      * text the page sent (it can't be asked for more now) and close the note.
@@ -693,6 +734,7 @@ fun NoteScreen(
         destroyPage(w)
         if (ed.unsentLive(live.state)) ed.liveMode = false
         saveInBackground()
+        Leaving.endAll(ed)
         Toast.makeText(context, "The editor stopped, so the note was closed. Open it again to carry on.", Toast.LENGTH_LONG).show()
         if (!ed.closed) onBack()
     }
@@ -708,8 +750,9 @@ fun NoteScreen(
         ed.flushing++
         val key = ed.key
         Leaving.begin(key)
+        ed.leaving += key
         val done = {
-            Leaving.end(key)
+            if (ed.leaving.remove(key)) Leaving.end(key)
             if (--ed.flushing == 0 && ed.closed) destroyPage(w)
             then()
         }
@@ -854,9 +897,9 @@ fun NoteScreen(
             if (start.isNotBlank()) scheduleSave()
             return@LaunchedEffect
         }
-        val path = shownPath ?: path
+        var path = shownPath ?: path
         vm.markOpened(path)
-        val pending = store.pending(path)
+        var pending = store.pending(path)
         val cached = store.note(path)
         cached?.let(::applyMeta)
         api()?.let { store.pendingMeta(it, path) }?.let(::applyPendingMeta)
@@ -866,7 +909,16 @@ fun NoteScreen(
         }
         val initialHash = ed.hash
         val initialSaved = ed.saved
-        val fresh = runCatching { api()?.note(path) }
+        var fresh = runCatching { api()?.note(path) }
+        (fresh.exceptionOrNull() as? ApiException)?.movedTo?.let { to ->
+            NoteSaver.follow(store, path, to)
+            followMove(path, to)
+            if (ed.path == to) {
+                path = to
+                if (pending != null) pending = ed.queued
+                fresh = runCatching { api()?.note(to) }
+            }
+        }
         freshDone = true
         val err = fresh.exceptionOrNull()
         if (err is ApiException && err.code == 404) {
@@ -991,19 +1043,7 @@ fun NoteScreen(
     LaunchedEffect(pageReady) {
         if (!pageReady) return@LaunchedEffect
         vm.changes.collect { c ->
-            // Moved elsewhere (the web, another phone): follow it, or the next save would hit the old path.
-            if (c.type == "note.moved" && c.from != null && c.from == ed.path) saveLock.withLock {
-                if (store.pending(c.from) == null && ed.follow(c.from, c.path, store.pending(c.path))) {
-                    live.retiredBase = live.retiredBase?.let { if (it.first == c.from) it.copy(first = c.path) else it }
-                    shownPath = c.path
-                    // Back from a dropped connection, the live session can look at the old path, and call it deleted, before
-                    // this. refreshOpen picks it up again; what was typed since goes as an ordinary save.
-                    if (ed.deletedLiveNote && (ed.dirty || ed.queued != null || !live.canResume)) {
-                        ed.deletedLiveNote = false
-                        status = if (ed.dirty) "Editing…" else "Saved"
-                    }
-                }
-            }
+            if (c.type == "note.moved" && c.from != null && c.from == ed.path) followMove(c.from, c.path)
             if (c.path == ed.path || c.from == ed.path) refreshOpen()
         }
     }
@@ -1015,6 +1055,7 @@ fun NoteScreen(
                     is QueuedSave.Saved -> {
                         readEditor(flush = false)
                         val applied = ed.acknowledge(outcome)
+                        if (applied) showPath()
                         if (applied && !ed.dirty && status == "Offline, will save") status = "Saved"
                         applied
                     }
@@ -1030,8 +1071,10 @@ fun NoteScreen(
         }
     }
     LaunchedEffect(ed) {
-        NoteSaver.metaCompleted.collect { note ->
-            if (note.path != ed.path || !ed.loaded) return@collect
+        NoteSaver.metaCompleted.collect { (from, note) ->
+            if (!ed.loaded) return@collect
+            if (note.path != ed.path && from == ed.path) followMove(from, note.path)
+            if (note.path != ed.path) return@collect
             ed.pendingMeta = null
             if (ed.liveMode) {
                 applyMeta(note)
@@ -1055,36 +1098,47 @@ fun NoteScreen(
         }
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
+    /** Uploads a file for this note; [insert] has the page add its embed. Carries on if the note is left meanwhile. */
+    fun upload(read: suspend () -> Triple<String, String, ByteArray>, insert: (String) -> Unit, failed: (Throwable) -> Unit = {}) {
+        val app = context.applicationContext
+        NoteSaver.scope.launch(Dispatchers.Main.immediate) {
             status = "Uploading…"
             val result = runCatching {
-                val (name, mime, bytes) = withContext(Dispatchers.IO) { readPicked(context, uri) }
-                api()!!.attach(name, mime, bytes)
+                val (name, mime, bytes) = withContext(Dispatchers.IO) { read() }
+                val api = api()!!
+                api to api.attach(name, mime, bytes).embed
             }
-            result.onSuccess { js("window.sink.insert(${JsonPrimitive(it.embed)})") }
-                .onFailure { snackbar.showSnackbar("Upload failed: ${it.message}") }
+            if (ed.closed) {
+                result.onSuccess { (api, embed) ->
+                    // After what was typed: leaving may still be reading and saving that.
+                    Leaving.settle(ed.key)
+                    saveLock.withLock { }
+                    // Deleted before it was ever saved.
+                    if (ed.path != null || ed.loaded) runCatching { NoteSaver.addLateEmbed(app, api, ed.draftKey, ed.path, ed.folder, embed) }
+                    vm.refresh()
+                }.onFailure { Toast.makeText(app, "Upload failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                return@launch
+            }
             status = ""
+            result.onSuccess { insert(it.second) }.onFailure {
+                failed(it)
+                scope.launch { snackbar.showSnackbar("Upload failed: ${it.message}") }
+            }
         }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) upload({ readPicked(context, uri) }, { js("window.sink.insert(${JsonPrimitive(it)})") })
     }
 
     // An image pasted into the page (it can't reach the server itself; its fetches stay in the app): upload it and
     // hand the embed back for the page to put at the cursor.
     fun uploadPasted(id: Int, name: String, mime: String, base64: String) {
-        scope.launch {
-            status = "Uploading…"
-            val result = runCatching {
-                val bytes = withContext(Dispatchers.IO) { base64.decodeBase64()?.toByteArray() } ?: error("not an image")
-                api()!!.attach(name, mime, bytes)
-            }
-            result.onSuccess { js("window.sink.uploaded($id, ${JsonPrimitive(it.embed)})") }
-                .onFailure {
-                    js("window.sink.uploaded($id, null, ${JsonPrimitive(it.message ?: "it could not be uploaded")})")
-                    snackbar.showSnackbar("Upload failed: ${it.message}")
-                }
-            status = ""
-        }
+        upload(
+            { Triple(name, mime, base64.decodeBase64()?.toByteArray() ?: error("not an image")) },
+            { js("window.sink.uploaded($id, ${JsonPrimitive(it)})") },
+            { js("window.sink.uploaded($id, null, ${JsonPrimitive(it.message ?: "it could not be uploaded")})") },
+        )
     }
 
     fun linkMention(src: String, hash: String, start: Int, text: String) {
@@ -1196,7 +1250,7 @@ fun NoteScreen(
         flush {
             scope.launch {
                 save()
-                if (store.pending(p) != null) return@launch snackbar.showSnackbar(STILL_QUEUED).let { }
+                store.blocked(p)?.let { return@launch snackbar.showSnackbar(it).let { } }
                 runCatching { api()!!.moveNote(p, dest) }
                     .onSuccess {
                         store.forget(p)
@@ -1267,6 +1321,10 @@ fun NoteScreen(
                 is MetaResult.Saved -> {
                     ed.pendingMeta = null
                     val n = result.note
+                    if (ed.path == p && ed.queued == null) {
+                        ed.movedTo(n.path)
+                        showPath()
+                    }
                     if (!ed.liveMode) {
                         // Keep anything typed while the server rewrote the frontmatter.
                         readEditor()
@@ -1483,7 +1541,7 @@ fun NoteScreen(
             val from = ed.path ?: return@launch snackbar.showSnackbar("Write something first").let { }
             if (dest == from) return@launch
             // Queued under the old name, they'd come back as a conflict copy.
-            if (store.pending(from) != null) return@launch snackbar.showSnackbar(STILL_QUEUED).let { }
+            store.blocked(from)?.let { return@launch snackbar.showSnackbar(it).let { } }
             runCatching { api()!!.moveNote(from, dest) }
                 .onSuccess {
                     store.note(from)?.let { store.saveNote(it.copy(path = dest)) }
@@ -1731,10 +1789,11 @@ private fun editorWebView(context: Context, vm: NotesViewModel, bridge: Bridge, 
             }
 
             private fun attachment(ref: String): WebResourceResponse {
-                val (file, type) = kotlinx.coroutines.runBlocking { vm.api() }.cachedAttachment(cache, ref)
+                val (image, type) = kotlinx.coroutines.runBlocking { vm.api() }.cachedAttachment(cache, ref)
+                    ?.let { (file, type) -> runCatching { file.inputStream() }.getOrNull()?.to(type) }
                     ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                 // Boards fetch() images (to hand Excalidraw data URLs), which needs CORS from this "other origin".
-                return WebResourceResponse(type, null, 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), file.inputStream())
+                return WebResourceResponse(type, null, 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), image)
             }
 
             // The page never navigates; links go through the bridge.

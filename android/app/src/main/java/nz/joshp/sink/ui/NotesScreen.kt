@@ -10,6 +10,12 @@ import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.LocalIndication
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -140,6 +146,7 @@ import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.Settings
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import nz.joshp.sink.data.NoteMeta
+import nz.joshp.sink.data.RefusedEdit
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
@@ -163,11 +170,34 @@ val NOTE_HUES = mapOf(
 fun noteTint(color: String?, base: Color = MaterialTheme.colorScheme.surfaceContainerLow, amount: Float = 0.22f): Color =
     NOTE_HUES[color]?.let { lerp(base, it, amount) } ?: base
 
+/** An edit the server won't take: why, and what to do with the text, which is only on this phone. */
+@Composable
+private fun RefusedDialog(edit: RefusedEdit, onOpen: () -> Unit, onCopy: () -> String, onDiscard: () -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Couldn't save “${edit.name}”") },
+        text = { Text("The server refused it: ${edit.reason}. Your version is only on this phone. Discarding it can't be undone.") },
+        confirmButton = {
+            if (edit.path != null) TextButton(onClick = onOpen) { Text("Open") }
+            TextButton(onClick = {
+                val said = runCatching {
+                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(edit.name, onCopy()))
+                }.fold({ "Copied" }, { "Too big to copy" })
+                Toast.makeText(context, said, Toast.LENGTH_SHORT).show()
+            }) { Text("Copy") }
+        },
+        dismissButton = { TextButton(onClick = onDiscard) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: String) -> Unit, onNewTodo: () -> Unit, onSettings: () -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
     val queuedEdits by vm.queuedEdits.collectAsStateWithLifecycle()
+    val refusedEdits by vm.refusedEdits.collectAsStateWithLifecycle()
+    var showRefused by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { vm.refresh() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -361,6 +391,25 @@ fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: Stri
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }
+            }
+            refusedEdits.firstOrNull()?.let { edit ->
+                Text(
+                    "Couldn't save “${edit.name}”" + if (refusedEdits.size > 1) " and ${refusedEdits.size - 1} more" else "",
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.errorContainer)
+                        .clickable { showRefused = true }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                if (showRefused) RefusedDialog(
+                    edit,
+                    onOpen = { showRefused = false; edit.path?.let(onOpen) },
+                    onCopy = { vm.refusedText(edit) },
+                    onDiscard = { showRefused = false; vm.discardRefused(edit) },
+                    onDismiss = { showRefused = false },
+                )
             }
             if (inside) FolderCrumbs(state.folder, onOpen = vm::setFolder, modifier = Modifier.padding(start = 14.dp, end = 16.dp, bottom = 8.dp))
 

@@ -204,4 +204,16 @@ class EditingTest {
         assertTrue(queued.follow(path, "Archive/$path", moved))
         assertEquals(moved, queued.queued)
     }
+
+    @Test fun `an open note goes on where a save found it`() {
+        val moved = offlineEditor("Offline edit and more")
+        assertTrue(moved.acknowledge(QueuedSave.Saved(edit, "Work/Scratch.md", "after-sync")))
+        assertEquals("Work/Scratch.md", moved.path)
+        assertEquals("after-sync", moved.pendingEdit()?.baseHash)
+        assertEquals("Work/Scratch.md", moved.pendingEdit()?.key)
+
+        val conflicted = offlineEditor(edit.text)
+        conflicted.adoptConflict(SaveResult.Conflict(remote.copy(path = "Work/Scratch.md"), NoteMeta("Copy.md", "Copy", hash = "c"), edit.text))
+        assertEquals("Work/Scratch.md", conflicted.path)
+    }
 }

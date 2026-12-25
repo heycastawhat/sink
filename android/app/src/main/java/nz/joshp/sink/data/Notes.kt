@@ -33,6 +33,7 @@ import okhttp3.MultipartBody
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.ByteString.Companion.encodeUtf8
+import nz.joshp.sink.reminders.ReminderSync
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -259,7 +260,7 @@ suspend fun Api.noteMeta(path: String, pinned: Boolean? = null, color: String? =
         pinned?.let { put("pinned", it) }
         if (clearColor) put("color", JsonNull) else color?.let { put("color", it) }
     }
-    return call(authed(pathUrl("/api/notes/meta", path)).patch(jsonBody(body)).build()) { json.decodeFromString(it) }
+    return following(path) { p -> call(authed(pathUrl("/api/notes/meta", p)).patch(jsonBody(body)).build()) { json.decodeFromString(it) } }
 }
 
 @Serializable
@@ -368,6 +369,9 @@ fun Api.pdfThumbnailBytes(path: String): Pair<String, ByteArray>? {
     }
 }
 
+private const val STALE_ATTACHMENT_MS = 60 * 60 * 1000L
+private val refreshing: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
 /**
  * Blocking: an attachment from the on-disk cache in [dir], fetched (and kept) first if it isn't there yet. The file
  * and its content type, or null if it can't be had.
@@ -376,15 +380,27 @@ fun Api?.cachedAttachment(dir: File, ref: String, fetch: Api.() -> Pair<String, 
     val id = java.security.MessageDigest.getInstance("SHA-1").digest(ref.toByteArray()).joinToString("") { "%02x".format(it) }
     val file = File(dir, id)
     val typeFile = File(dir, "$id.type")
-    if (!file.isFile) {
-        val (type, bytes) = runCatching { this?.fetch() }.getOrNull() ?: return null
+    // The cache can be cleared, or the phone be full, at any point.
+    fun load() = runCatching {
+        val (type, bytes) = this?.fetch() ?: return@runCatching false
+        dir.mkdirs()
         typeFile.writeText(type)
         // Whole or not there: a download cut short, or still being written for another view, would show as a broken image.
         val part = File.createTempFile(id, ".part", dir)
         part.writeBytes(bytes)
         part.renameTo(file)
+    }.getOrDefault(false)
+    if (!file.isFile) {
+        if (!load()) return null
+    } else if (this != null && !ref.startsWith("pdf:") && System.currentTimeMillis() - file.lastModified() > STALE_ATTACHMENT_MS && refreshing.add(file.path)) {
+        // The file may have been replaced on the server under the same name: this view gets what's here, the next the new one.
+        NoteSaver.scope.launch {
+            // Offline or a slow server: not asked again by every view.
+            if (!load()) file.setLastModified(System.currentTimeMillis())
+            refreshing.remove(file.path)
+        }
     }
-    return file to (typeFile.takeIf { it.isFile }?.readText()?.substringBefore(';') ?: "application/octet-stream")
+    return file to (typeFile.takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() }?.substringBefore(';') ?: "application/octet-stream")
 }
 
 /** The server's enabled plugins, as the JSON array the editor page takes (GET /api/plugins -> "plugins"). */
@@ -434,16 +450,16 @@ suspend fun Api.todoCount(): TodoCount = call(request("/api/todos/count").build(
 
 suspend fun Api.todos(view: String = "open"): TodoList = call(request("/api/todos?view=$view").build()) { json.decodeFromString(it) }
 
-suspend fun Api.toggleTodo(t: Todo, done: Boolean, next: String? = null): Toggled {
+suspend fun Api.toggleTodo(t: Todo, done: Boolean, next: String? = null): Toggled = following(t.path) { path ->
     val body = buildJsonObject {
-        put("path", t.path)
+        put("path", path)
         put("line", t.line)
         put("raw", t.raw)
         put("done", done)
         t.mtime?.let { put("mtime", it) }
         next?.let { put("next", it) }
     }
-    return call(request("/api/todos/toggle").post(jsonBody(body)).build()) { json.decodeFromString<Toggled>(it) }
+    call(request("/api/todos/toggle").post(jsonBody(body)).build()) { json.decodeFromString<Toggled>(it) }
 }
 
 /**
@@ -457,9 +473,9 @@ suspend fun Api.editTodo(
     due: String? = null,
     time: String? = null,
     status: String? = null,
-) {
+) = following(t.path) { path ->
     val body = buildJsonObject {
-        put("path", t.path)
+        put("path", path)
         put("line", t.line)
         put("raw", t.raw)
         text?.let { put("text", it) }
@@ -476,13 +492,15 @@ suspend fun Api.editTodo(
 @Serializable
 data class Added(val path: String = TODO_NOTE, val due: String? = null, val time: String? = null)
 
-suspend fun Api.addTodo(text: String, due: String?, time: String?, clientId: String): Added {
+/** [today]: the day it was typed, if that was offline, for "tomorrow" to count from. */
+suspend fun Api.addTodo(text: String, due: String?, time: String?, clientId: String, today: String? = null): Added {
     val body = buildJsonObject {
         put("client_id", clientId)
         put("text", text)
         due?.let { put("due", it) }
         if (due != null) time?.let { put("time", it) }
         put("natural", true)
+        today?.let { put("today", it) }
     }
     return call(request("/api/todos").post(jsonBody(body)).build()) { json.decodeFromString<Added>(it) }
 }
@@ -504,6 +522,14 @@ data class PendingEdit(
     val conflictCopy: Boolean = false,
     val live: LiveHandoff? = null,
 )
+
+/** A todo not yet on the server. [id] is the same on every try, so it's added once; [refused] is why it never will be. */
+@Serializable
+data class QueuedTodo(val id: String, val text: String, val due: String?, val time: String?, val today: String, val at: Long, val refused: String? = null)
+
+/** A [PendingEdit] the server refused for good, by its key. */
+@Serializable
+data class RefusedEdit(val key: String, val path: String?, val name: String, val reason: String)
 
 /**
  * Notes as last seen, so the grid and notes open offline, plus edits waiting for the network.
@@ -559,7 +585,10 @@ class NoteStore internal constructor(private val filesDir: File) {
     internal fun switchTo(account: String): NoteStore {
         val current = account()
         if (current == account) return this
-        val mine = setAside(account)
+        // From before servers had ids, the subject is all that was recorded: it's this server's then.
+        val subject = account.substringAfter('\n')
+        val mine = setAside(account).takeIf { it.exists() || current == subject } ?: setAside(subject)
+        if (current == subject && !mine.exists()) return this.also { it.setAccount(account) }
         if (current != null || mine.exists()) {
             move(dir, setAside(current ?: "unknown-${UUID.randomUUID()}"))
             if (mine.exists()) move(mine, dir)
@@ -613,7 +642,7 @@ class NoteStore internal constructor(private val filesDir: File) {
     }
 
     /** A note was moved or renamed elsewhere: what the phone has of it follows, an edit still to send too. */
-    internal fun follow(from: String, to: String) {
+    internal fun follow(from: String, to: String) = synchronized(LOCK) {
         note(from)?.let {
             if (note(to) == null) saveNote(it.copy(path = to))
             forget(from)
@@ -625,6 +654,13 @@ class NoteStore internal constructor(private val filesDir: File) {
         }
     }
 
+    /** A save found the note at [to]: the phone's old copy goes, as the caller has kept the new one. */
+    internal fun moved(from: String, to: String) {
+        if (from == to) return
+        forget(from)
+        renameOpened(from, to)
+    }
+
     fun forget(path: String) {
         File(notesDir, id(path)).delete()
     }
@@ -633,11 +669,11 @@ class NoteStore internal constructor(private val filesDir: File) {
         runCatching { json.decodeFromString<PendingEdit>(File(pendingDir, id(key)).readText()) }.getOrNull()
 
     fun allPending(): List<PendingEdit> =
-        pendingDir.listFiles().orEmpty().mapNotNull { f -> runCatching { json.decodeFromString<PendingEdit>(f.readText()) }.getOrNull() }
+        pendingDir.listFiles().orEmpty().filterNot { it.name.endsWith(".tmp") }.mapNotNull { f -> runCatching { json.decodeFromString<PendingEdit>(f.readText()) }.getOrNull() }
 
     /** Number of edits waiting for a network connection or conflict resolution; one only just kept is still being sent. */
     fun pendingCount(now: Long = System.currentTimeMillis()): Int =
-        pendingDir.listFiles().orEmpty().count { it.isFile && !it.name.endsWith(".tmp") && now - it.lastModified() >= 3_000 }
+        pendingDir.listFiles().orEmpty().count { it.isFile && !it.name.endsWith(".tmp") && !File(refusedDir, it.name).exists() && now - it.lastModified() >= 3_000 }
 
     private val createdDir = File(dir, "created").apply { mkdirs() }
 
@@ -647,23 +683,81 @@ class NoteStore internal constructor(private val filesDir: File) {
     /** Where the draft [key] was saved; null if it hasn't been. */
     fun created(key: String): String? = File(createdDir, id(key)).takeIf { it.isFile }?.readText()
 
-    fun putPending(p: PendingEdit) = atomic(File(pendingDir, id(p.key)), json.encodeToString(PendingEdit.serializer(), p))
-    fun clearPending(key: String) {
+    /** Puts [edit] in the queue, unless something newer was kept meanwhile. False if so. */
+    internal fun keepPending(edit: PendingEdit): Boolean = synchronized(LOCK) {
+        ((pending(edit.key)?.at ?: 0) <= edit.at).also { if (it) putPending(edit) }
+    }
+
+    fun putPending(p: PendingEdit) = synchronized(LOCK) {
+        atomic(File(pendingDir, id(p.key)), json.encodeToString(PendingEdit.serializer(), p))
+        File(refusedDir, id(p.key)).delete()
+        Unit
+    }
+
+    fun clearPending(key: String) = synchronized(LOCK) {
         File(pendingDir, id(key)).delete()
+        File(refusedDir, id(key)).delete()
+        Unit
+    }
+
+    private val todosDir = File(dir, "todos").apply { mkdirs() }
+
+    /** Todos waiting to be sent, oldest first. */
+    fun todos(): List<QueuedTodo> =
+        todosDir.listFiles().orEmpty().filterNot { it.name.endsWith(".tmp") }
+            .mapNotNull { runCatching { json.decodeFromString<QueuedTodo>(it.readText()) }.getOrNull() }.sortedBy { it.at }
+
+    fun putTodo(t: QueuedTodo) = atomic(File(todosDir, id(t.id)), json.encodeToString(QueuedTodo.serializer(), t))
+    fun clearTodo(id: String) {
+        File(todosDir, id(id)).delete()
+    }
+
+    // Beside the edits, not in them: the badge looks every two seconds, and a refused one can be huge.
+    private val refusedDir = File(dir, "refused").apply { mkdirs() }
+
+    /** The server won't take [edit] however often it's sent. It stays, but isn't sent again until it's changed or opened. */
+    internal fun refuse(edit: PendingEdit, reason: String) = synchronized(LOCK) {
+        if (keepPending(edit)) {
+            val name = edit.path?.substringAfterLast('/')?.removeSuffix(".md") ?: NoteSaver.titleFor(edit.text).ifEmpty { "New note" }
+            atomic(File(refusedDir, id(edit.key)), json.encodeToString(RefusedEdit.serializer(), RefusedEdit(edit.key, edit.path, name, reason)))
+        }
+    }
+
+    internal fun refused(key: String): RefusedEdit? =
+        runCatching { json.decodeFromString<RefusedEdit>(File(refusedDir, id(key)).readText()) }.getOrNull()
+
+    fun allRefused(): List<RefusedEdit> =
+        refusedDir.listFiles().orEmpty().filterNot { it.name.endsWith(".tmp") }
+            .mapNotNull { runCatching { json.decodeFromString<RefusedEdit>(it.readText()) }.getOrNull() }
+
+    /** Why [path] can't be changed on the server yet, if it has edits still here. */
+    internal fun blocked(path: String): String? = when {
+        pending(path) == null -> null
+        refused(path) != null -> "The server refused your last edits to this note. Copy or discard them from the notes list first."
+        else -> "This note has edits still on their way to the server. Try again once they're saved."
     }
 
     /** [edit] is on the server. Text kept since by the same note stays; a new note's goes, as its next save has a path. */
-    internal fun clearSaved(edit: PendingEdit) {
+    internal fun clearSaved(edit: PendingEdit) = synchronized(LOCK) {
         val now = pending(edit.key)
         if (edit.path == null || now == null || now.at <= edit.at || now.text == edit.text) clearPending(edit.key)
     }
 
-    private fun atomic(file: File, text: String) {
+    private fun atomic(file: File, text: String) = synchronized(LOCK) {
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.writeText(text)
         tmp.renameTo(file)
+        Unit
+    }
+
+    private companion object {
+        /** A screen keeps text without waiting for a save on its way, which reads and clears the same files. */
+        val LOCK = Any()
     }
 }
+
+/** The server will never take it, however often it's sent. */
+internal fun isRefusal(e: Throwable) = e is ApiException && (e.code == 400 || e.code == 413)
 
 /** What a save came to. */
 internal sealed interface SaveResult {
@@ -691,7 +785,7 @@ internal sealed interface QueuedSave {
     fun beforeWrite(next: PendingEdit, queued: PendingEdit?): SaveResult? {
         if (!matches(queued, next.key, next.baseHash)) return null
         return when (this) {
-            is Saved -> if (path == next.path) SaveResult.Acknowledged(this) else null
+            is Saved -> if (path == next.path || (next.path != null && edit.path == next.path)) SaveResult.Acknowledged(this) else null
             is Conflict -> result()
         }
     }
@@ -708,7 +802,8 @@ object NoteSaver {
     private val outcomes = mutableMapOf<String, QueuedSave>()
     private val _completed = MutableSharedFlow<QueuedSave>()
     internal val completed = _completed.asSharedFlow()
-    private val _metaCompleted = MutableSharedFlow<Note>()
+    private val _metaCompleted = MutableSharedFlow<Pair<String, Note>>()
+    /** The path a pin or colour was changed at, and the note after: elsewhere, if it had been moved. */
     internal val metaCompleted = _metaCompleted.asSharedFlow()
 
     /** Makes the phone's copy [account]'s, once any save under way is done. */
@@ -731,6 +826,40 @@ object NoteSaver {
     /** [NoteStore.follow], once any save under way is done. */
     internal suspend fun follow(store: NoteStore, from: String, to: String) = withContext(Dispatchers.IO) {
         lock.withLock { store.follow(from, to) }
+    }
+
+    /**
+     * Puts the [embed] of a file that finished uploading after its note was left at the end of that note: [path], or the
+     * new note [draftKey], which may have been saved since or never written at all.
+     */
+    internal suspend fun addLateEmbed(context: Context, api: Api, draftKey: String, path: String?, folder: String, embed: String) = embedLock.withLock {
+        val store = NoteStore(context)
+        val edit = withContext(Dispatchers.IO) { lock.withLock { withLateEmbed(store, api, draftKey, path, folder, embed) } }
+        if (edit != null) save(context, api, edit, queued = null, kept = true)
+    }
+    // Of two for one note, the second has to start from the first's save.
+    private val embedLock = Mutex()
+
+    /** The edit that adds it, kept on the phone already; null if the note is gone. */
+    internal suspend fun withLateEmbed(store: NoteStore, api: Api, draftKey: String, path: String?, folder: String, embed: String): PendingEdit? {
+        val at = path ?: store.created(draftKey)
+        val waiting = store.pending(at ?: draftKey)
+        val edit = when {
+            waiting != null -> waiting
+            at == null -> PendingEdit(draftKey, null, folder, null, "")
+            else -> {
+                // The phone's copy can be behind what live editing wrote.
+                val now = try {
+                    following(at) { api.note(it) }
+                } catch (e: IOException) {
+                    if ((e as? ApiException)?.code == 404) return null
+                    store.note(at) ?: return null
+                }
+                PendingEdit(now.path, now.path, baseHash = now.hash, text = now.content)
+            }
+        }
+        val before = edit.text.trimEnd()
+        return edit.copy(text = if (before.isEmpty()) "$embed\n" else "$before\n\n$embed\n", at = System.currentTimeMillis()).also(store::putPending)
     }
 
     internal suspend fun lastOutcome(path: String): QueuedSave? = lock.withLock { outcomes[path] }
@@ -783,10 +912,30 @@ object NoteSaver {
         return result
     }
 
+    /**
+     * Sends a queued todo. A failure leaves it queued, unless the server refused it. Null if it's not queued any more:
+     * another try got it through, or it was taken back. [typedNow]: the server goes by its own today.
+     */
+    internal suspend fun sendTodo(store: NoteStore, api: Api, id: String, typedNow: Boolean = false): Result<Added>? = withContext(NonCancellable + Dispatchers.IO) {
+        todoLock.withLock {
+            val todo = store.todos().find { it.id == id } ?: return@withLock null
+            runCatching { api.addTodo(todo.text, todo.due, todo.time, todo.id, todo.today.takeUnless { typedNow }) }
+                .onSuccess { store.clearTodo(id) }
+                .onFailure { if (isRefusal(it)) store.putTodo(todo.copy(refused = it.message)) }
+        }
+    }
+
+    /** Takes a todo back out of the queue; false if it was sent meanwhile. */
+    internal suspend fun takeTodo(store: NoteStore, id: String): Boolean = todoLock.withLock {
+        store.todos().any { it.id == id }.also { store.clearTodo(id) }
+    }
+    private val todoLock = Mutex()
+
     internal suspend fun changeMeta(context: Context, api: Api, path: String, change: MetaChange): MetaResult =
         withContext(NonCancellable + Dispatchers.IO) {
             lock.withLock {
                 val store = NoteStore(context)
+                if (store.refused(path) != null) return@withLock MetaResult.Failed(store.blocked(path)!!)
                 val next = store.pendingMeta(api, path)?.then(change) ?: change
                 store.putPendingMeta(api, path, next)
                 saveMetaLocked(store, api, path, next).also {
@@ -801,16 +950,16 @@ object NoteSaver {
             val change = store.pendingMeta(api, path) ?: return@withLock null
             saveMetaLocked(store, api, path, change)
         }
-        if (result is MetaResult.Saved) _metaCompleted.emit(result.note)
+        if (result is MetaResult.Saved) _metaCompleted.emit(path to result.note)
         return result
     }
 
     private suspend fun saveMetaLocked(store: NoteStore, api: Api, path: String, change: MetaChange): MetaResult {
         if (store.pending(path) != null) return MetaResult.Offline
         return try {
-            api.noteMeta(path, change.pinned, change.color, change.clearColor)
-            val updated = api.note(path)
+            val updated = api.note(api.noteMeta(path, change.pinned, change.color, change.clearColor).path)
             store.saveNote(updated)
+            store.moved(path, updated.path)
             store.clearPendingMeta(api, path)
             MetaResult.Saved(updated)
         } catch (e: ApiException) {
@@ -827,22 +976,30 @@ object NoteSaver {
     internal suspend fun saveLocked(store: NoteStore, api: Api, edit: PendingEdit, requeue: (() -> Unit)?): SaveResult {
         // Whatever stopped it, the text stays on the phone: the screen it was typed in may already be gone.
         fun keep() {
-            if ((store.pending(edit.key)?.at ?: 0) <= edit.at) store.putPending(edit)
+            store.keepPending(edit)
             requeue?.invoke()
         }
         fun offline() = SaveResult.Offline.also { keep() }
-        fun failed(e: ApiException) = SaveResult.Failed(e.message ?: "Couldn't save").also { keep() }
+        fun failed(e: ApiException) = SaveResult.Failed(e.message ?: "Couldn't save").also {
+            if (isRefusal(e)) store.refuse(edit, if (e.code == 413) "It's too big for the server" else it.message) else keep()
+        }
         return try {
-            if (edit.conflictCopy && edit.path != null) return resolveConflict(store, api, edit, null)
+            // Taken for deleted when the live session ended; it may only have been moved.
+            val movedTo = if (edit.conflictCopy && edit.path != null) {
+                val gone = runCatching { api.note(edit.path) }.exceptionOrNull()
+                if (gone is IOException && (gone as? ApiException)?.code != 404) throw gone
+                (gone as? ApiException)?.movedTo ?: return resolveConflict(store, api, edit, null)
+            } else null
             val meta = if (edit.path == null) {
                 if (edit.text.isBlank()) return SaveResult.Saved(NoteMeta("", ""))
                 val made = api.createNote(edit.folder, titleFor(edit.text), edit.text, edit.key)
                 // An earlier try had got through, with less typed: this text goes over it.
                 if (made.hash == edit.text.encodeUtf8().sha256().hex()) made else api.saveNote(made.path, edit.text, made.hash)
             } else {
-                api.saveNote(edit.path, edit.text, edit.baseHash, live = edit.live)
+                following(movedTo ?: edit.path) { api.saveNote(it, edit.text, edit.baseHash, live = edit.live) }
             }
             store.saveNote(Note(meta.path, meta.title, meta.hash, edit.text, meta.mtime, meta.pinned, meta.color))
+            if (edit.path != null) store.moved(edit.path, meta.path)
             val waiting = store.pending(edit.key)
             store.clearSaved(edit)
             // The same text kept again while this was on its way (leaving, a rotation): a screen rebuilt from that one is
@@ -879,17 +1036,21 @@ object NoteSaver {
         val theirs = body?.let { runCatching { json.decodeFromString<Conflict>(it).current }.getOrNull() }
         if (theirs != null && theirs.content == edit.text) {
             store.saveNote(theirs)
+            store.moved(edit.path!!, theirs.path)
             store.clearPending(edit.key)
             return SaveResult.Conflict(theirs, null, edit.text)
         }
-        val path = edit.path!!
+        val path = theirs?.path ?: edit.path!!
         // A board's copy has to keep the ending that makes it one.
         val board = if (path.endsWith(".excalidraw.md", ignoreCase = true)) ".excalidraw" else ""
         val name = path.substringAfterLast('/').dropLast(board.length + ".md".length)
         val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.US).format(Date())
         val copy = api.createNote(path.substringBeforeLast('/', ""), "$name (conflict $stamp)$board", edit.text, "copy:" + "$path\n${edit.at}\n${edit.text}".encodeUtf8().sha256().hex())
         store.clearPending(edit.key)
-        if (theirs != null) store.saveNote(theirs) else if (!edit.conflictCopy) store.forget(path)
+        if (theirs != null) {
+            store.saveNote(theirs)
+            store.moved(edit.path!!, theirs.path)
+        } else if (!edit.conflictCopy) store.forget(path)
         return SaveResult.Conflict(theirs, copy, edit.text)
     }
 
@@ -917,15 +1078,20 @@ class NoteSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val api = Api(session)
         val store = NoteStore(applicationContext)
         var retry = false
-        for (edit in store.allPending().sortedBy { it.at }) {
+        for (edit in store.allPending().filter { store.refused(it.key) == null }.sortedBy { it.at }) {
             when (NoteSaver.sync(applicationContext, api, edit)) {
                 SaveResult.Offline -> retry = true
                 else -> Unit
             }
         }
-        for (path in store.allMetaPaths(api)) {
+        for (path in store.allMetaPaths(api).filter { store.refused(it) == null }) {
             if (NoteSaver.syncMeta(applicationContext, api, path) == MetaResult.Offline) retry = true
         }
+        val todos = store.todos().filter { it.refused == null }
+        for (todo in todos) {
+            if (NoteSaver.sendTodo(store, api, todo.id)?.exceptionOrNull().let { it != null && !isRefusal(it) }) retry = true
+        }
+        if (todos.isNotEmpty()) ReminderSync.now(applicationContext)
         if (retry) Result.retry() else Result.success()
     }
 }

@@ -108,6 +108,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.rememberSwipeToDismissBoxState
+import nz.joshp.sink.data.QueuedTodo
 import nz.joshp.sink.data.json
 import nz.joshp.sink.data.reminderTime
 import java.time.DayOfWeek
@@ -118,6 +119,7 @@ import java.time.temporal.TemporalAdjusters
 @Composable
 fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
     val state by vm.todos.collectAsStateWithLifecycle()
+    val queued by vm.queuedTodos.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val haptics = rememberHaptics()
     val snackbar = remember { SnackbarHostState() }
@@ -190,11 +192,14 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
             PullToRefreshBox(isRefreshing = state.refreshing, onRefresh = { vm.loadTodos(pull = true) }, modifier = Modifier.fillMaxSize()) {
                 when {
                     !state.loaded -> Box(Modifier.fillMaxSize(), Alignment.Center) { LoadingIndicator() }
-                    state.open.isEmpty() && state.error != null -> EmptyState("Can't reach your todos", state.error ?: "", Icons.Outlined.CloudOff)
+                    state.open.isEmpty() && queued.isEmpty() && state.error != null -> EmptyState("Can't reach your todos", state.error ?: "", Icons.Outlined.CloudOff)
                     // From the bottom up, like Notes: overdue and today's right above the add field, later ones and
                     // the done list further up. Within a group the soonest is lowest; each heading sits above its group.
                     else -> LazyColumn(Modifier.fillMaxSize(), reverseLayout = true, contentPadding = PaddingValues(top = 8.dp, bottom = toolbarClearance(extra = 76.dp))) {
-                        if (groups.isEmpty()) item { EmptyHint() }
+                        if (queued.isNotEmpty()) {
+                            items(queued.asReversed(), key = { "q:${it.id}" }) { t -> QueuedTodoRow(t, Modifier.animateItem()) { vm.takeBackTodo(t) } }
+                            item(key = "h:queued") { GroupHead("Waiting to be added", queued.size, Modifier.animateItem()) }
+                        } else if (groups.isEmpty()) item { EmptyHint() }
                         for ((name, items) in groups) {
                             items(items, key = { "o:${it.path}:${it.line}" }) { t ->
                                 // Swipe left: tomorrow.
@@ -264,6 +269,24 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
 }
 
 private val TodoSaver = Saver<Todo?, String>(save = { t -> t?.let { json.encodeToString(Todo.serializer(), it) } }, restore = { json.decodeFromString(Todo.serializer(), it) })
+
+/** A todo still on the phone; a tap puts it back in the add field. */
+@Composable
+private fun QueuedTodoRow(t: QueuedTodo, modifier: Modifier, onClick: () -> Unit) {
+    Row(modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Outlined.CloudOff, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(12.dp))
+        Column {
+            Text(t.text)
+            val sub = t.refused?.let { "The server refused it: $it" } ?: listOfNotNull(t.due, t.time).joinToString(", ")
+            if (sub.isNotEmpty()) Text(
+                sub,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (t.refused != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
 
 @Composable
 private fun EmptyHint() {

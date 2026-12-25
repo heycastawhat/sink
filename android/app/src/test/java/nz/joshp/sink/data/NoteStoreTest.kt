@@ -59,6 +59,27 @@ class NoteStoreTest {
         assertEquals(listOf("from ben"), again.switchTo("ben").allPending().map { it.key })
     }
 
+    @Test fun `the same subject on two servers is two accounts`() {
+        val home = NoteStore(files.root).switchTo("home\nann")
+        home.putPending(edit("at home"))
+        val work = home.switchTo("work\nann")
+        assertEquals(emptyList<PendingEdit>(), work.allPending())
+        work.putPending(edit("at work"))
+        assertEquals(listOf("at home"), work.switchTo("home\nann").allPending().map { it.key })
+        assertEquals(listOf("at work"), NoteStore(files.root).switchTo("work\nann").allPending().map { it.key })
+    }
+
+    @Test fun `notes recorded by subject alone go to that subject once its server has an id`() {
+        val store = NoteStore(files.root).switchTo("ann")
+        store.putPending(edit("mine"))
+        assertEquals(listOf("mine"), store.switchTo("home\nann").allPending().map { it.key })
+        assertEquals("home\nann", NoteStore(files.root).account())
+        // Another subject's stay set aside, by subject alone too.
+        val ben = NoteStore(files.newFolder()).switchTo("ben").also { it.putPending(edit("from ben")) }.switchTo("home\nann")
+        assertEquals(emptyList<PendingEdit>(), ben.allPending())
+        assertEquals(listOf("from ben"), ben.switchTo("home\nben").allPending().map { it.key })
+    }
+
     @Test fun `signing back in to the same account keeps its edits`() {
         val store = NoteStore(files.root).switchTo("ann")
         store.putPending(edit("mine"))
@@ -113,6 +134,49 @@ class NoteStoreTest {
         while (writer.isAlive) (null as Api?).cachedAttachment(files.root, "Photo.jpg")?.let { seen += it.first.length() to it.second }
         writer.join()
         assertEquals(emptyList<Pair<Long, String>>(), seen.filter { it != bytes.size.toLong() to "image/jpeg" })
+    }
+
+    @Test fun `text kept while a save of the last is on its way is neither lost nor half written`() {
+        val store = NoteStore(files.root)
+        repeat(200) { i ->
+            val old = edit("Note.md").copy(text = "old", at = 2L * i + 1)
+            val new = old.copy(text = "new".repeat(5_000), at = 2L * i + 2)
+            store.putPending(old)
+            val screen = thread { store.putPending(new) }
+            // The save finishes or fails meanwhile.
+            if (i % 2 == 0) store.clearSaved(old) else store.keepPending(old)
+            screen.join()
+            assertEquals(new, store.pending("Note.md"))
+            assertEquals(listOf(new), store.allPending())
+        }
+    }
+
+    @Test fun `an image can be shown after the cache was cleared`() {
+        val api: Api? = Api(Session("http://127.0.0.1:1", "t"))
+        val cache = File(files.root, "attachments")
+        assertEquals("image/png", api.cachedAttachment(cache, "Photo.png") { "image/png" to ByteArray(3) }?.second)
+        assertTrue(cache.deleteRecursively())
+        assertEquals(3L, api.cachedAttachment(cache, "Photo.png") { "image/png" to ByteArray(3) }?.first?.length())
+        // Nowhere to put it (a full phone): no image, not a crash.
+        val file = File(files.root, "file").apply { writeText("") }
+        assertNull(api.cachedAttachment(file, "Photo.png") { "image/png" to ByteArray(3) })
+    }
+
+    @Test fun `an image replaced on the server is fetched again after a while, and kept if that fails`() {
+        val api: Api? = Api(Session("http://127.0.0.1:1", "t"))
+        fun show(fetch: () -> Pair<String, ByteArray>?) = api.cachedAttachment(files.root, "Photo.png") { fetch() }!!.first
+        val file = show { "image/png" to ByteArray(3) }
+        assertEquals(3L, show { error("asked again at once") }.length())
+        fun waitFor(done: () -> Boolean) { repeat(200) { if (!done()) Thread.sleep(10) }; assertTrue(done()) }
+
+        file.setLastModified(1_000)
+        show { null }
+        waitFor { file.lastModified() > 1_000 }
+        assertEquals(3L, file.length())
+
+        file.setLastModified(1_000)
+        // The last look may still be letting go.
+        waitFor { show { "image/png" to ByteArray(5) }.length() == 5L }
     }
 
     @Test fun `a note renamed elsewhere keeps its unsent edit and its offline copy`() {

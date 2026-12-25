@@ -18,8 +18,11 @@ internal class LiveSocket(api: Api, path: String, listener: Listener) {
         fun opened()
         fun text(text: String)
         fun binary(bytes: ByteString)
-        /** `status` is the HTTP status if the server refused the socket, else 0 (the connection dropped). */
-        fun closed(status: Int)
+        /**
+         * `status` is the HTTP status if the server refused the socket, else 0 (the connection dropped). `fromSink`: it
+         * was Sink that said so, not a proxy in front of it.
+         */
+        fun closed(status: Int, fromSink: Boolean = true)
     }
 
     private val done = AtomicBoolean(false)
@@ -34,7 +37,10 @@ internal class LiveSocket(api: Api, path: String, listener: Listener) {
             if (done.compareAndSet(false, true)) listener.closed(0)
         }
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (done.compareAndSet(false, true)) listener.closed(response?.code?.takeIf { it in 400..599 } ?: 0)
+            if (done.compareAndSet(false, true)) listener.closed(
+                response?.code?.takeIf { it in 400..599 } ?: 0,
+                response?.header("Content-Type")?.startsWith("application/json") == true,
+            )
         }
     })
 
@@ -50,6 +56,16 @@ internal class LiveSocket(api: Api, path: String, listener: Listener) {
         // closing an idle one).
         val client = Http.client.newBuilder().readTimeout(0, TimeUnit.SECONDS).pingInterval(30, TimeUnit.SECONDS).build()
     }
+}
+
+/**
+ * What to tell the page a refused socket was. To the page a 404 is the note deleted, but a proxy's own, while the server
+ * restarts, is a dropped connection; or no live editing here at all, if the note never got in ([bound]).
+ */
+internal fun liveCloseStatus(status: Int, fromSink: Boolean, bound: Boolean): Int = when {
+    status != 404 || fromSink -> status
+    bound -> 0
+    else -> 400
 }
 
 /** What the editor page says about live editing (see web/src/embed-editor.js, SinkBridge.live). */

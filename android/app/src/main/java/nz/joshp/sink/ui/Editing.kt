@@ -34,6 +34,8 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
     /** Flushes still reading the page, and whether the screen has gone: the page is destroyed after the last. */
     var flushing = 0
     var closed = false
+    /** Keys this screen has in [Leaving], to let go of if its page dies before answering. */
+    val leaving = mutableListOf<String>()
 
     fun needsLiveFallback(state: LiveState): Boolean = liveMode && state.pending
 
@@ -71,11 +73,23 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
     /** The note is at [to] now. Not with an edit still queued for the old path: [moved] is that edit, once it's queued for [to]. */
     fun follow(from: String, to: String, moved: PendingEdit? = null): Boolean {
         if (path != from || (queued != null && moved == null)) return false
-        path = to
         if (queued != null) queued = moved
+        rename(from, to)
+        return true
+    }
+
+    private fun rename(from: String, to: String) {
+        path = to
         retiredLive = retiredLive?.let { if (it.first == from) it.copy(first = to) else it }
         folder = to.substringBeforeLast('/', "")
-        return true
+    }
+
+    /** A save, or its conflict, was at [to]: the note had been moved there. */
+    fun movedTo(to: String) {
+        val from = path ?: return
+        if (from == to) return
+        rename(from, to)
+        deletedLiveNote = false
     }
 
     fun matchesConflict(outcome: QueuedSave.Conflict): Boolean =
@@ -99,6 +113,7 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
             hash = copy.hash
             saved = result.savedText
         } else if (theirs != null) {
+            movedTo(theirs.path)
             hash = theirs.hash
             saved = theirs.content
             if (copy != null) current = theirs.content
@@ -107,7 +122,8 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
 
     fun acknowledge(saved: QueuedSave.Saved): Boolean {
         val edit = saved.edit
-        if (!loaded || path != saved.path || !saved.matches(queued, key, hash)) return false
+        if (!loaded || (path != saved.path && (path == null || path != edit.path)) || !saved.matches(queued, key, hash)) return false
+        movedTo(saved.path)
         hash = saved.hash
         this.saved = edit.text
         queued = null

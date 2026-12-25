@@ -5,6 +5,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TodosStateTest {
+    @Test fun `moving todos to today says when it was the network that stopped it`() {
+        assertEquals("Moved 3 to today", movedMessage(3, 0, offline = false))
+        assertEquals("Moved 1; 2 changed, reloaded", movedMessage(1, 2, offline = false))
+        assertEquals("Can't reach the server. Nothing was moved.", movedMessage(0, 3, offline = true))
+        assertEquals("Can't reach the server. Moved 1 of 3.", movedMessage(1, 2, offline = true))
+    }
+
     private val milk = Todo("Todo.md", 3, "- [ ] milk", "milk", "open")
     private val eggs = Todo("Todo.md", 4, "- [ ] eggs", "eggs", "open")
 
