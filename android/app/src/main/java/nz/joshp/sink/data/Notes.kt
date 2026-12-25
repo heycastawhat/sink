@@ -259,7 +259,7 @@ suspend fun Api.noteMeta(path: String, pinned: Boolean? = null, color: String? =
         pinned?.let { put("pinned", it) }
         if (clearColor) put("color", JsonNull) else color?.let { put("color", it) }
     }
-    return call(authed(pathUrl("/api/notes/meta", path)).patch(jsonBody(body)).build()) { json.decodeFromString(it) }
+    return following(path) { p -> call(authed(pathUrl("/api/notes/meta", p)).patch(jsonBody(body)).build()) { json.decodeFromString(it) } }
 }
 
 @Serializable
@@ -434,16 +434,16 @@ suspend fun Api.todoCount(): TodoCount = call(request("/api/todos/count").build(
 
 suspend fun Api.todos(view: String = "open"): TodoList = call(request("/api/todos?view=$view").build()) { json.decodeFromString(it) }
 
-suspend fun Api.toggleTodo(t: Todo, done: Boolean, next: String? = null): Toggled {
+suspend fun Api.toggleTodo(t: Todo, done: Boolean, next: String? = null): Toggled = following(t.path) { path ->
     val body = buildJsonObject {
-        put("path", t.path)
+        put("path", path)
         put("line", t.line)
         put("raw", t.raw)
         put("done", done)
         t.mtime?.let { put("mtime", it) }
         next?.let { put("next", it) }
     }
-    return call(request("/api/todos/toggle").post(jsonBody(body)).build()) { json.decodeFromString<Toggled>(it) }
+    call(request("/api/todos/toggle").post(jsonBody(body)).build()) { json.decodeFromString<Toggled>(it) }
 }
 
 /**
@@ -457,9 +457,9 @@ suspend fun Api.editTodo(
     due: String? = null,
     time: String? = null,
     status: String? = null,
-) {
+) = following(t.path) { path ->
     val body = buildJsonObject {
-        put("path", t.path)
+        put("path", path)
         put("line", t.line)
         put("raw", t.raw)
         text?.let { put("text", it) }
@@ -625,6 +625,13 @@ class NoteStore internal constructor(private val filesDir: File) {
         }
     }
 
+    /** A save found the note at [to]: the phone's old copy goes, as the caller has kept the new one. */
+    internal fun moved(from: String, to: String) {
+        if (from == to) return
+        forget(from)
+        renameOpened(from, to)
+    }
+
     fun forget(path: String) {
         File(notesDir, id(path)).delete()
     }
@@ -691,7 +698,7 @@ internal sealed interface QueuedSave {
     fun beforeWrite(next: PendingEdit, queued: PendingEdit?): SaveResult? {
         if (!matches(queued, next.key, next.baseHash)) return null
         return when (this) {
-            is Saved -> if (path == next.path) SaveResult.Acknowledged(this) else null
+            is Saved -> if (path == next.path || (next.path != null && edit.path == next.path)) SaveResult.Acknowledged(this) else null
             is Conflict -> result()
         }
     }
@@ -708,7 +715,8 @@ object NoteSaver {
     private val outcomes = mutableMapOf<String, QueuedSave>()
     private val _completed = MutableSharedFlow<QueuedSave>()
     internal val completed = _completed.asSharedFlow()
-    private val _metaCompleted = MutableSharedFlow<Note>()
+    private val _metaCompleted = MutableSharedFlow<Pair<String, Note>>()
+    /** The path a pin or colour was changed at, and the note after: elsewhere, if it had been moved. */
     internal val metaCompleted = _metaCompleted.asSharedFlow()
 
     /** Makes the phone's copy [account]'s, once any save under way is done. */
@@ -801,16 +809,16 @@ object NoteSaver {
             val change = store.pendingMeta(api, path) ?: return@withLock null
             saveMetaLocked(store, api, path, change)
         }
-        if (result is MetaResult.Saved) _metaCompleted.emit(result.note)
+        if (result is MetaResult.Saved) _metaCompleted.emit(path to result.note)
         return result
     }
 
     private suspend fun saveMetaLocked(store: NoteStore, api: Api, path: String, change: MetaChange): MetaResult {
         if (store.pending(path) != null) return MetaResult.Offline
         return try {
-            api.noteMeta(path, change.pinned, change.color, change.clearColor)
-            val updated = api.note(path)
+            val updated = api.note(api.noteMeta(path, change.pinned, change.color, change.clearColor).path)
             store.saveNote(updated)
+            store.moved(path, updated.path)
             store.clearPendingMeta(api, path)
             MetaResult.Saved(updated)
         } catch (e: ApiException) {
@@ -833,16 +841,22 @@ object NoteSaver {
         fun offline() = SaveResult.Offline.also { keep() }
         fun failed(e: ApiException) = SaveResult.Failed(e.message ?: "Couldn't save").also { keep() }
         return try {
-            if (edit.conflictCopy && edit.path != null) return resolveConflict(store, api, edit, null)
+            // Taken for deleted when the live session ended; it may only have been moved.
+            val movedTo = if (edit.conflictCopy && edit.path != null) {
+                val gone = runCatching { api.note(edit.path) }.exceptionOrNull()
+                if (gone is IOException && (gone as? ApiException)?.code != 404) throw gone
+                (gone as? ApiException)?.movedTo ?: return resolveConflict(store, api, edit, null)
+            } else null
             val meta = if (edit.path == null) {
                 if (edit.text.isBlank()) return SaveResult.Saved(NoteMeta("", ""))
                 val made = api.createNote(edit.folder, titleFor(edit.text), edit.text, edit.key)
                 // An earlier try had got through, with less typed: this text goes over it.
                 if (made.hash == edit.text.encodeUtf8().sha256().hex()) made else api.saveNote(made.path, edit.text, made.hash)
             } else {
-                api.saveNote(edit.path, edit.text, edit.baseHash, live = edit.live)
+                following(movedTo ?: edit.path) { api.saveNote(it, edit.text, edit.baseHash, live = edit.live) }
             }
             store.saveNote(Note(meta.path, meta.title, meta.hash, edit.text, meta.mtime, meta.pinned, meta.color))
+            if (edit.path != null) store.moved(edit.path, meta.path)
             val waiting = store.pending(edit.key)
             store.clearSaved(edit)
             // The same text kept again while this was on its way (leaving, a rotation): a screen rebuilt from that one is
@@ -879,17 +893,21 @@ object NoteSaver {
         val theirs = body?.let { runCatching { json.decodeFromString<Conflict>(it).current }.getOrNull() }
         if (theirs != null && theirs.content == edit.text) {
             store.saveNote(theirs)
+            store.moved(edit.path!!, theirs.path)
             store.clearPending(edit.key)
             return SaveResult.Conflict(theirs, null, edit.text)
         }
-        val path = edit.path!!
+        val path = theirs?.path ?: edit.path!!
         // A board's copy has to keep the ending that makes it one.
         val board = if (path.endsWith(".excalidraw.md", ignoreCase = true)) ".excalidraw" else ""
         val name = path.substringAfterLast('/').dropLast(board.length + ".md".length)
         val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.US).format(Date())
         val copy = api.createNote(path.substringBeforeLast('/', ""), "$name (conflict $stamp)$board", edit.text, "copy:" + "$path\n${edit.at}\n${edit.text}".encodeUtf8().sha256().hex())
         store.clearPending(edit.key)
-        if (theirs != null) store.saveNote(theirs) else if (!edit.conflictCopy) store.forget(path)
+        if (theirs != null) {
+            store.saveNote(theirs)
+            store.moved(edit.path!!, theirs.path)
+        } else if (!edit.conflictCopy) store.forget(path)
         return SaveResult.Conflict(theirs, copy, edit.text)
     }
 

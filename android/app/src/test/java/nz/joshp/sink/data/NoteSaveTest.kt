@@ -3,6 +3,7 @@ package nz.joshp.sink.data
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -137,5 +138,84 @@ class NoteSaveTest {
         withServer(200) { api, _ -> NoteSaver.save(sending, queued = null) { NoteSaver.saveLocked(store, api, sending) {} } }
         assertEquals(null, store.pending("Rebuilt.md"))
         assertEquals(QueuedSave.Saved(kept, "Scratch.md", "saved"), NoteSaver.lastOutcome("Rebuilt.md"))
+    }
+
+    /** A server where Old.md was moved to Work/New.md, which holds "Text" at hash h0. */
+    private suspend fun withMoved(check: suspend (Api, List<String>) -> Unit) {
+        val seen = CopyOnWriteArrayList<String>()
+        var hash = "h0"
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api") { exchange ->
+            val method = exchange.requestMethod
+            val sent = exchange.requestBody.bufferedReader().use { it.readText() }.takeIf { it.isNotEmpty() }?.let { json.decodeFromString<JsonObject>(it) }
+            val path = exchange.requestURI.query?.removePrefix("path=") ?: sent?.get("path")?.let { (it as JsonPrimitive).content } ?: ""
+            seen.add("$method ${exchange.requestURI.path} $path")
+            val meta = """"path":"Work/New.md","title":"New","content":"Text""""
+            val (status, reply) = when {
+                exchange.requestURI.path == "/api/notes" -> 201 to """{"path":"Copy.md","title":"Copy","hash":"copy"}"""
+                path == "Old.md" -> (if (method == "PUT") 409 else 404) to """{"error":"gone","moved_to":"Work/New.md"}"""
+                path != "Work/New.md" -> 404 to """{"error":"not found"}"""
+                exchange.requestURI.path.startsWith("/api/todos") -> 200 to """{"line":0,"raw":"- [x] Water"}"""
+                method == "PUT" && (sent!!["base_hash"] as JsonPrimitive).content != hash -> 409 to """{"error":"changed","current":{$meta,"hash":"$hash"}}"""
+                else -> {
+                    if (method != "GET") hash = "h1"
+                    200 to """{$meta,"hash":"$hash"}"""
+                }
+            }
+            val bytes = reply.toByteArray()
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            check(Api(Session("http://127.0.0.1:${server.address.port}", "test-token")), seen)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun `an unsent edit to a note moved meanwhile goes to where it is now`() = runBlocking {
+        for (takenForDeleted in listOf(false, true)) {
+            val store = NoteStore(files.newFolder())
+            val edit = PendingEdit("Old.md", "Old.md", baseHash = "h0", text = "Typed", at = 1, conflictCopy = takenForDeleted)
+            store.saveNote(Note("Old.md", hash = "h0", content = "Text"))
+            store.markOpened("Old.md", 5)
+            store.putPending(edit)
+            withMoved { api, seen ->
+                assertEquals("Work/New.md", (NoteSaver.saveLocked(store, api, edit) {} as SaveResult.Saved).meta.path)
+                assertEquals(emptyList<String>(), seen.filter { it.startsWith("POST") })
+            }
+            assertEquals(emptyList<PendingEdit>(), store.allPending())
+            assertEquals("Typed", store.note("Work/New.md")?.content)
+            assertEquals(null, store.note("Old.md"))
+            assertEquals(mapOf("Work/New.md" to 5L), store.opened())
+        }
+    }
+
+    @Test fun `an unsent edit to a note moved and changed meanwhile keeps both, beside it`() = runBlocking {
+        val store = NoteStore(files.root)
+        val edit = PendingEdit("Old.md", "Old.md", baseHash = "older", text = "Typed", at = 1)
+        store.putPending(edit)
+        withMoved { api, _ ->
+            val result = NoteSaver.saveLocked(store, api, edit) {} as SaveResult.Conflict
+            assertEquals("Work/New.md", result.theirs?.path)
+            assertEquals("Copy.md", result.copy?.path)
+        }
+        assertEquals(emptyList<PendingEdit>(), store.allPending())
+    }
+
+    @Test fun `a note that is really gone still leaves a copy of the unsent edit`() = runBlocking {
+        val store = NoteStore(files.root)
+        val edit = PendingEdit("Gone.md", "Gone.md", baseHash = "h0", text = "Typed", at = 1, conflictCopy = true)
+        withMoved { api, _ -> assertEquals("Copy.md", (NoteSaver.saveLocked(store, api, edit) {} as SaveResult.Conflict).copy?.path) }
+    }
+
+    @Test fun `a pin and a tick follow a note that was moved`() = runBlocking {
+        withMoved { api, seen ->
+            assertEquals("Work/New.md", api.noteMeta("Old.md", pinned = true).path)
+            api.toggleTodo(Todo("Old.md", 0, "- [ ] Water", "Water", "open"), true)
+            assertEquals(listOf("PATCH /api/notes/meta Old.md", "PATCH /api/notes/meta Work/New.md", "POST /api/todos/toggle Old.md", "POST /api/todos/toggle Work/New.md"), seen)
+            assertEquals(404, (runCatching { api.noteMeta("Gone.md", pinned = true) }.exceptionOrNull() as ApiException).code)
+        }
     }
 }

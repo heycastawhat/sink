@@ -2,6 +2,7 @@ package nz.joshp.sink.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -21,10 +22,24 @@ private data class LoginResponse(val token: String? = null, val error: String? =
 private data class ErrorResponse(val error: String? = null)
 
 @Serializable
+private data class MovedResponse(@SerialName("moved_to") val movedTo: String? = null)
+
+@Serializable
 private data class MeResponse(val subject: String? = null)
 
 /** A non-2xx reply; [body] is the raw response (a 409 on a note save carries the current note). */
-class ApiException(val code: Int, message: String, val body: String? = null) : IOException(message)
+class ApiException(val code: Int, message: String, val body: String? = null) : IOException(message) {
+    /** Where the note went, if there's none at the path asked for because it was moved (an older server doesn't say). */
+    internal val movedTo: String?
+        get() = body?.let { runCatching { json.decodeFromString<MovedResponse>(it).movedTo }.getOrNull() }
+}
+
+/** [send] with [path], or with where the note is now if it was moved. */
+internal suspend fun <T> following(path: String, send: suspend (String) -> T): T = try {
+    send(path)
+} catch (e: ApiException) {
+    send(e.movedTo ?: throw e)
+}
 
 val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 

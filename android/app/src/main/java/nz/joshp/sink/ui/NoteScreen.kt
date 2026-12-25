@@ -420,11 +420,35 @@ fun NoteScreen(
         }
     }
 
+    /** The note is somewhere else than this screen last showed: a save found it there, or [followMove] did. */
+    fun showPath() {
+        val from = shownPath
+        val to = ed.path ?: return
+        if (from == to) return
+        live.retiredBase = live.retiredBase?.let { if (it.first == from) it.copy(first = to) else it }
+        shownPath = to
+        if (from != null) vm.renameOpened(from, to)
+    }
+
+    /** Moved elsewhere (the web, another phone): follow it, or the next save would hit the old path. */
+    suspend fun followMove(from: String, to: String) = saveLock.withLock {
+        if (store.pending(from) == null && ed.follow(from, to, store.pending(to))) {
+            showPath()
+            // Back from a dropped connection, the live session can look at the old path, and call it deleted, before
+            // this. refreshOpen picks it up again; what was typed since goes as an ordinary save.
+            if (ed.deletedLiveNote && (ed.dirty || ed.queued != null || !live.canResume)) {
+                ed.deletedLiveNote = false
+                status = if (ed.dirty) "Editing…" else "Saved"
+            }
+        }
+    }
+
     suspend fun applyConflict(result: SaveResult.Conflict) {
         readEditor()
         val theirs = result.theirs
         val copy = result.copy
         ed.adoptConflict(result)
+        if (ed.path != copy?.path) showPath()
         status = when {
             copy != null -> CONFLICT_STATUS
             ed.dirty -> "Editing…"
@@ -464,7 +488,7 @@ fun NoteScreen(
                 is QueuedSave.Conflict -> if (ed.matchesConflict(outcome)) {
                     applyConflict(outcome.result())
                 }
-                is QueuedSave.Saved -> ed.acknowledge(outcome)
+                is QueuedSave.Saved -> if (ed.acknowledge(outcome)) showPath()
                 null -> Unit
             }
         }
@@ -489,6 +513,9 @@ fun NoteScreen(
                         ed.path = result.meta.path
                         shownPath = result.meta.path
                         store.clearPending(ed.draftKey)
+                    } else if (ed.path == edit.path) {
+                        ed.movedTo(result.meta.path)
+                        showPath()
                     }
                     ed.hash = result.meta.hash
                     ed.saved = edit.text
@@ -501,7 +528,10 @@ fun NoteScreen(
                     if (ed.dirty) continue
                 }
                 is SaveResult.Acknowledged -> {
-                    if (ed.acknowledge(result.outcome)) continue
+                    if (ed.acknowledge(result.outcome)) {
+                        showPath()
+                        continue
+                    }
                 }
                 SaveResult.Offline -> {
                     ed.queued = edit
@@ -581,10 +611,17 @@ fun NoteScreen(
         val p = ed.path ?: return
         fun canRefresh() = !ed.closed && !ed.liveMode && ed.loaded && ed.path == p && !ed.dirty &&
             ed.queued == null && saveJob?.isActive != true && !saveLock.isLocked && store.pending(p) == null
-        if (!canRefresh() || (ed.deletedLiveNote && !live.canResume)) return
+        if (!canRefresh()) return
         val hash = ed.hash
-        val n = runCatching { api()?.note(p) }.getOrNull() ?: return
-        if (!canRefresh() || ed.hash != hash) return
+        val got = runCatching { api()?.note(p) }
+        (got.exceptionOrNull() as? ApiException)?.movedTo?.let { to ->
+            NoteSaver.follow(store, p, to)
+            followMove(p, to)
+            if (ed.path == to) refreshOpen()
+            return
+        }
+        val n = got.getOrNull() ?: return
+        if (!canRefresh() || ed.hash != hash || (ed.deletedLiveNote && !live.canResume)) return
         if (ed.deletedLiveNote) {
             val args = buildJsonObject {
                 put("path", p)
@@ -854,9 +891,9 @@ fun NoteScreen(
             if (start.isNotBlank()) scheduleSave()
             return@LaunchedEffect
         }
-        val path = shownPath ?: path
+        var path = shownPath ?: path
         vm.markOpened(path)
-        val pending = store.pending(path)
+        var pending = store.pending(path)
         val cached = store.note(path)
         cached?.let(::applyMeta)
         api()?.let { store.pendingMeta(it, path) }?.let(::applyPendingMeta)
@@ -866,7 +903,16 @@ fun NoteScreen(
         }
         val initialHash = ed.hash
         val initialSaved = ed.saved
-        val fresh = runCatching { api()?.note(path) }
+        var fresh = runCatching { api()?.note(path) }
+        (fresh.exceptionOrNull() as? ApiException)?.movedTo?.let { to ->
+            NoteSaver.follow(store, path, to)
+            followMove(path, to)
+            if (ed.path == to) {
+                path = to
+                if (pending != null) pending = ed.queued
+                fresh = runCatching { api()?.note(to) }
+            }
+        }
         freshDone = true
         val err = fresh.exceptionOrNull()
         if (err is ApiException && err.code == 404) {
@@ -991,19 +1037,7 @@ fun NoteScreen(
     LaunchedEffect(pageReady) {
         if (!pageReady) return@LaunchedEffect
         vm.changes.collect { c ->
-            // Moved elsewhere (the web, another phone): follow it, or the next save would hit the old path.
-            if (c.type == "note.moved" && c.from != null && c.from == ed.path) saveLock.withLock {
-                if (store.pending(c.from) == null && ed.follow(c.from, c.path, store.pending(c.path))) {
-                    live.retiredBase = live.retiredBase?.let { if (it.first == c.from) it.copy(first = c.path) else it }
-                    shownPath = c.path
-                    // Back from a dropped connection, the live session can look at the old path, and call it deleted, before
-                    // this. refreshOpen picks it up again; what was typed since goes as an ordinary save.
-                    if (ed.deletedLiveNote && (ed.dirty || ed.queued != null || !live.canResume)) {
-                        ed.deletedLiveNote = false
-                        status = if (ed.dirty) "Editing…" else "Saved"
-                    }
-                }
-            }
+            if (c.type == "note.moved" && c.from != null && c.from == ed.path) followMove(c.from, c.path)
             if (c.path == ed.path || c.from == ed.path) refreshOpen()
         }
     }
@@ -1015,6 +1049,7 @@ fun NoteScreen(
                     is QueuedSave.Saved -> {
                         readEditor(flush = false)
                         val applied = ed.acknowledge(outcome)
+                        if (applied) showPath()
                         if (applied && !ed.dirty && status == "Offline, will save") status = "Saved"
                         applied
                     }
@@ -1030,8 +1065,10 @@ fun NoteScreen(
         }
     }
     LaunchedEffect(ed) {
-        NoteSaver.metaCompleted.collect { note ->
-            if (note.path != ed.path || !ed.loaded) return@collect
+        NoteSaver.metaCompleted.collect { (from, note) ->
+            if (!ed.loaded) return@collect
+            if (note.path != ed.path && from == ed.path) followMove(from, note.path)
+            if (note.path != ed.path) return@collect
             ed.pendingMeta = null
             if (ed.liveMode) {
                 applyMeta(note)
@@ -1267,6 +1304,10 @@ fun NoteScreen(
                 is MetaResult.Saved -> {
                     ed.pendingMeta = null
                     val n = result.note
+                    if (ed.path == p && ed.queued == null) {
+                        ed.movedTo(n.path)
+                        showPath()
+                    }
                     if (!ed.liveMode) {
                         // Keep anything typed while the server rewrote the frontmatter.
                         readEditor()
