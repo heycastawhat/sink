@@ -862,6 +862,17 @@ describe("notes", () => {
     }
   });
 
+  test("a share link takes no images while its note is in the trash", async () => {
+    const token = await login();
+    await send(token, "POST", "/api/notes", { title: "Open", content: "hi\n" });
+    const share = (await (await send(token, "POST", "/api/notes/share", { path: "Open.md", editable: true })).json()) as any;
+    await send(token, "DELETE", q("Open.md"));
+    const form = new FormData();
+    form.set("file", new File([png], "x.png"));
+    expect((await setup.app.request(`/api/public/share/${share.id}/attachment`, { method: "POST", body: form })).status).toBe(404);
+    expect(existsSync(file("attachments"))).toBe(false);
+  });
+
   for (const how of ["created", "moved"]) {
     test(`a note ${how} where a shared one was removed outside Sink isn't public through the old link`, async () => {
       const token = await login();

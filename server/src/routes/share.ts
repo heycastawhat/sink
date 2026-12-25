@@ -207,7 +207,7 @@ export function publicShareRoutes(spaces: () => Space[]) {
   const allowedUploads = rateLimit(30, 60 * 60_000);
   app.post("/share/:id/attachment", async (c) => {
     const id = c.req.param("id");
-    const found = find(id);
+    const found = await shared(id);
     if (!found?.share.editable) return c.json({ error: "not found" }, 404);
     if (!allowedUploads(clientIp(c))) return c.json({ error: "too many images, try again later" }, 429);
     if (Number(c.req.header("content-length") ?? 0) > MAX_SHARE_UPLOAD + 64 * 1024) return c.json({ error: "too large" }, 413);
