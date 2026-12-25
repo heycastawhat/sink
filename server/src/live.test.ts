@@ -170,6 +170,30 @@ const write = (path: string, content: string, baseHash: string, doc?: Y.Doc) =>
   });
 
 describe("live editing", () => {
+  test("typing not written yet goes to the trash with its note, and back", async () => {
+    const note = await put("Bin.md", "hello\n");
+    const c = await open("Bin.md");
+    const room = () => (liveFor(s.vault).room("Bin.md") as any).str as string;
+    c.insert(5, " world");
+    await until(() => room().includes("world"), "typing");
+    const del = (q: string) => s.app.request(`/api/notes/file?path=Bin.md${q}`, { method: "DELETE", headers: { authorization: `Bearer ${s.token}` } });
+    expect((await del(`&base_hash=${note.hash}`)).status).toBe(409);
+    c.insert(0, "oh ");
+    await until(() => room().startsWith("oh"), "typing");
+    const { trashed_to } = (await (await del("")).json()) as { trashed_to: string };
+    expect(file(trashed_to)).toBe("oh hello world\n");
+  });
+
+  test("an old path that had another note since doesn't lead to the one moved from it", async () => {
+    await put("Was.md", "first\n");
+    await open("Was.md");
+    await post("/api/notes/move", { from: "Was.md", to: "Now.md" });
+    expect(await liveFor(s.vault).locate("Was.md")).toBe("Now.md");
+    await put("Was.md", "second\n");
+    await s.vault.trash("Was.md");
+    expect(liveFor(s.vault).locate("Was.md")).rejects.toThrow();
+  });
+
   test("a revoked sign-in's open socket can't go on editing", async () => {
     await put("Revoked.md", "hello\n");
     const phone = s.auth.issueToken("Lost phone", "abc123");

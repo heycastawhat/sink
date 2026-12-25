@@ -1802,7 +1802,8 @@ describe("notes", () => {
     const expected_subject = "abc123";
     const make = (token: string) => send(token, "POST", "/api/notes", { title: "Mine", content: "mine", expected_subject });
     const save = (token: string) => send(token, "PUT", q("Saved.md"), { content: "mine", base_hash: null, expected_subject });
-    for (const write of [make, save]) {
+    const todo = (token: string) => send(token, "POST", "/api/todos", { text: "mine", expected_subject });
+    for (const write of [make, save, todo]) {
       expect((await write(second)).status).toBe(412);
       expect((await write(first)).ok).toBe(true);
     }
@@ -1810,6 +1811,46 @@ describe("notes", () => {
     const live = (token: string) => get(token, `/api/live?path=Saved.md&subject=${expected_subject}`);
     expect((await live(second)).status).toBe(412);
     expect((await live(first)).status).toBe(426);
+  });
+
+  test("a new note's text saved over an earlier try isn't made again when that reply is lost too", async () => {
+    const token = await login();
+    const make = async (content: string) => (await (await send(token, "POST", "/api/notes", { title: "Draft", content, client_id: "d1" })).json()) as any;
+    const first = await make("draft");
+    await send(token, "PUT", q(first.path), { content: "draft more", base_hash: first.hash });
+    expect((await make("draft more")).path).toBe(first.path);
+    expect(existsSync(file("Draft 1.md"))).toBe(false);
+  });
+
+  test("an id used for a note doesn't answer for a todo, or for another kind of token", async () => {
+    const token = await login();
+    await send(token, "POST", "/api/notes", { title: "Secret", content: "---\nprivate: true\n---\nx", client_id: "same" });
+    const extension = setup.auth.issueToken("extension", "abc123", "extension");
+    const res = await send(extension, "POST", "/api/todos", { text: "buy milk", client_id: "same" });
+    expect(await res.json()).toMatchObject({ path: "Todo.md", raw: "- [ ] buy milk" });
+  });
+
+  test("a share link doesn't open a different note put where the shared one was deleted", async () => {
+    const token = await login();
+    writeFileSync(file("Plan.md"), "shared");
+    await setup.vault.scan();
+    const { id } = (await (await send(token, "POST", "/api/notes/share", { path: "Plan.md" })).json()) as any;
+    expect((await setup.app.request(`/api/public/share/${id}`)).status).toBe(200);
+    rmSync(file("Plan.md"));
+    await setup.vault.scan();
+    writeFileSync(file("Plan.md"), "---\nprivate: true\n---\nsecret");
+    await setup.vault.scan();
+    expect((await setup.app.request(`/api/public/share/${id}`)).status).toBe(404);
+  });
+
+  test("two files trashed at once never take the same name there", async () => {
+    await login();
+    for (const [name, text] of [["A.md", "old"], ["A.md", "new"], ["A 1.md", "one"]] as const) {
+      writeFileSync(file(name), text);
+      if (text === "old") await setup.vault.trash(name);
+    }
+    const [a, b] = await Promise.all([setup.vault.trash("A.md"), setup.vault.trash("A 1.md")]);
+    expect([a, b].map((t) => readFileSync(file(t.trashed_to), "utf8"))).toEqual(["new", "one"]);
   });
 
   test("symlinks can't reach outside the vault", async () => {

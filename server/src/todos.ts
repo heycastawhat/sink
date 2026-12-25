@@ -3,6 +3,7 @@ import { once } from "./once";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { AuthEnv } from "./auth";
+import { switched } from "./switched";
 import { localIso, localTime } from "./time";
 import { VaultError, type Vault } from "./notes";
 
@@ -483,6 +484,7 @@ const addBody = z.object({
   // For a todo typed offline and sent later: adds it once however often it's sent, and "tomorrow" counts from `today`.
   client_id: z.string().max(100).optional(),
   today: isoDate.optional(),
+  expected_subject: z.string().optional(),
 });
 /** The most the Todos list returns; `truncated` says when there were more, so a long list isn't mistaken for the whole one. */
 export const TODO_LIMIT = 2000;
@@ -628,7 +630,9 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
   app.post("/todos", async (c) => {
     const body = addBody.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid body" }, 400);
-    const { path = TODO_FILE, natural, client_id, today: typedOn, ...given } = body.data;
+    const { path = TODO_FILE, natural, client_id, today: typedOn, expected_subject, ...given } = body.data;
+    const refused = switched(c, expected_subject);
+    if (refused) return refused;
     const { text, due, every, ...read }: { text: string; due?: string; time?: string; every?: string } =
       natural && !given.due ? parseQuick(given.text, typedOn ?? today()) : given;
     const time = given.time ?? read.time;
@@ -653,7 +657,7 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
       }
     };
     try {
-      return c.json(await once(db, client_id, add), 201);
+      return c.json(await once(db, client_id && `todo:${c.get("scope")}:${client_id}`, add), 201);
     } catch (err) {
       if (err instanceof VaultError) return c.json({ error: err.message }, err.status);
       throw err;

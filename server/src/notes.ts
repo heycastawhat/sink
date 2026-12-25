@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter } from "node:events";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
@@ -713,6 +713,8 @@ export class Vault {
         const row = this.db.query<{ indexed_at: number }, [string]>("SELECT indexed_at FROM notes WHERE path = ?").get(path);
         if (!row || row.indexed_at > started) continue;
         this.unindex(path);
+        // The next note to be put here isn't the one that was shared.
+        this.db.query("DELETE FROM shares WHERE path = ?").run(path);
         result.removed++;
         this.emit({ type: "note.deleted", path, source: "external", private: known.get(path)!.private === 1 });
       }
@@ -1151,6 +1153,8 @@ export class Vault {
       const content = await readFile(abs, "utf8");
       const hash = sha256(content);
       const row = this.db.query<{ hash: string }, [string]>("SELECT hash FROM notes WHERE path = ?").get(path);
+      // Renamed as it was read: indexing it here again would forget where it went.
+      if (!row && !existsSync(abs)) throw new VaultError(404, "note not found");
       // Edited outside Sink since the last scan.
       const m = row?.hash === hash ? meta(this.row(path)!) : this.index(path, content, st.size, Math.floor(st.mtimeMs), hash);
       // The next scan will find it indexed already, so this is the only chance to tell anyone. (A save under way here
@@ -1579,10 +1583,15 @@ export class Vault {
     }
   }
 
+  /** Has what's typed live in a note (or a folder's notes) written first, so it goes to the trash with it. */
+  beforeTrash?: (path: string) => Promise<void>;
+
   /** A sync deletion shares the save lock so a newer write can't slip between the hash check and rename. */
   async trash(path: string, baseHash?: string): Promise<{ trashed_to: string }> {
     path = cleanPath(path, "file");
-    return this.lockedAll([path], () => this.trashNow(path, baseHash));
+    await this.beforeTrash?.(path);
+    // One at a time: two could pick the same free name in the trash.
+    return this.lockedAll([path, TRASH], () => this.trashNow(path, baseHash));
   }
 
   private async trashNow(path: string, baseHash?: string): Promise<{ trashed_to: string }> {

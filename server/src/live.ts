@@ -870,12 +870,13 @@ export class Room {
 export class LiveHub {
   private rooms = new Map<string, Room>();
   private opening = new Map<string, Promise<Room>>();
-  /** Where notes were moved to lately, for clients still asking for the old path. */
-  private moves = new Map<string, string>();
   stopping = false;
 
   constructor(readonly vault: Vault) {
     vault.events.on("event", (e: VaultEvent) => this.onEvent(e));
+    vault.beforeTrash = async (path) => {
+      await Promise.all([...this.rooms.values()].filter((r) => r.path === path || r.path.startsWith(path + "/")).map((r) => r.save()));
+    };
     vault.db.exec("DELETE FROM live_updates WHERE guid NOT IN (SELECT guid FROM live_docs)");
     // Typing the server went down with: into the files now, not whenever someone opens those notes again.
     for (const { path } of vault.db.query<{ path: string }, []>("SELECT path FROM live_docs WHERE guid IN (SELECT guid FROM live_updates)").all())
@@ -884,8 +885,6 @@ export class LiveHub {
 
   private onEvent(e: VaultEvent) {
     if (e.type === "note.moved") {
-      this.moves.set(e.from, e.path);
-      if (this.moves.size > 1000) this.moves.delete(this.moves.keys().next().value!);
       this.vault.db.query("DELETE FROM live_docs WHERE path = ?").run(e.path);
       this.vault.db.query("UPDATE live_docs SET path = ? WHERE path = ?").run(e.path, e.from);
       const room = this.rooms.get(e.from);
@@ -962,12 +961,12 @@ export class LiveHub {
   async locate(path: string): Promise<string> {
     path = cleanPath(path, "note");
     await this.vault.settled(path);
-    for (const seen = new Set<string>(); ; ) {
-      const err = await this.vault.read(path).then(() => null, (err) => err);
-      if (!err) return path;
-      const to = this.moves.get(path);
-      if (!(err instanceof VaultError && err.status === 404) || !to || seen.has(to)) throw err;
-      seen.add((path = to));
+    try {
+      return (await this.vault.read(path)).path;
+    } catch (err) {
+      const to = err instanceof VaultError && err.status === 404 && (await this.vault.movedTo(path));
+      if (!to) throw err;
+      return to;
     }
   }
 

@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { extname } from "node:path";
 import { z } from "zod";
 import type { AuthEnv } from "../auth";
+import { switched } from "../switched";
 import { liveFor } from "../live";
 import { cleanPath, COLORS, isBoard, parseNote, parseSearch, sha256, toFtsQuery, VaultError, type Vault } from "../notes";
 import { once } from "../once";
@@ -93,9 +94,6 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
     return (next.publish && !was?.publish) || (next.searchable && !was?.searchable);
   };
   const app = new Hono<AuthEnv>();
-  const switched = (c: Context<AuthEnv>, expected?: string) =>
-    expected !== undefined && expected !== c.get("subject") ? c.json({ error: "The signed-in account changed" }, 412) : null;
-
   /**
    * Vault errors become their status; the 409 on a stale save carries the file as it is now. One about `note` (a path)
    * says where it is now if it moved.
@@ -242,12 +240,14 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
       if (refused) return refused;
       if (await publishes(c, null, content)) return c.json({ error: "not allowed with this token" }, 403);
       const create = () => vault.create(folder, title, content);
-      const made = await once(vault.db, client_id, create);
-      if (!client_id || made.hash === sha256(content)) return c.json(made, 201);
+      const id = client_id && `note:${c.get("scope")}:${client_id}`;
+      const made = await once(vault.db, id, create);
+      const hash = sha256(content);
+      if (!id || made.hash === hash) return c.json(made, 201);
       // An earlier try got through and there's been more typing since. The reply has what the note holds, to save over;
       // if that has changed elsewhere, this text gets a note of its own.
       const now = await vault.read(made.path).catch(() => null);
-      return c.json(now?.hash === made.hash ? now : await once(vault.db, `${client_id}:${sha256(content)}`, create), 201);
+      return c.json(now && [made.hash, hash].includes(now.hash) ? now : await once(vault.db, `${id}:${hash}`, create), 201);
     }),
   );
 
