@@ -184,25 +184,30 @@ function relative(ts) {
 // ---------- grid ----------
 
 let listing = null;
+let listSeq = 0;
+let listShown = 0;
 export function loadNotes() {
   return (listing = listNotes());
 }
 
 async function listNotes() {
+  const seq = ++listSeq;
+  const searched = searchSeq;
+  // "#tag" alone: exactly the notes tagged that, which the list itself tells.
+  const tag = /^#([\p{L}\p{N}_/-]+)$/u.exec(state.q ?? '');
   try {
-    const { notes, folders, files = [] } = await api.notes();
+    // A search on screen runs again too: a note renamed, moved, restored or newly matching is in it like any other.
+    const [{ notes, folders, files = [] }, found] = await Promise.all([api.notes(), state.results && !tag ? api.searchNotes(state.q) : null]);
+    // A reply slower than a later one's is older than what's shown.
+    if (seq < listShown) return;
+    listShown = seq;
     state.notes = notes;
     state.files = files;
     state.folders = folders;
     state.loaded = true;
-    // Search results are copies from when the search ran: bring them up to date (a new colour, a pin, a note
-    // trashed or moved away), keeping each one's snippet. A tag search is simply run again.
-    const tag = /^#([\p{L}\p{N}_/-]+)$/u.exec(state.q ?? '');
-    if (state.results && tag) state.results = tagged(tag[1]);
-    else if (state.results) {
-      const byPath = new Map(notes.map((n) => [n.path, n]));
-      state.results = state.results.flatMap((r) => (byPath.has(r.path) ? [{ ...r, ...byPath.get(r.path), snippet: r.snippet }] : []));
-      state.fileResults = state.fileResults?.filter((r) => fileOf(r.path));
+    if (searched === searchSeq) {
+      if (state.results && tag) state.results = tagged(tag[1]);
+      else if (found) [state.results, state.fileResults] = [found.items, found.files ?? []];
     }
   } catch (err) {
     if (err instanceof Unauthorized) throw err;
@@ -610,7 +615,7 @@ const opened = {
   },
   rename(from, to) {
     const map = this.read();
-    if (!(from in map)) return;
+    if (from === to || !(from in map)) return;
     map[to] = map[from];
     delete map[from];
     this.write(map);
@@ -766,9 +771,12 @@ async function moveFolderTo(folder, to) {
   if (to === folder) return;
   try {
     const { path } = await api.moveNote(folder, to);
-    for (const notePath of [...recentRevisions.keys()]) {
-      if (notePath.startsWith(folder + '/')) repathRevision(notePath, path + notePath.slice(folder.length));
-    }
+    const move = (paths, to) => {
+      for (const p of paths) if (p.startsWith(folder + '/')) to(p, path + p.slice(folder.length));
+    };
+    move([...recentRevisions.keys()], repathRevision);
+    move(ownEntries(localStorage, draftPrefix, draftOwner).map(([p]) => p), moveUnsaved);
+    move(Object.keys(opened.read()), (from, to) => opened.rename(from, to));
     await loadNotes();
     if (state.folder === folder || state.folder.startsWith(folder + '/')) navigate(folderHash(path + state.folder.slice(folder.length)));
     return path;
@@ -800,6 +808,8 @@ async function moveFolder(folder) {
 /** Folders go to the trash whole; Undo brings the whole folder back. */
 async function deleteFolder(folder) {
   const n = notesIn(folder);
+  // A note open from it (Split) goes with everything typed, or that would come back as a conflict copy.
+  await flush();
   try {
     const { trashed_to } = await api.trashNote(folder);
     navigate(folderHash(folderOf(folder)));
@@ -984,12 +994,23 @@ function wireGrid() {
     const b = body.value.replace(/\s+$/, '');
     if (!t && !b.trim()) return reset();
     reset();
+    const id = newId();
+    const { folder } = state;
     // With no title, the first line is the title, as in the editor (unless it's a list or other markup).
     const content = t ? `# ${t}\n\n${b}${b ? '\n' : ''}` : /^[^\s#\-*+>|`!\[%=<~_\d]/u.test(b) ? `# ${b.replace(/\n+/, '\n\n')}\n` : `${b}\n`;
     try {
-      await api.createNote({ folder: state.folder, title: t || b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, '').slice(0, 60), content });
+      await api.createNote({ folder, client_id: id, title: t || b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, '').slice(0, 60), content });
       await loadNotes();
     } catch (err) {
+      const signedOut = err instanceof Unauthorized;
+      if (draftOwner != null && (signedOut || unreachable(err))) {
+        try {
+          queue(draftOwner, id, { kind: 'note', folder, text: content });
+          toast('Kept here, and added once the server can be reached');
+          if (!signedOut) return;
+        } catch {}
+      }
+      if (signedOut) throw err;
       toast(`Couldn't save: ${err.message}`);
       title.value = t;
       body.value = b;
@@ -1242,6 +1263,7 @@ const screen = {
   live: null, // the live co-editing session (live.js), while the note is open on the server for it
   deletedGuid: null,
   retainedDraft: null, // the stash of a conflict copy that failed on opening, kept while live saves clear the rest
+  stashed: null, // the draft kept for this note, as this editor last wrote or restored it
   restoredLiveDraft: undefined, // after a restore, only clear drafts this session wrote
 };
 
@@ -1286,9 +1308,12 @@ function linkTargets() {
 /** The note a [[link]] means, as Obsidian finds it: by path, then file name, then title. */
 function findLinked(target) {
   const lower = target.split('#')[0].replace(/\.md$/i, '').trim().toLowerCase();
+  const name = lower.split('/').pop();
   return (
     state.notes.find((n) => n.path.toLowerCase() === `${lower}.md`) ??
-    state.notes.find((n) => fileName(n.path).toLowerCase() === lower.split('/').pop()) ??
+    state.notes.find((n) => fileName(n.path).toLowerCase() === name) ??
+    // A board's link has its `.excalidraw`.
+    state.notes.find((n) => n.path.split('/').pop().toLowerCase() === `${name}.md`) ??
     state.notes.find((n) => n.title.toLowerCase() === lower)
   );
 }
@@ -1296,6 +1321,17 @@ function findLinked(target) {
 async function openLink(target, { external } = {}) {
   if (external) return window.open(target, '_blank', 'noopener');
   const name = target.split('#')[0].replace(/\.md$/i, '').trim();
+  // [[#Heading]]: further up or down this note.
+  if (!name) {
+    const heading = target.split('#').pop().trim().toLowerCase();
+    const line = screen.editor.getText().split('\n').findIndex((l) => /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(l)?.[1].toLowerCase() === heading);
+    if (line >= 0) screen.editor.goToLine(line);
+    return;
+  }
+  if (isPdf(name)) return viewPdf({ title: name.split('/').pop(), url: api.attachmentUrl(name), name: name.split('/').pop() });
+  // Before the list is in, every link looks like one to a note that doesn't exist yet.
+  if (!state.loaded) await loadNotes();
+  if (!state.loaded) return;
   const hit = findLinked(target);
   await flush();
   if (hit) return navigate(noteHash(hit.path));
@@ -1520,10 +1556,14 @@ function holdNote(path) {
   return held.ready;
 }
 
-/** Keeps unsaved text in the browser, so a crash or a dead NAS doesn't lose it. */
-function stashUnsaved() {
+/**
+ * Keeps unsaved text in the browser, so a crash or a dead NAS doesn't lose it. `closing`: no editor will hold it after
+ * this. There's one draft per note, so when tabs have different unsent edits, one that's closing or closed is kept as
+ * a conflict copy instead of being written over.
+ */
+function stashUnsaved(closing = false) {
   holdNote(screen.path);
-  if (!dirty()) return live() ? clearLiveDraft() : clearUnsaved(screen.path);
+  if (!dirty()) return live() ? clearLiveDraft() : clearSaved();
   let { hash: base } = screen;
   let text = screen.editor.getText();
   const revision = recentRevisions.get(screen.path);
@@ -1535,8 +1575,15 @@ function stashUnsaved() {
     text = frontmatterOf(revision.content) + bodyOf(text);
   }
   try {
-    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now() });
+    const raw = rawUnsaved(screen.path);
+    const other = raw === screen.stashed ? null : parseUnsaved(raw);
+    if (other && other.text !== text && other.text !== screen.saved && draftOwner != null && (closing || other.closed)) {
+      queue(draftOwner, newId(), { kind: 'note', folder: screen.folder, title: conflictTitle(screen.path), text: other.closed ? other.text : text });
+      if (!other.closed) return;
+    }
+    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now(), closed: closing || undefined });
     localStorage.setItem(draftKey(screen.path), draft);
+    screen.stashed = draft;
     if (live() && screen.restoredLiveDraft !== undefined) screen.restoredLiveDraft = draft;
   } catch {}
 }
@@ -1546,6 +1593,11 @@ function clearUnsaved(path, owner = draftOwner) {
     localStorage.removeItem(draftKey(path, owner));
     if (hadDraft && owner != null && owner === draftOwner && pendingMeta(owner).has(path)) retryPendingMeta();
   } catch {}
+}
+/** The open note is saved, so its draft can go, unless it's what a tab closed since had still to send. */
+function clearSaved() {
+  const raw = rawUnsaved(screen.path);
+  if (raw === screen.stashed || !parseUnsaved(raw)?.closed) clearUnsaved(screen.path);
 }
 function moveUnsaved(from, to) {
   const raw = rawUnsaved(from);
@@ -1588,7 +1640,7 @@ function clearLiveDraft() {
     if (screen.restoredLiveDraft && rawUnsaved(screen.path) === screen.restoredLiveDraft) clearUnsaved(screen.path);
     return;
   }
-  if (!screen.retainedDraft || rawUnsaved(screen.path) !== screen.retainedDraft) clearUnsaved(screen.path);
+  if (!screen.retainedDraft || rawUnsaved(screen.path) !== screen.retainedDraft) clearSaved();
 }
 
 /** Notes with unsaved edits in this browser, except the one open here (its editor is seeing to them). */
@@ -1654,7 +1706,7 @@ async function sendTodo(owner, item) {
 async function sendNewNote(owner, item) {
   // Open here, or about to be: the editor saves it.
   if ((screen.editor && !screen.path && screen.draftId === item.id) || location.hash.includes(item.id)) return false;
-  const made = await api.createNote({ folder: item.folder, title: draftTitle(item.text), content: item.text, client_id: item.id });
+  const made = await api.createNote({ folder: item.folder, title: item.title ?? draftTitle(item.text), content: item.text, client_id: item.id });
   // An earlier try had got through: `content` is what it saved.
   if (made.content != null && normalizeLineEndings(made.content) !== item.text) await api.saveNote(made.path, item.text, made.hash);
   unqueue(owner, item.id, item);
@@ -1740,13 +1792,21 @@ export const insertImages = (files) => screen.editor?.insertFiles?.(files);
 export async function moveOpenNote(folder) {
   await flush();
   if (!screen.path || folder === screen.folder) return;
-  const moved = await moveNoteTo(screen.path, folder);
-  if (!moved) return applyLook();
-  opened.rename(screen.path, moved);
-  Object.assign(screen, { path: moved, folder: folderOf(moved) });
-  history.replaceState(history.state, '', noteHash(moved));
-  applyLook();
+  const from = screen.path;
+  const moved = await moveNoteTo(from, folder);
+  if (moved) relocate(from, moved);
+  else applyLook();
   loadNotes();
+}
+
+/** The open note's file moved. False if it isn't the open one any more: you can leave while the move is on its way. */
+function relocate(from, path) {
+  // The change stream may have said so first.
+  if (screen.path !== from && screen.path !== path) return false;
+  Object.assign(screen, { path, folder: folderOf(path) });
+  history.replaceState(history.state, '', noteHash(path));
+  applyLook();
+  return true;
 }
 
 /** A note that doesn't start with a heading has no title on the page: show its name above it, as Obsidian does. */
@@ -1776,15 +1836,18 @@ function rememberTab() {
 let openSeq = 0;
 // A note is on its way: the desktop layouts keep the page hidden until it has loaded, and leaving meanwhile cancels it.
 let opening = false;
+// The open note is on its way out, but still up until its last save is through.
+let closing = false;
 export async function openNote(path, { line } = {}) {
   // Already open, unless another note is on its way in: then this one has to win, so it opens again.
-  if (screen.path === path && !$('note-screen').hidden && !opening) {
+  if (screen.path === path && !$('note-screen').hidden && !opening && !closing) {
     if (line != null) screen.editor.goToLine(line);
     return;
   }
   // A later open (a quick Back, a second click) wins; this one stops at its next await.
   const seq = ++openSeq;
   opening = true;
+  closing = false;
   const switching = tabbed() && screen.editor && screen.path !== path;
   let offline = false;
   const draft = rawUnsaved(path);
@@ -1817,7 +1880,7 @@ export async function openNote(path, { line } = {}) {
     if (draft && !rawUnsaved(note.path)) note = await read();
     if (seq !== openSeq) return;
     const content = normalizeLineEndings(note.content);
-    Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false });
+    Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, stashed: null });
     adoptLegacyDraft({ path: note.path, hash: note.hash, content });
     const liveDraft = recentRevisions.get(note.path)?.liveDraft;
     rememberRevision(note.mtime);
@@ -1841,6 +1904,7 @@ export async function openNote(path, { line } = {}) {
         if (!offline || matchingBase) clearUnsaved(note.path);
       } else if (matchingBase) {
         text = draftText;
+        screen.stashed = rawUnsaved(note.path);
         toast('Restored unsaved changes');
       } else if (!offline) {
         // The note changed elsewhere since: keep them as a sibling note, like a conflict.
@@ -2073,9 +2137,14 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
   // A note still loading doesn't land on top of the draft.
   const seq = ++openSeq;
   const route = location.hash;
-  opening = false;
+  opening = closing = false;
   await closeEditor();
-  if (seq !== openSeq || location.hash !== route) return;
+  if (seq !== openSeq) return;
+  if (location.hash !== route) {
+    // Back and Forward while the draft was saving: it's a note now, and its address says which.
+    const path = /^#\/n\/([^?]+)/.exec(location.hash)?.[1];
+    return path && openNote(path.split('/').map(decodeURIComponent).join('/'));
+  }
   if (validDraftId(id)) {
     const draft = readNewDraft(id) ?? waiting(draftOwner).find((item) => item.id === id);
     if (draft) ({ folder, text } = draft);
@@ -2084,7 +2153,7 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
   } else id = newId();
   // Clean shared text out of the address once it's in the draft.
   history.replaceState(history.state, '', draftHash(folder, id));
-  Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true });
+  Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true, stashed: null });
   const show = () => {
     showScreen();
     mountEditor(text);
@@ -2232,7 +2301,7 @@ function afterSave() {
     setStatus('Editing…');
     screen.timer = setTimeout(save, SAVE_DELAY);
   } else {
-    clearUnsaved(screen.path);
+    clearSaved();
     setStatus('Saved');
   }
 }
@@ -2417,10 +2486,10 @@ async function closeEditor() {
   // Another open or close finished it while the save was out.
   if (!screen.editor) return;
   if (dirty() && screen.path) {
-    stashUnsaved();
+    stashUnsaved(true);
     const revision = recentRevisions.get(screen.path);
     const snapshot = live()?.snapshot();
-    if (revision && snapshot) {
+    if (revision && snapshot && rawUnsaved(screen.path) === screen.stashed) {
       revision.liveDraft = { stash: rawUnsaved(screen.path), snapshot, base: { hash: screen.hash, content: screen.saved } };
     }
   }
@@ -2458,14 +2527,19 @@ export async function closeNote() {
   // A note still loading stays shut.
   const seq = ++openSeq;
   opening = false;
+  closing = true;
   if (desk() && !tabbed() && !noteHidden()) {
     // Shrinks back into its card while it still has its words; the editor goes once it's out of sight.
     const path = screen.path;
     await flush();
-    await morph(path, hideScreen);
+    // Another note opened meanwhile takes over the screen, and closes this one itself.
+    if (seq !== openSeq) return;
+    await morph(path, () => seq === openSeq && hideScreen());
+    if (seq !== openSeq) return;
   }
   await closeEditor();
   if (seq !== openSeq) return;
+  closing = false;
   hideScreen();
   loadNotes();
 }
@@ -2646,12 +2720,6 @@ function wireScreen() {
     setMeta({ color: b.dataset.color || null });
   });
 
-  const relocate = (path) => {
-    opened.rename(screen.path, path);
-    Object.assign(screen, { path, folder: folderOf(path) });
-    history.replaceState(history.state, '', noteHash(path));
-    applyLook();
-  };
   // Keep's Archive: one tap moves the note into Archive/ and goes back to the grid, with Undo. In Archive, it
   // moves the note back to the top level.
   // The less used actions live in a menu under ⋮, so the bar fits a phone.
@@ -2685,10 +2753,11 @@ function wireScreen() {
     const archived = /^archive\//i.test(from);
     const moved = await moveNoteTo(from, archived ? '' : 'Archive');
     if (!moved) return;
-    relocate(moved);
-    // Back to the grid it came from, not into Archive.
-    screen.folder = folderOf(from);
-    back();
+    if (relocate(from, moved)) {
+      // Back to the grid it came from, not into Archive.
+      screen.folder = folderOf(from);
+      back();
+    }
     await loadNotes();
     toast(archived ? 'Unarchived' : 'Archived', {
       action: 'Undo',
@@ -2709,9 +2778,10 @@ function wireScreen() {
       createFolder: (path) => api.createFolder(path),
     });
     if (dest === null || dest === screen.folder) return;
-    const moved = await moveNoteTo(screen.path, dest);
+    const from = screen.path;
+    const moved = await moveNoteTo(from, dest);
     if (moved) {
-      relocate(moved);
+      relocate(from, moved);
       toast(`Moved to ${dest ? dest.split('/').pop() : 'Notes'}`);
     }
   });
@@ -2742,8 +2812,9 @@ function wireScreen() {
     try {
       const { path } = await api.moveNote(from, to);
       repathRevision(from, path);
-      clearUnsaved(from);
-      relocate(path);
+      moveUnsaved(from, path);
+      opened.rename(from, path);
+      relocate(from, path);
     } catch (err) {
       toast(err.status === 409 ? `There's already a note called “${name}” here` : err.status === 400 ? 'Names can’t start with a dot or contain \\ : * ? " < > |' : err.message);
     }
@@ -2827,6 +2898,8 @@ function wireScreen() {
   });
 
   $('note-delete').addEventListener('click', async () => {
+    // Its first save may be making the file right now.
+    if (!screen.path) await screen.saving;
     if (!screen.path) {
       clearNewDraft();
       screen.editor.setText('');
@@ -2835,13 +2908,17 @@ function wireScreen() {
     }
     // No "are you sure?": the snackbar's Undo (and the Trash page) put it back.
     await flush();
+    const { path, editor } = screen;
     try {
-      const { trashed_to } = await api.trashNote(screen.path);
-      recentRevisions.delete(screen.path);
-      clearUnsaved(screen.path);
-      screen.saved = screen.editor.getText();
+      const { trashed_to } = await api.trashNote(path);
+      recentRevisions.delete(path);
+      clearUnsaved(path);
       toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to) });
-      back();
+      // Unless you've gone somewhere else while it was on its way.
+      if (screen.editor === editor) {
+        screen.saved = editor.getText();
+        back();
+      }
       loadNotes();
     } catch (err) {
       toast(err.message);
@@ -2853,9 +2930,9 @@ function wireScreen() {
     if (!dirty() || !screen.path) return;
     if (live()) {
       if (screen.live.connected) return screen.live.sendNow();
-      return stashUnsaved();
+      return stashUnsaved(true);
     }
-    stashUnsaved();
+    stashUnsaved(true);
     if (screen.deletedGuid) return;
     api.saveNote(screen.path, screen.editor.getText(), screen.hash, { keepalive: true }).catch(() => {});
   });

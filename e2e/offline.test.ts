@@ -273,3 +273,107 @@ s.it("the todos badge stays when the list refreshes", async () => {
   await Bun.sleep(1500);
   expect(await badge.count()).toBe(1);
 });
+
+s.it("a note taken on the home screen offline is kept, and added once", async () => {
+  const p = await profile();
+  const page = await p.open("#/notes/Quick");
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await p.cut();
+  await page.locator("#take-body").click();
+  await page.locator("#take-body").fill("Buy stamps");
+  await page.locator("#view-title").click();
+  await page.locator("#sync-status", { hasText: "1 change waiting" }).waitFor();
+  await page.close();
+  await p.restore();
+  await p.open("#/notes");
+  await eventually(() => expect(s.sink.read("Quick/Buy stamps.md")).toBe("# Buy stamps\n"));
+  expect(s.sink.files().filter((f) => f.startsWith("Quick/"))).toHaveLength(1);
+});
+
+s.it("a note taken after the session ended is kept for signing in again", async () => {
+  const p = await profile();
+  const page = await p.open("#/notes/Expired");
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  const cookies = await p.context.cookies();
+  await p.context.clearCookies();
+  await page.locator("#take-body").click();
+  await page.locator("#take-body").fill("Call the bank");
+  await page.locator("#view-title").click();
+  await page.locator("#login").waitFor();
+  await p.context.addCookies(cookies);
+  await page.reload();
+  await eventually(() => expect(s.sink.read("Expired/Call the bank.md")).toBe("# Call the bank\n"));
+});
+
+s.it("renaming a folder takes its notes' unsent edits and Recent times along", async () => {
+  await s.sink.note("Old name/Note.md", "# N\n\nStart");
+  // Without Web Locks (plain http) a closed note's draft waits for the note to be opened.
+  const p = await profile(() => {
+    Object.defineProperty(navigator, "locks", { value: undefined });
+  });
+  const page = await p.open("#/n/Old name/Note.md");
+  await page.locator(editor).click();
+  await Bun.sleep(800);
+  await p.cut();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" EDIT");
+  await page.evaluate(() => void (location.hash = "#/notes/Old%20name"));
+  await page.locator("#note-screen").waitFor({ state: "hidden" });
+  await p.restore(page);
+  await page.locator('[data-folder-act="rename"]').click();
+  await page.locator("dialog input").fill("New name");
+  await page.keyboard.press("Enter");
+  await eventually(async () => expect(await page.evaluate(() => location.hash)).toBe("#/notes/New%20name"));
+  expect(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem("sink:opened")!)))).toEqual(["New name/Note.md"]);
+  await page.locator('.note-card[data-path="New name/Note.md"]').click();
+  await eventually(() => expect(s.sink.read("New name/Note.md")).toBe("# N\n\nStart EDIT"));
+});
+
+for (const second of ["before", "after"]) {
+  s.it(`two tabs' offline edits to one note are both kept, the second typing ${second} the first closes it`, async () => {
+    const path = `Both ${second}/Note.md`;
+    await s.sink.note(path, "# N\n\nStart");
+    const p = await profile();
+    const [a, b] = [await p.open(`#/n/${path}`), await p.open(`#/n/${path}`)];
+    for (const page of [a, b]) await page.locator("#note-status", { hasText: "Saved" }).waitFor();
+    await p.cut();
+    const type = async (page: Page, text: string) => {
+      await page.locator(editor).click();
+      await page.keyboard.press("Control+End");
+      await page.keyboard.type(text);
+    };
+    await type(a, " from A");
+    if (second === "after") await home(a);
+    await type(b, " from B");
+    if (second === "before") await home(a);
+    await home(b);
+    await p.restore(a, b);
+    const texts = () => s.sink.files().filter((f) => f.startsWith(`Both ${second}/`)).map((f) => s.sink.read(f)).sort();
+    await eventually(() => expect(texts()).toEqual(["# N\n\nStart from A", "# N\n\nStart from B"]));
+    await Bun.sleep(1000);
+    expect(texts()).toHaveLength(2);
+  });
+}
+
+s.it("an edit from a tab closed offline survives the note being typed in where it's still open", async () => {
+  await s.sink.note("Left/Note.md", "# N\n\nStart");
+  const p = await profile();
+  const [a, b] = [await p.open("#/n/Left/Note.md"), await p.open("#/n/Left/Note.md")];
+  for (const page of [a, b]) await page.locator("#note-status", { hasText: "Saved" }).waitFor();
+  await p.cut();
+  await b.locator(editor).click();
+  await b.keyboard.press("Control+End");
+  await b.keyboard.type(" from B");
+  await home(b);
+  await p.restore(a, b);
+  await a.locator("#note-status", { hasText: "Saved" }).waitFor();
+  await a.locator(editor).click();
+  await a.keyboard.press("Control+End");
+  await a.keyboard.type(" from A");
+  await eventually(() => expect(s.sink.read("Left/Note.md")).toBe("# N\n\nStart from A"));
+  await Bun.sleep(500);
+  await home(a);
+  await a.evaluate(() => void window.dispatchEvent(new Event("online")));
+  const texts = () => s.sink.files().filter((f) => f.startsWith("Left/")).map((f) => s.sink.read(f)).sort();
+  await eventually(() => expect(texts()).toEqual(["# N\n\nStart from A", "# N\n\nStart from B"]));
+});
