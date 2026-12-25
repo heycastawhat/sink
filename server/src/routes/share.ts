@@ -195,11 +195,17 @@ export function publicShareRoutes(spaces: () => Space[]) {
   });
 
   /** What a share link's visitor may not do, checked on each live change as on PUT. */
-  const allowFor = (db: Database, shareId: string) => (before: string, after: string) => {
-    if (splitFrontmatter(after).yaml !== splitFrontmatter(before).yaml) return "the text can't change the note's properties";
-    const embeds = allowedEmbeds(db, shareId, before);
-    if ([...embedsOf(after)].some((e) => !embeds.has(e.toLowerCase()))) return "only images pasted here can be added to a shared note";
-    return null;
+  const allowFor = (db: Database, shareId: string) => {
+    // What this visitor took out themselves may go back in: they're moving an image, or undoing.
+    const removed = new Set<string>();
+    return (before: string, after: string) => {
+      if (splitFrontmatter(after).yaml !== splitFrontmatter(before).yaml) return "the text can't change the note's properties";
+      const embeds = allowedEmbeds(db, shareId, before);
+      const left = new Set([...embedsOf(after)].map((e) => e.toLowerCase()));
+      if ([...left].some((e) => !embeds.has(e) && !removed.has(e))) return "only images pasted here can be added to a shared note";
+      for (const e of embedsOf(before)) if (!left.has(e.toLowerCase())) removed.add(e.toLowerCase());
+      return null;
+    };
   };
 
   // An editable link's visitor pasting or dropping an image: it goes in attachments/ under a name nobody else's file
@@ -233,7 +239,7 @@ export function publicShareRoutes(spaces: () => Space[]) {
   // Live: everyone on the link sees changes as they're made. A visitor who gave a name can edit, if the link allows it.
   app.get("/share/:id/live", async (c) => {
     const id = c.req.param("id");
-    const found = find(id);
+    let found = find(id);
     if (!found) return c.json({ error: "not found" }, 404);
     let room: Room;
     try {
@@ -242,20 +248,24 @@ export function publicShareRoutes(spaces: () => Space[]) {
       if (err instanceof LiveError || err instanceof VaultError) return c.json({ error: "not found" }, 404);
       throw err;
     }
+    // Stopped, or made read-only, while the note was opening: nobody in the room yet to be told.
+    found = find(id);
+    if (!found) return c.json({ error: "not found" }, 404);
+    const { db, share } = found;
     const name = (c.req.query("name") ?? "").trim().slice(0, 60);
     let recorded = 0;
     return liveSocketResponse(c, room, {
       principal: `share:${id}:${name}`,
       name: name || "Viewer",
       view: "body",
-      editor: !!found.share.editable && !!name,
-      allow: allowFor(found.db, id),
+      editor: !!share.editable && !!name,
+      allow: allowFor(db, id),
       shareId: id,
       // Who edited last, for the owner's share dialog (as a PUT records it), at most once a minute.
       onEdit: () => {
         if (now() - recorded < 60_000) return;
         recorded = now();
-        found.db.query("UPDATE shares SET edited_by = ?, edited_at = ? WHERE id = ?").run(name, recorded, id);
+        db.query("UPDATE shares SET edited_by = ?, edited_at = ? WHERE id = ?").run(name, recorded, id);
       },
     });
   });

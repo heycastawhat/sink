@@ -478,6 +478,11 @@ export const migrations: string[] = [
     INSERT OR IGNORE INTO private_files SELECT target FROM links WHERE src = old.path;
   END;
   `,
+  // Share links edit a document of their own (just the body), kept beside the note's so it's the same one next time.
+  `
+  ALTER TABLE live_docs ADD COLUMN body_guid TEXT;
+  ALTER TABLE live_docs ADD COLUMN body_state BLOB;
+  `,
 ];
 
 export function openDb(path: string): Database {

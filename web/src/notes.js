@@ -2321,12 +2321,16 @@ function startPolling() {
 let changeTimer;
 let changes = null;
 /** Starts listening, once signed in (a signed-out stream is refused and the browser gives up on it). */
-export function listenForChanges() {
-  if (changes || typeof EventSource === 'undefined') return;
+export function listenForChanges(again = false) {
+  if ((changes && !again) || typeof EventSource === 'undefined') return;
   const source = (changes = new EventSource('/api/events'));
   const status = (state) => document.dispatchEvent(new CustomEvent('sink:sync', { detail: state }));
-  source.addEventListener('error', () => status('reconnecting'));
-  window.addEventListener('online', retryPendingMeta);
+  source.addEventListener('error', () => {
+    status('reconnecting');
+    // The browser retries a dropped connection, but not one that got an error (a proxy's 502 while Sink restarts).
+    if (source.readyState === 2) setTimeout(listenForChanges, 5000, true);
+  });
+  if (!again) window.addEventListener('online', retryPendingMeta);
   source.addEventListener('change', (e) => {
     let change;
     try {
@@ -2349,7 +2353,7 @@ export function listenForChanges() {
   });
   // Every connection starts with "ready". After the first, the stream dropped and came back, and whatever changed
   // in between was never sent: catch up on everything shown.
-  let connected = false;
+  let connected = again;
   source.addEventListener('ready', () => {
     status('online');
     retryPendingMeta();
@@ -2358,6 +2362,7 @@ export function listenForChanges() {
     if (screen.path) refreshOpenNote();
     refreshSoon();
   });
+  if (again) return;
   document.addEventListener('visibilitychange', () => {
     if (screen.deletedGuid && !document.hidden) refreshOpenNote();
   });

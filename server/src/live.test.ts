@@ -477,6 +477,139 @@ describe("live editing", () => {
     expect(s.db.query("SELECT path FROM live_docs").all()).toEqual([]);
   });
 
+  /** The room as it goes when everyone has been away a while. */
+  const idle = async (path: string) => {
+    const room = liveFor(s.vault).room(path)!;
+    await until(() => room.peers.size === 0, "everyone gone");
+    await (room as any).closeIfIdle();
+    expect(liveFor(s.vault).room(path)).toBeUndefined();
+  };
+  const share = async (path: string) => (await (await post("/api/notes/share", { path, editable: true })).json()) as { id: string };
+
+  test("a share link's visitor who was away when the room closed syncs what they typed once", async () => {
+    await put("Visit.md", "---\nsecret: x\n---\nabc\n");
+    const { id } = await share("Visit.md");
+    const kim = await openShare(id, "Kim");
+    kim.insert(3, " sent");
+    await until(() => kim.acks > 1, "ack");
+    kim.close();
+    await until(() => kim.closed, "kim closed");
+    await idle("Visit.md");
+    kim.insert(0, "offline ");
+    const again = new Client(kim.doc).connect(`${s.ws}/api/public/share/${id}/live?name=Kim`);
+    clients.push(again);
+    await until(() => again.synced, "sync");
+    expect(again.doc.guid).toBe(kim.doc.guid);
+    await save(again);
+    expect(again.text).toBe("offline abc sent\n");
+    expect(file("Visit.md")).toBe("---\nsecret: x\n---\noffline abc sent\n");
+  });
+
+  test("an outside edit a share link saw isn't doubled when the note ends up as saved before the room closes", async () => {
+    const note = await put("Undo.md", "abc\n");
+    const { id } = await share("Undo.md");
+    const owner = await open("Undo.md");
+    const kim = await openShare(id, "Kim");
+    owner.insert(0, "x");
+    await until(() => kim.text === "xabc\n", "typing");
+    expect((await write("Undo.md", "abc REST\n", note.hash)).status).toBe(200);
+    await until(() => kim.text === "xabc REST\n", "the outside edit");
+    owner.delete(0, 1);
+    await until(() => kim.text === "abc REST\n", "undone");
+    for (const c of [owner, kim]) c.close();
+    await idle("Undo.md");
+    const again = new Client(kim.doc).connect(`${s.ws}/api/public/share/${id}/live?name=Kim`);
+    clients.push(again);
+    await until(() => again.synced, "sync");
+    await save(again);
+    expect(file("Undo.md")).toBe("abc REST\n");
+    expect(again.text).toBe("abc REST\n");
+  });
+
+  test("a note renamed after a restart, before anyone opens one, keeps its live document", async () => {
+    await put("Early.md", "x\n");
+    const a = await open("Early.md");
+    const dir = mkdtempSync(join(tmpdir(), "sink-live-users-"));
+    const vault = new Vault(s.db, s.vaultDir);
+    new Users(s.db, { db: s.db, vault }, { dir });
+    await vault.move("Early.md", "Late.md");
+    expect(s.db.query("SELECT path, guid FROM live_docs").all()).toEqual([{ path: "Late.md", guid: a.doc.guid }]);
+  });
+
+  test("shutting down writes the text over an outside edit too, and takes in nothing it can't write", async () => {
+    await put("Stop.md", "one\n");
+    const a = await open("Stop.md");
+    const b = await open("Stop.md");
+    a.insert(4, "typed\n");
+    await until(() => a.acks > 1, "ack");
+    writeFileSync(join(s.vaultDir, "Stop.md"), "ONE\n");
+    await liveFor(s.vault).stop();
+    expect(file("Stop.md")).toBe("ONE\ntyped\n");
+    const acks = a.acks;
+    a.insert(0, "late ");
+    await Bun.sleep(50);
+    expect(a.acks).toBe(acks);
+    expect(b.text).not.toContain("late");
+  });
+
+  test("a room nobody joins closes", async () => {
+    await put("Asked.md", "x\n");
+    const { id } = await share("Asked.md");
+    expect((await s.app.request(`/api/public/share/${id}/live`)).status).toBe(426);
+    expect((liveFor(s.vault).room("Asked.md") as any)?.idleTimer).not.toBeNull();
+  });
+
+  test("a share link stopped while its socket opens doesn't get in", async () => {
+    await put("Race.md", "secret plans\n");
+    const { id } = await share("Race.md");
+    const read = s.vault.read.bind(s.vault);
+    s.vault.read = async (path) => {
+      const note = await read(path);
+      s.db.query("DELETE FROM shares").run();
+      return note;
+    };
+    const kim = new Client().connect(`${s.ws}/api/public/share/${id}/live?name=Kim`);
+    clients.push(kim);
+    await until(() => kim.closed, "closed");
+    expect(kim.text).toBe("");
+  });
+
+  test("a visitor can type into a shared note that's all frontmatter, with no newline after it", async () => {
+    await put("Props.md", "---\ntags: [a]\n---");
+    const { id } = await share("Props.md");
+    const owner = await open("Props.md");
+    const kim = await openShare(id, "Kim");
+    kim.insert(0, "hi");
+    kim.insert(2, " there");
+    await until(() => owner.text.endsWith("there"), "kim's typing");
+    expect(owner.text).toBe("---\ntags: [a]\n---\nhi there");
+    expect(kim.text).toBe("hi there");
+  });
+
+  test("a visitor can move an image, or undo deleting one", async () => {
+    await put("Move.md", "![[map.png]]\ntext\n");
+    const { id } = await share("Move.md");
+    const kim = await openShare(id, "Kim");
+    kim.delete(0, 13);
+    await save(kim);
+    kim.insert(5, "![[map.png]]\n");
+    await save(kim);
+    expect(kim.messages.filter((m) => m.t === "refused")).toEqual([]);
+    expect(file("Move.md")).toBe("text\n![[map.png]]\n");
+  });
+
+  test("a share link full of readers doesn't keep the owner out", async () => {
+    await put("Popular.md", "x\n");
+    const { id } = await share("Popular.md");
+    for (let i = 0; i < 50; i++) await openShare(id);
+    const late = new Client().connect(`${s.ws}/api/public/share/${id}/live`);
+    clients.push(late);
+    expect((await late.next("refused")).status).toBe(503);
+    const owner = await open("Popular.md");
+    owner.insert(0, "y");
+    expect((await save(owner)).dirty).toBe(false);
+  });
+
   test("an editable share link's visitor can paste an image in, and only an image", async () => {
     await put("Pics.md", "text\n");
     const share = (await (await post("/api/notes/share", { path: "Pics.md", editable: true })).json()) as any;
