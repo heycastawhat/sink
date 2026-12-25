@@ -15,4 +15,11 @@ class TodosStateTest {
         assertEquals(listOf("done", "open"), ticked.open.map { it.status })
         assertEquals(state, ticked.untick(milk))
     }
+
+    @Test
+    fun `ticking one todo doesn't get the next one in its note refused`() {
+        val other = eggs.copy(path = "Shop.md", mtime = 5)
+        val state = TodosState(open = listOf(milk.copy(mtime = 5), eggs.copy(mtime = 5), other))
+        assertEquals(listOf(5L, null, 5L), state.ticked(state.open[0], true).open.map { it.mtime })
+    }
 }

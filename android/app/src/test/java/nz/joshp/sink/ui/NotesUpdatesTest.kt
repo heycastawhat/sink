@@ -21,7 +21,7 @@ class NotesUpdatesTest {
         val refreshes = Channel<Unit>(Channel.UNLIMITED)
         val listener = launch {
             listenForNotesUpdates(
-                events = { flow { emit(LiveEvent.Ready); awaitCancellation() } },
+                events = { flow { emit(LiveEvent.Ready()); awaitCancellation() } },
                 completed = completed,
                 onChange = { error("The stream should stay silent after Ready") },
                 refresh = { assertNull(it); refreshes.send(Unit) },

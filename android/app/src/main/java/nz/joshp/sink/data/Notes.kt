@@ -108,6 +108,8 @@ data class Todo(
     val priority: Int = 3,
     /** 🛫 start date: kept out of the way until then. */
     val start: String? = null,
+    /** The note's time in the list this came from; null when that may be out of date. */
+    val mtime: Long? = null,
 ) {
     val open get() = status == "open"
     /** Stable across line moves: same note, same text. */
@@ -438,6 +440,7 @@ suspend fun Api.toggleTodo(t: Todo, done: Boolean, next: String? = null): Toggle
         put("line", t.line)
         put("raw", t.raw)
         put("done", done)
+        t.mtime?.let { put("mtime", it) }
         next?.let { put("next", it) }
     }
     return call(request("/api/todos/toggle").post(jsonBody(body)).build()) { json.decodeFromString<Toggled>(it) }
@@ -609,6 +612,19 @@ class NoteStore internal constructor(private val filesDir: File) {
         runCatching { saveNote(cached.copy(hash = hash, content = content)) }
     }
 
+    /** A note was moved or renamed elsewhere: what the phone has of it follows, an edit still to send too. */
+    internal fun follow(from: String, to: String) {
+        note(from)?.let {
+            if (note(to) == null) saveNote(it.copy(path = to))
+            forget(from)
+        }
+        val edit = pending(from)
+        if (edit != null && pending(to) == null) {
+            putPending(edit.copy(key = to, path = to, conflictCopy = false))
+            clearPending(from)
+        }
+    }
+
     fun forget(path: String) {
         File(notesDir, id(path)).delete()
     }
@@ -710,6 +726,11 @@ object NoteSaver {
     /** Keeps an edit on the phone when there's no session to send it with. */
     internal suspend fun keep(context: Context, edit: PendingEdit) = withContext(Dispatchers.IO) {
         lock.withLock { NoteStore(context).putPending(edit) }
+    }
+
+    /** [NoteStore.follow], once any save under way is done. */
+    internal suspend fun follow(store: NoteStore, from: String, to: String) = withContext(Dispatchers.IO) {
+        lock.withLock { store.follow(from, to) }
     }
 
     internal suspend fun lastOutcome(path: String): QueuedSave? = lock.withLock { outcomes[path] }

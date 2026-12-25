@@ -11,7 +11,7 @@ import nz.joshp.sink.data.LiveEvent
 import nz.joshp.sink.data.QueuedSave
 import java.io.IOException
 
-/** Catch up on stream readiness (changes aren't replayed) and refresh the lists once per burst. */
+/** Catch up on stream readiness (only missed renames are replayed) and refresh the lists once per burst. */
 internal suspend fun listenForNotesUpdates(
     events: suspend () -> Flow<LiveEvent>?,
     completed: Flow<QueuedSave>,

@@ -55,6 +55,29 @@ class NoteSaveTest {
 
     private fun liveBody() = JsonObject(plainBody + ("live" to json.encodeToJsonElement(LiveHandoff.serializer(), handoff)))
 
+    @Test fun `a tick says which version of the note it was on`() = runBlocking {
+        val sent = CopyOnWriteArrayList<JsonObject>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/todos") { exchange ->
+            val body = exchange.requestBody.bufferedReader().use { it.readText() }
+            if (exchange.requestMethod == "POST") sent.add(json.decodeFromString(body))
+            val reply = (if (exchange.requestMethod == "POST") """{"line":1,"raw":"- [x] Water"}"""
+            else """{"todos":[{"path":"A.md","line":0,"raw":"- [ ] Water","text":"Water","status":"open","mtime":1766600000123}]}""").toByteArray()
+            exchange.sendResponseHeaders(200, reply.size.toLong())
+            exchange.responseBody.use { it.write(reply) }
+        }
+        server.start()
+        try {
+            val api = Api(Session("http://127.0.0.1:${server.address.port}", "test-token"))
+            api.toggleTodo(api.todos().todos.single(), true)
+            // A notification's Done button has no list to go by.
+            api.toggleTodo(Todo("A.md", 0, "- [ ] Water", "Water", "open"), true)
+            assertEquals(listOf("1766600000123", null), sent.map { it["mtime"]?.toString() })
+        } finally {
+            server.stop(0)
+        }
+    }
+
     private suspend fun withServer(vararg statuses: Int, check: suspend (Api, List<JsonObject>) -> Unit) {
         val requests = CopyOnWriteArrayList<JsonObject>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
