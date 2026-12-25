@@ -46,6 +46,9 @@ const REVERT = Symbol("revert");
 
 export type LiveView = "full" | "body";
 type Cursor = { anchor: unknown; head: unknown };
+/** A saved document: its identity, and its Yjs state. */
+type Saved = { guid: string; state: Uint8Array };
+type Stored = Saved & { hash: string; body: Saved | null };
 type Delta = ({ retain: number } | { insert: string } | { delete: number })[];
 
 export type Peer = {
@@ -114,6 +117,8 @@ export class Room {
   /** The body-only document for share links, made when the first one joins. */
   private body: Y.Doc | null = null;
   private bodyStr = "";
+  /** The body document as of the last write. The next one made starts from it, so share clients can sync what they have. */
+  private savedBody: Saved | null;
   /** The file as the room last wrote or read it, and the document's state at that moment. */
   private savedText: string;
   savedHash: string;
@@ -140,7 +145,7 @@ export class Room {
     private hub: LiveHub,
     public path: string,
     note: Note,
-    stored: { guid: string; state: Uint8Array; hash: string } | null,
+    stored: Stored | null,
   ) {
     const content = normalize(note.content);
     this.doc = new Y.Doc(stored ? { guid: stored.guid } : {});
@@ -152,7 +157,8 @@ export class Room {
     this.str = this.savedText = content;
     this.savedHash = note.hash;
     this.savedState = Y.encodeStateAsUpdate(this.doc);
-    if (stored?.hash !== note.hash || had !== content) hub.store(path, this.doc.guid, this.savedState, note.hash);
+    this.savedBody = stored?.body ?? null;
+    if (stored?.hash !== note.hash || had !== content) this.store();
     this.text.observe((e, tr) => this.fullChanged(e.delta as Delta, tr.origin));
     this.doc.on("update", (update: Uint8Array, origin: unknown) => this.relay("full", update, origin));
   }
@@ -160,12 +166,24 @@ export class Room {
   private docOf(view: LiveView): Y.Doc {
     if (view === "full") return this.doc;
     if (this.body) return this.body;
-    const body = (this.body = new Y.Doc());
+    const body = (this.body = new Y.Doc(this.savedBody ? { guid: this.savedBody.guid } : {}));
+    if (this.savedBody) Y.applyUpdate(body, this.savedBody.state, BRIDGE);
     this.bodyStr = this.str.slice(frontmatterLength(this.str));
-    body.transact(() => textOf(body).insert(0, this.bodyStr), BRIDGE);
+    body.transact(() => textOf(body).applyDelta(diffDelta(textOf(body).toString(), this.bodyStr)), BRIDGE);
+    this.savedBody = this.bodyNow();
+    this.store();
     textOf(body).observe((e, tr) => this.bodyChanged(e.delta as Delta, tr.origin));
     body.on("update", (update: Uint8Array, origin: unknown) => this.relay("body", update, origin));
     return body;
+  }
+
+  private bodyNow(): Saved | null {
+    return this.body ? { guid: this.body.guid, state: Y.encodeStateAsUpdate(this.body) } : this.savedBody;
+  }
+
+  /** Keeps the documents that go with the file as last written, for the next room (see the constructor). */
+  private store() {
+    this.hub.store(this.path, { guid: this.doc.guid, state: this.savedState, hash: this.savedHash, body: this.savedBody });
   }
 
   join(init: PeerInit): Peer {
@@ -206,7 +224,7 @@ export class Room {
 
   /** A message from a client: Yjs sync (binary) or a JSON control message. */
   receive(peer: Peer, data: string | Uint8Array) {
-    if (!this.peers.has(peer.conn)) return;
+    if (!this.peers.has(peer.conn) || this.hub.stopping) return;
     const now = Date.now();
     if (now - peer.budget.start > 10_000) peer.budget = { start: now, count: 0 };
     if (++peer.budget.count > MAX_MESSAGES) return peer.close();
@@ -404,21 +422,25 @@ export class Room {
     this.savedText = normalize(content);
     this.savedHash = saved.hash;
     this.savedState = state;
-    this.hub.store(this.path, this.doc.guid, state, saved.hash);
     Y.applyUpdate(this.doc, state, FILE);
     this.dirty = this.str !== this.savedText;
+    if (!this.dirty) this.savedBody = this.bodyNow();
+    this.store();
     if (this.dirty) this.scheduleSave(SAVE_DELAY_MS);
     this.sendSaved();
     return saved;
   }
 
-  private async write() {
+  private async write(): Promise<void> {
     const path = this.path;
     const text = this.str;
     const state = Y.encodeStateAsUpdate(this.doc);
+    const body = this.bodyNow();
     if (text === this.savedText) {
       this.dirty = false;
       this.savedState = state;
+      this.savedBody = body;
+      this.store();
       return this.sendSaved();
     }
     // Someone new editing (a share link's visitor, or a second person after the first) keeps what was there as a
@@ -429,7 +451,8 @@ export class Room {
       this.savedText = text;
       this.savedHash = saved.hash;
       this.savedState = state;
-      this.hub.store(this.path, this.doc.guid, state, saved.hash);
+      this.savedBody = body;
+      this.store();
       this.dirty = this.str !== text;
       if (this.editors.size) this.lastEditors = this.editors;
       this.editors = new Set();
@@ -439,9 +462,10 @@ export class Room {
     } catch (err) {
       if (!(err instanceof VaultError)) throw err;
       if (err.status === 409 && err.current && "content" in err.current) {
-        // Changed elsewhere since the room last wrote it: take that in, then write again on top of it.
+        // Changed elsewhere since the room last wrote it: take that in, then write again on top of it. As part of this
+        // save: whoever waits for it (shutting down, "save now") needs the text in the file.
         this.absorb(err.current);
-        this.scheduleSave(0);
+        return this.write();
       } else if (this.path !== path) this.scheduleSave(0);
       else if (err.status === 404 || err.status === 409) this.gone();
       else {
@@ -475,8 +499,9 @@ export class Room {
     }
     this.savedText = theirs;
     this.savedHash = current.hash;
-    this.hub.store(this.path, this.doc.guid, this.savedState, current.hash);
     this.dirty = this.str !== theirs;
+    if (!this.dirty) this.savedBody = this.bodyNow();
+    this.store();
     if (this.dirty) this.scheduleSave(SAVE_DELAY_MS);
     this.sendSaved();
   }
@@ -551,6 +576,7 @@ export class Room {
 export class LiveHub {
   private rooms = new Map<string, Room>();
   private opening = new Map<string, Promise<Room>>();
+  stopping = false;
 
   constructor(readonly vault: Vault) {
     vault.events.on("event", (e: VaultEvent) => this.onEvent(e));
@@ -575,10 +601,19 @@ export class LiveHub {
     else if (e.type === "note.updated" || e.type === "note.created") void assistantWrites.exit(() => room.checkFile());
   }
 
-  store(path: string, guid: string, state: Uint8Array, hash: string) {
+  store(path: string, { guid, state, hash, body }: Stored) {
     this.vault.db
-      .query("INSERT OR REPLACE INTO live_docs (path, guid, state, hash, updated_at) VALUES (?, ?, ?, ?, ?)")
-      .run(path, guid, state, hash, Date.now());
+      .query("INSERT OR REPLACE INTO live_docs (path, guid, state, hash, body_guid, body_state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(path, guid, state, hash, body?.guid ?? null, body?.state ?? null, Date.now());
+  }
+
+  private stored(path: string): Stored | null {
+    const row = this.vault.db
+      .query<Saved & { hash: string; body_guid: string | null; body_state: Uint8Array | null }, [string]>(
+        "SELECT guid, state, hash, body_guid, body_state FROM live_docs WHERE path = ?",
+      )
+      .get(path);
+    return row && { ...row, body: row.body_guid && row.body_state ? { guid: row.body_guid, state: row.body_state } : null };
   }
 
   async open(path: string): Promise<Room> {
@@ -591,10 +626,7 @@ export class LiveHub {
       opening = this.vault
         .read(path)
         .then((note) => {
-          const stored = this.vault.db
-            .query<{ guid: string; state: Uint8Array; hash: string }, [string]>("SELECT guid, state, hash FROM live_docs WHERE path = ?")
-            .get(path);
-          const room = this.rooms.get(path) ?? new Room(this, path, note, stored);
+          const room = this.rooms.get(path) ?? new Room(this, path, note, this.stored(path));
           this.rooms.set(path, room);
           return room;
         })
@@ -612,9 +644,18 @@ export class LiveHub {
     if (this.rooms.get(room.path) === room) this.rooms.delete(room.path);
   }
 
-  /** Writes every room that's behind (shutting down, tests). */
+  /** Writes every room that's behind (tests). */
   async flush() {
     await Promise.all([...this.rooms.values()].map((r) => r.save()));
+  }
+
+  /**
+   * Shutting down: writes what's here and takes in nothing more. An edit passed on but never written would come back
+   * from both the note's document and its share link's, doubled; one that's ignored syncs once, after the restart.
+   */
+  stop() {
+    this.stopping = true;
+    return this.flush();
   }
 }
 

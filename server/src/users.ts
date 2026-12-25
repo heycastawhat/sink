@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { Backups } from "./backup";
 import { newId, now, openDb } from "./db";
+import { liveFor } from "./live";
 import { Vault } from "./notes";
 
 /** One account's notes: its vault and the database indexing it (todos, links, versions, shares, trash). */
@@ -31,6 +32,8 @@ export class Users {
     private owner: Space,
     private opts: { dir: string; timeZone?: string; scanMs?: number; backupKeep?: number },
   ) {
+    // From the start, not from the first live note: saved live documents follow notes renamed or deleted before that.
+    liveFor(owner.vault);
     for (const u of this.db.query<User, []>("SELECT subject, dir FROM users WHERE dir != ''").all()) this.open(u.dir);
   }
 
@@ -141,6 +144,7 @@ export class Users {
     const home = join(this.opts.dir, dir);
     const db = openDb(join(home, "sink.db"));
     space = { db, vault: new Vault(db, join(home, "notes"), this.opts.timeZone) };
+    liveFor(space.vault);
     if (this.opts.scanMs) space.vault.start(this.opts.scanMs);
     if (this.opts.backupKeep) {
       space.backups = new Backups(db, join(home, "backups"), this.opts.backupKeep);

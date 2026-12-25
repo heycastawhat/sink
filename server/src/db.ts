@@ -465,6 +465,11 @@ export const migrations: string[] = [
   `
   UPDATE notes SET mtime = 0;
   `,
+  // Share links edit a document of their own (just the body), kept beside the note's so it's the same one next time.
+  `
+  ALTER TABLE live_docs ADD COLUMN body_guid TEXT;
+  ALTER TABLE live_docs ADD COLUMN body_state BLOB;
+  `,
 ];
 
 export function openDb(path: string): Database {
