@@ -191,11 +191,11 @@ export function readFrontmatter(yaml: string): {
     if (!m) continue;
     const [, key, value] = m;
     if (key === "title" && value) out.title = unquote(value);
-    if (key === "pinned") out.pinned = /^(true|yes|1)$/i.test(unquote(value!));
-    if (key === "publish") out.publish = /^(true|yes|1)$/i.test(unquote(value!));
-    if (key === "searchable") out.searchable = /^(true|yes|1)$/i.test(unquote(value!));
-    if (key === "private") out.private = /^(true|yes|1)$/i.test(unquote(value!));
-    if (key === "color" && COLORS.includes(unquote(value!).toLowerCase())) out.color = unquote(value!).toLowerCase();
+    if (key === "pinned") out.pinned = /^(true|yes|1)$/.test(word(value!));
+    if (key === "publish") out.publish = /^(true|yes|1)$/.test(word(value!));
+    if (key === "searchable") out.searchable = /^(true|yes|1)$/.test(word(value!));
+    if (key === "private") out.private = /^(true|yes|1)$/.test(word(value!));
+    if (key === "color" && COLORS.includes(word(value!))) out.color = word(value!);
     if (key === "tags" || key === "tag") {
       if (value) {
         out.tags.push(...value.replace(/^\[|\]$/g, "").split(/[,\s]+/).map(unquote));

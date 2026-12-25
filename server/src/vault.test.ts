@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { migrations, openDb } from "./db";
-import { setFrontmatterKey, toFtsQuery, Vault } from "./notes";
+import { parseNote, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
 
 const day = 86_400_000;
 let dir: string;
@@ -304,4 +304,9 @@ test("markdown links by a relative path follow a rename, and stay when they stil
   await vault.create("Home", "index", "[t](Notes/done.md)");
   await vault.move("Job/Notes/done.md", "Job/Notes/old.md");
   expect(text("Home/index.md")).toBe("[t](Notes/done.md)");
+});
+
+test("a comment after a property doesn't turn it off", () => {
+  const note = parseNote("a.md", "---\nprivate: true # not for assistants\npinned: \"yes\"  # top\ncolor: Red # urgent\npublish: false # not true\n---\nx");
+  expect(note).toMatchObject({ private: true, pinned: true, color: "red", publish: false });
 });
