@@ -1207,11 +1207,17 @@ fun NoteScreen(
     /** No "are you sure?": the notes list offers Undo, and the web's Trash page has it after that. */
     fun trash() {
         saveJob?.cancel()
-        val p = ed.path ?: return leave()
         // Saved first, so what comes back from the trash is what was on screen.
         flush {
             scope.launch {
                 save()
+                val p = ed.path
+                if (p == null) {
+                    // Never reached the server: not loaded, leaving doesn't save it after all.
+                    ed.loaded = false
+                    store.clearPending(ed.key)
+                    return@launch leave()
+                }
                 runCatching { api()!!.trashNote(p) }
                     .onSuccess { trashedTo ->
                         store.forget(p)
