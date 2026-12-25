@@ -2,7 +2,7 @@
 // CodeMirror edits the raw text (files are the truth, and Obsidian edits them too), with Obsidian-style live preview:
 // markup hides on lines the cursor isn't on, checkboxes tick, `![[images]]` show, `[[links]]` open.
 
-import { EditorSelection, EditorState, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state';
+import { EditorSelection, EditorState, Prec, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state';
 import {
   EditorView,
   Decoration,
@@ -13,7 +13,7 @@ import {
 } from '@codemirror/view';
 import { defaultKeymap, history, historyField, historyKeymap, indentLess, indentMore, indentWithTab, redo, undo } from '@codemirror/commands';
 import { syntaxTree, syntaxHighlighting, HighlightStyle, indentOnInput, indentUnit } from '@codemirror/language';
-import { markdown, markdownLanguage, markdownKeymap } from '@codemirror/lang-markdown';
+import { insertNewlineContinueMarkupCommand, markdown, markdownLanguage, markdownKeymap } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
 import { search, searchKeymap, highlightSelectionMatches, openSearchPanel } from '@codemirror/search';
 import { autocompletion, closeBrackets, closeBracketsKeymap, acceptCompletion } from '@codemirror/autocomplete';
@@ -1212,6 +1212,8 @@ export function createEditor(opts) {
         EditorView.lineWrapping,
         // Room to keep clear when scrolling the cursor into view (the Android app's toolbar floats over the page bottom).
         EditorView.scrollMargins.of(() => ({ bottom: opts.bottomMargin?.() ?? 0 })),
+        // One Enter on an empty item leaves the list, as in Obsidian, rather than spacing the list out first.
+        Prec.high(keymap.of([{ key: 'Enter', run: insertNewlineContinueMarkupCommand({ nonTightLists: false }) }])),
         markdown({ base: markdownLanguage, codeLanguages: languages, addKeymap: true }),
         syntaxHighlighting(highlight),
         livePreview(opts),
