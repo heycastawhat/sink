@@ -47,7 +47,10 @@ export function localTime(raw: string, timeZone: string): number | null {
     // The offset at the wall-clock time read as UTC is off by the zone's own offset, wrong for the hours either
     // side of a daylight saving change; the offset at the instant that first guess gives is right.
     const offsetMs = (at: number) => -Date.parse(`1970-01-01T00:00:00${utcOffset(new Date(at), timeZone)}`);
-    value += utcOffset(new Date(guess - offsetMs(guess)), timeZone);
+    const at = guess - offsetMs(guess - offsetMs(guess));
+    // A time the clocks skip going forward has no right offset. It means as long after the change as it says, so an
+    // hour later on the clock (2:30 is 3:30): the later of the two readings.
+    return Math.max(at, offsetMs(at) === guess - at ? at : guess - offsetMs(at));
   }
   const ms = Date.parse(value);
   return Number.isNaN(ms) ? null : ms;

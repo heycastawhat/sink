@@ -190,8 +190,11 @@ const yamlString = (s: string) => JSON.stringify(s);
 
 // ---- handling one message
 
-/** Checks, routes and files one raw RFC822 message. Never throws for bad mail; transient failures return retry. */
-export async function handleMessage(source: Buffer | string, deps: HandlerDeps): Promise<Outcome> {
+/**
+ * Checks, routes and files one raw RFC822 message. Never throws for bad mail; transient failures return retry. `saved`
+ * collects the paths of the attachments saved so far: passed back in on the retry, they aren't saved again.
+ */
+export async function handleMessage(source: Buffer | string, deps: HandlerDeps, saved: string[] = []): Promise<Outcome> {
   const mail = await simpleParser(source);
   const from = firstAddress(mail.from);
   if (!from?.address) return { kind: "rejected", reason: "no From address" };
@@ -235,10 +238,10 @@ export async function handleMessage(source: Buffer | string, deps: HandlerDeps):
 
     // Anything else (no tag, or +note) becomes a note.
     const embeds: string[] = [];
-    for (const a of attachments) {
+    for (const [i, a] of attachments.entries()) {
       const name = a.filename || `attachment${isImage(a) ? "." + a.contentType.split("/")[1] : ""}`;
       // The vault takes no notes as attachments, and refusing one would reject the whole message.
-      const path = await deps.vault.saveAttachment(/\.md\s*$/i.test(name) ? `${name.trim()}.txt` : name, new Uint8Array(a.content));
+      const path = (saved[i] ??= await deps.vault.saveAttachment(/\.md\s*$/i.test(name) ? `${name.trim()}.txt` : name, new Uint8Array(a.content)));
       embeds.push(`![[${path.split("/").pop()}]]`);
     }
     const date = mail.date ?? new Date();
@@ -269,6 +272,8 @@ export class EmailIngest {
   /** Message-IDs already filed, in case moving them out of the inbox failed. Kept in the database when given one. */
   private done = new Set<string>();
   private retries = new Map<number, number>();
+  /** Attachments already saved for messages waiting to be retried. */
+  private saved = new Map<string, string[]>();
 
   constructor(
     private config: ImapConfig,
@@ -366,7 +371,9 @@ export class EmailIngest {
       if (this.isDone(messageId)) outcome = { kind: "rejected", reason: "already handled" };
       else {
         try {
-          outcome = await handleMessage(msg.source, this.deps);
+          const saved = this.saved.get(messageId) ?? [];
+          this.saved.set(messageId, saved);
+          outcome = await handleMessage(msg.source, this.deps, saved);
         } catch (err) {
           outcome = { kind: "rejected", reason: `unreadable: ${(err as Error).message}` };
         }
@@ -378,6 +385,7 @@ export class EmailIngest {
         continue;
       }
       this.retries.delete(uid);
+      this.saved.delete(messageId);
       const repeat = outcome.kind === "rejected" && outcome.reason === "already handled";
       if (!repeat) console.log(`[email] ${messageId}: ${outcome.kind === "rejected" ? `rejected (${outcome.reason})` : outcome.kind}`);
       if (outcome.kind !== "rejected") this.markDone(messageId);

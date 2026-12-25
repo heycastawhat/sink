@@ -488,7 +488,20 @@ export const migrations: string[] = [
   CREATE TABLE moves (old TEXT PRIMARY KEY, path TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE INDEX moves_path ON moves(path);
   `,
-  // Tag lists over several lines, or with a comment after them, are read right now; mtime 0 re-reads every note.
+  // This server's own id (the main database's; other accounts' go unused), so a client can tell it's the same server.
+  `
+  CREATE TABLE server (id TEXT NOT NULL);
+  INSERT INTO server VALUES (lower(hex(randomblob(16))));
+  `,
+  // Refresh tokens already swapped for new ones, by the connection (`family`) they belong to (see oauth.ts).
+  `
+  ALTER TABLE oauth_refresh ADD COLUMN family TEXT;
+  UPDATE oauth_refresh SET family = token_id;
+  CREATE TABLE oauth_used (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, client_id TEXT NOT NULL, used_at INTEGER NOT NULL);
+  CREATE INDEX oauth_used_family ON oauth_used(family);
+  `,
+  // Tag lists over several lines or with a comment after them are read right now, todos with only a scheduled date
+  // remind too, and times skipped by daylight saving moved; mtime 0 re-reads every note.
   `
   UPDATE notes SET mtime = 0;
   `,

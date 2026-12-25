@@ -360,3 +360,84 @@ describe("built-in plugins", () => {
     expect(publish().map((n) => n.path)).toEqual(["Secret.md"]);
   });
 });
+
+describe("plugins that misbehave", () => {
+  test("a setup or a module that never finishes is skipped, and adds nothing later", async () => {
+    const vault = new Vault(openDb(":memory:"), mkdtempSync(join(tmpdir(), "sink-vault-")), "UTC");
+    const dir = mkdtempSync(join(tmpdir(), "sink-plugins-"));
+    writePlugin(dir, "stuck", {
+      "plugin.json": JSON.stringify({ id: "stuck", name: "Stuck", server: "server.ts" }),
+      "server.ts": "await new Promise(() => {}); export default () => {};",
+    });
+    const heard: string[] = [];
+    let go = () => {};
+    const slow: BuiltinPlugin = {
+      id: "slow",
+      name: "Slow",
+      async setup(sink) {
+        sink.on((e) => void heard.push(`before ${e.type}`));
+        await new Promise<void>((resolve) => (go = resolve));
+        sink.on((e) => void heard.push(`after ${e.type}`));
+        sink.mcpTool("late", { description: "x", inputSchema: {} }, async () => "x");
+      },
+    };
+    const fine: BuiltinPlugin = { id: "fine", name: "Fine", setup: async (sink) => sink.on((e) => void heard.push(`fine ${e.type}`)) };
+    const host = new PluginHost(vault, { timeZone: "UTC", dir, env: {}, startMs: 100 });
+    // As the plugins folder's are: a built-in one that fails is Sink's own mistake.
+    await expect(host.load([slow])).rejects.toThrow("took more than");
+    await host.load([fine]);
+    expect(host.plugins.map((p) => p.id)).toEqual(["fine"]);
+    go();
+    await Bun.sleep(10);
+    await vault.write("A.md", "x", null);
+    await Bun.sleep(10);
+    expect(heard).toEqual(["fine note.created"]);
+    expect(host.tools).toEqual([]);
+  });
+
+  /** The real server, started with a plugin whose server.ts is `code`. */
+  const run = (code: string, env: Record<string, string> = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), "sink-run-"));
+    writePlugin(join(dir, "plugins"), "bad", { "plugin.json": JSON.stringify({ id: "bad", name: "Bad", server: "server.ts" }), "server.ts": code });
+    return Bun.spawn([process.execPath, join(import.meta.dir, "index.ts")], {
+      cwd: dir,
+      env: {
+        PATH: process.env.PATH!,
+        SINK_DATA_DIR: join(dir, "data"),
+        SINK_PLUGINS_DIR: join(dir, "plugins"),
+        SINK_PORT: "0",
+        SINK_PUBLIC_URLS: "http://localhost",
+        SINK_OIDC_ISSUER: "https://auth.test/",
+        SINK_OIDC_CLIENT_ID: "x",
+        SINK_OIDC_ALLOW_ANY_USER: "true",
+        ...env,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  };
+
+  test("a plugin's forgotten promise failing doesn't stop the server", async () => {
+    const proc = run(`export default () => { void Promise.reject(new Error("at setup")); setTimeout(async () => { throw new Error("later on"); }, 300); };`);
+    let port = "";
+    let out = "";
+    for await (const chunk of proc.stdout) {
+      out += new TextDecoder().decode(chunk);
+      port = /listening on :(\d+)/.exec(out)?.[1] ?? "";
+      if (port) break;
+    }
+    expect(port).not.toBe("");
+    await Bun.sleep(600);
+    expect((await fetch(`http://localhost:${port}/api/health`)).status).toBe(200);
+    proc.kill();
+    const errors = await new Response(proc.stderr).text();
+    expect(errors).toContain("at setup");
+    expect(errors).toContain("later on");
+  });
+
+  test("a server that can't start still says so and ends", async () => {
+    const proc = run("export default () => {};", { SINK_OIDC_ALLOW_ANY_USER: "false" });
+    expect(await proc.exited).toBe(1);
+    expect(await new Response(proc.stderr).text()).toContain("Nobody could sign in");
+  });
+});

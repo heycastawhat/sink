@@ -11,8 +11,8 @@ import { VaultError, type Vault } from "./notes";
  *   - [ ] Pay rates 📅 2026-11-02 ⏫
  *   - [x] Book flights ✅ 2026-10-20
  *   - [ ] Call mum (@2026-10-30 18:00)        <- reminder time, the Obsidian Reminder plugin's syntax
- * A due date with no reminder time reminds at 9am that day. A scheduled date (⏳) stands in for a missing due date;
- * a start date (🛫) keeps the todo out of the way until then.
+ * A due date with no reminder time reminds at 9am that day. A scheduled date (⏳) stands in for a missing due date,
+ * reminder included; a start date (🛫) keeps the todo out of the way until then.
  */
 
 export const TODO_FILE = "Todo.md";
@@ -119,7 +119,7 @@ function parseTask(line: string, i: number, timeZone: string): Todo | null {
   const doneOn = dateField("✅", rest) ?? dateField("❌", rest);
   const priority = /[🔺⏫🔼🔽⏬]/u.exec(rest)?.[0];
   const remind = new RegExp(`\\(@(${DATE})(?:[ T](\\d{1,2}):(\\d{2}))?\\)`).exec(rest);
-  const remindRaw = remind ? (remind[2] ? `${remind[1]}T${remind[2].padStart(2, "0")}:${remind[3]}:00` : remind[1]!) : due;
+  const remindRaw = remind ? (remind[2] ? `${remind[1]}T${remind[2].padStart(2, "0")}:${remind[3]}:00` : remind[1]!) : (due ?? scheduled);
   const status = mark === " " || !/[xX-]/.test(mark) ? "open" : mark === "-" ? "cancelled" : "done";
   return {
     line: i,
@@ -560,6 +560,10 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
     return c.json({ error: err.message, ...(moved && { moved_to: moved }) }, err.status);
   };
 
+  // The mark a ticked todo had, when it wasn't blank (`[/]`, in progress), by its note and the line it became: the line
+  // doesn't say, and undoing the tick should put it back.
+  const marks = new Map<string, string>();
+
   // Ticks one line. Ticking a recurring todo adds its next copy above it, as Tasks does.
   app.post("/todos/toggle", async (c) => {
     const body = toggleBody.safeParse(await c.req.json().catch(() => null));
@@ -569,8 +573,11 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
     let added: string | null = null;
     try {
       const out = await rewrite(path, line, raw, (lines, at, cr, now) => {
-        lines[at] = setDone(raw, done, today()) + cr;
-        added = done && parseTask(raw, at, timeZone)?.status === "open" ? nextOccurrence(raw, today()) : null;
+        const open = parseTask(raw, at, timeZone)?.status === "open";
+        const mark = done || open ? undefined : marks.get(`${path}\n${raw}`);
+        const ticked = setDone(raw, done, today());
+        lines[at] = (mark ? ticked.replace(TASK, (_, before, blank, after, rest) => before + mark + after + rest) : ticked) + cr;
+        added = done && open ? nextOccurrence(raw, today()) : null;
         // With no date to move, the next copy is the same line in the same place: a tick sent twice would tick that too.
         // The first one left this same done line below it; without that, it's something else in the note that changed.
         if (added === raw && mtime !== undefined && mtime !== now && lines[at + 1] === lines[at]) throw new VaultError(409, "todo changed; reload");
@@ -584,6 +591,12 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
         }
         return at;
       });
+      if (done && parseTask(raw, 0, timeZone)?.status === "open") {
+        const mark = TASK.exec(raw)![2]!;
+        marks.delete(`${path}\n${out.raw}`);
+        if (mark !== " ") marks.set(`${path}\n${out.raw}`, mark);
+        if (marks.size > 500) marks.delete(marks.keys().next().value!);
+      }
       const text = parseTask(out.raw, out.at, timeZone)?.text ?? "";
       vault.emit({ type: done ? "todo.done" : "todo.undone", path, text, source: "sink" });
       return c.json({ ok: true, line: out.at, raw: out.raw, ...(added ? { next: added } : {}) });

@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { Auth } from "../auth";
 import type { Space } from "../users";
-import { localIso } from "../time";
+import { localIso, utcOffset } from "../time";
 import { REMINDER, parseRule, realDate, repeatRule } from "../todos";
 
 type Row = { path: string; raw: string; text: string; due: string | null; remind_at: number | null; note_title: string; mtime: number };
@@ -51,13 +51,43 @@ function rrule(raw: string, due: string, date: string): string | null {
   return freq;
 }
 
+const HOUR = 3_600_000;
+
+/**
+ * The zone's clock changes, which a TZID needs beside it: strict calendar apps read a time in an undefined zone as
+ * UTC or refuse the feed. Intl has no rules to copy, so each change around now is listed; repeats run on for years.
+ */
+function vtimezone(timeZone: string): string[] {
+  const offset = (ms: number) => utcOffset(new Date(ms), timeZone).replace(":", "");
+  const observance = (kind: string, start: string, from: string, to: string) => [`BEGIN:${kind}`, `DTSTART:${start}`, `TZOFFSETFROM:${from}`, `TZOFFSETTO:${to}`, `END:${kind}`];
+  const year = new Date().getUTCFullYear();
+  let at = Date.UTC(year - 2, 0, 1);
+  const end = Date.UTC(year + 10, 0, 1);
+  const lines = observance("STANDARD", "19700101T000000", offset(at), offset(at));
+  for (const step = 7 * 24 * HOUR; at < end; at += step) {
+    const from = offset(at);
+    const to = offset(at + step);
+    if (from === to) continue;
+    let [before, after] = [at, at + step];
+    while (after - before > 60_000) {
+      const mid = Math.floor((before + after) / 120_000) * 60_000;
+      if (offset(mid) === from) before = mid;
+      else after = mid;
+    }
+    // The change is written in the clock time it happens at, before it.
+    const start = new Date(Date.parse(`${new Date(after).toISOString().slice(0, 19)}${from.startsWith("-") ? "+" : "-"}${from.slice(1, 3)}:${from.slice(3)}`));
+    lines.push(...observance(Number(to) > Number(from) ? "DAYLIGHT" : "STANDARD", start.toISOString().slice(0, 19).replace(/[-:]/g, ""), from, to));
+  }
+  return ["BEGIN:VTIMEZONE", `TZID:${timeZone}`, ...lines, "END:VTIMEZONE"];
+}
+
 /** Open todos with a date or reminder as an iCalendar feed: all-day events, or timed ones (with an alarm) when they have a reminder time. */
 export function icsFeed(rows: Row[], timeZone: string): string {
   const stamp = (ms: number) => localIso(new Date(ms), timeZone).slice(0, 19).replace(/[-:]/g, "");
   const at = (name: string, ms: number) => (timeZone === "UTC" ? `${name}:${stamp(ms)}Z` : `${name};TZID=${timeZone}:${stamp(ms)}`);
   const seen = new Map<string, number>();
   const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Sink//Todos//EN", "CALSCALE:GREGORIAN", "X-WR-CALNAME:Sink todos", "REFRESH-INTERVAL;VALUE=DURATION:PT1H", "X-PUBLISHED-TTL:PT1H"];
-  if (timeZone !== "UTC") lines.push(`X-WR-TIMEZONE:${timeZone}`);
+  if (timeZone !== "UTC") lines.push(`X-WR-TIMEZONE:${timeZone}`, ...vtimezone(timeZone));
   for (const t of rows) {
     // Lines move when a note is edited, so the id comes from where the todo lives and what it says; dates stay out of it
     // so moving one updates its event. Identical todos in one note get a counter.

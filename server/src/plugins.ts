@@ -74,6 +74,18 @@ type Loaded = PluginManifest & { dir?: string; builtin: boolean; bundledClient: 
 /** The longest a timer waits; setInterval takes anything longer as 1ms. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
+/** How long a plugin may take to start: Sink waits for each one before it answers anything. */
+const START_MS = 30_000;
+
+/** `work`, or a failure once START_MS is up: a plugin waiting for something that never comes mustn't stop Sink starting. */
+function inTime<T>(work: T | Promise<T>, ms = START_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`took more than ${ms / 1000} s to start`)), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 export class PluginHost {
@@ -84,7 +96,7 @@ export class PluginHost {
 
   constructor(
     private vault: Vault,
-    private opts: { timeZone: string; dir?: string; disabled?: string[]; env?: Record<string, string | undefined> },
+    private opts: { timeZone: string; dir?: string; disabled?: string[]; env?: Record<string, string | undefined>; startMs?: number },
   ) {}
 
   private envOf(id: string) {
@@ -116,7 +128,7 @@ export class PluginHost {
         if (this.plugins.some((p) => p.id === manifest.id)) throw new Error(`another plugin already uses the id "${manifest.id}"`);
         let setup: BuiltinPlugin["setup"];
         if (manifest.server) {
-          const mod = await import(this.fileIn(pluginDir, manifest.server)!);
+          const mod = await inTime(import(this.fileIn(pluginDir, manifest.server)!), this.opts.startMs);
           setup = mod.default ?? mod.setup;
           if (typeof setup !== "function") throw new Error(`${manifest.server} must export a setup(sink) function`);
         }
@@ -132,6 +144,9 @@ export class PluginHost {
     const log = (...args: unknown[]) => console.log(`[plugin:${plugin.id}]`, ...args);
     // What setup added, taken back if it fails: a skipped plugin mustn't be left half running.
     const undo: (() => void)[] = [];
+    // One that took too long may still be going, and what it adds from then on is taken back at once.
+    let failed = false;
+    const added = (remove: () => void) => (failed ? remove() : void undo.push(remove));
     const ctx: PluginContext = {
       id: plugin.id,
       env: this.envOf(plugin.id),
@@ -146,7 +161,7 @@ export class PluginHost {
             .catch((err) => log(`error handling ${event.type}:`, messageOf(err)));
         };
         this.vault.events.on("event", listener);
-        undo.push(() => this.vault.events.off("event", listener));
+        added(() => this.vault.events.off("event", listener));
       },
       routes,
       z,
@@ -154,7 +169,7 @@ export class PluginHost {
         const full = name.startsWith(plugin.id.replace(/-/g, "_")) ? name : `${plugin.id.replace(/-/g, "_")}_${name}`;
         const tool = { name: full, def, handler };
         this.tools.push(tool);
-        undo.push(() => this.tools.splice(this.tools.indexOf(tool), 1));
+        added(() => this.tools.splice(this.tools.indexOf(tool), 1));
       },
       every: (ms, fn) => {
         let running = false;
@@ -173,12 +188,13 @@ export class PluginHost {
           }
         }, period / parts);
         this.timers.push(timer);
-        undo.push(() => clearInterval(timer));
+        added(() => clearInterval(timer));
       },
     };
     try {
-      await setup?.(ctx);
+      await inTime(setup?.(ctx), this.opts.startMs);
     } catch (err) {
+      failed = true;
       for (const fn of undo) fn();
       throw err;
     }
