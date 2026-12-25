@@ -371,18 +371,19 @@ function trimClamped(root) {
       renderGrid();
     });
   }
-  for (const el of root.querySelectorAll('.cl')) {
-    if (el.children.length || el.scrollHeight <= el.clientHeight + 1) continue;
-    const words = el.textContent.split(' ');
-    let [lo, hi] = [1, words.length - 1];
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      el.textContent = words.slice(0, mid).join(' ').replace(/[\s,.;:–—-]+$/, '') + '…';
-      if (el.scrollHeight <= el.clientHeight + 1) lo = mid;
-      else hi = mid - 1;
-    }
-    el.textContent = words.slice(0, lo).join(' ').replace(/[\s,.;:–—-]+$/, '') + '…';
+  // Every line takes each step together: measuring one after changing another would lay the whole grid out again.
+  const over = (el) => el.scrollHeight > el.clientHeight + 1;
+  const cut = (c, n) => (c.el.textContent = c.words.slice(0, n).join(' ').replace(/[\s,.;:–—-]+$/, '') + '…');
+  const cuts = [...root.querySelectorAll('.cl')]
+    .filter((el) => !el.children.length && over(el))
+    .map((el) => ({ el, words: el.textContent.split(' '), lo: 1 }));
+  for (const c of cuts) c.hi = c.words.length - 1;
+  for (let left; (left = cuts.filter((c) => c.lo < c.hi)).length; ) {
+    for (const c of left) cut(c, (c.mid = (c.lo + c.hi + 1) >> 1));
+    for (const c of left) c.over = over(c.el);
+    for (const c of left) c.over ? (c.hi = c.mid - 1) : (c.lo = c.mid);
   }
+  for (const c of cuts) cut(c, c.lo);
 }
 
 function cardHtml(n) {
