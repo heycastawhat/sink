@@ -565,10 +565,14 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         val api = api() ?: return "Signed out"
         val today = _todos.value.today
         val overdue = _todos.value.open.filter { it.due != null && it.due < today && !(it.start != null && it.start > today) }
-        val failed = overdue.count { t -> runCatching { api.editTodo(t, setDate = true, due = today, time = reminderTime(t.raw)) }.isFailure }
+        var offline = false
+        val moved = overdue.count { t ->
+            !offline && runCatching { api.editTodo(t, setDate = true, due = today, time = reminderTime(t.raw)) }
+                .onFailure { offline = it !is ApiException }.isSuccess
+        }
         loadTodos()
         ReminderSync.now(getApplication())
-        return if (failed == 0) "Moved ${overdue.size} to today" else "Moved ${overdue.size - failed}; $failed changed, reloaded"
+        return movedMessage(moved, overdue.size - moved, offline)
     }
 
     private fun todoError(e: Throwable) =
@@ -689,6 +693,12 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
         return made.fold({ it.path to null }, { null to (if (it is ApiException) it.message ?: "Couldn't make a board" else "You're offline. Boards need the server.") })
     }
+}
+
+internal fun movedMessage(moved: Int, failed: Int, offline: Boolean): String = when {
+    failed == 0 -> "Moved $moved to today"
+    offline -> "Can't reach the server. " + if (moved == 0) "Nothing was moved." else "Moved $moved of ${moved + failed}."
+    else -> "Moved $moved; $failed changed, reloaded"
 }
 
 /**
