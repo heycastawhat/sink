@@ -119,6 +119,13 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
     val haptics = rememberHaptics()
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(Unit) { vm.loadTodos() }
+    LaunchedEffect(Unit) {
+        vm.todoMessage.collect { msg ->
+            if (msg == null) return@collect
+            vm.todoMessage.value = null
+            snackbar.showSnackbar(msg)
+        }
+    }
 
     val today = state.today
     // Not started yet (🛫 later): out of the way until their start date.
@@ -215,11 +222,9 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
                 .then(if (keyboardUp) Modifier.imePadding() else Modifier.navigationBarsPadding().padding(bottom = TOOLBAR_BOTTOM + TOOLBAR_HEIGHT + 4.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainerLowest),
         ) {
-            AddTodo { text, due, time ->
+            AddTodo(vm.todoDraft, onChange = { vm.todoDraft = it }) {
                 haptics.confirm()
-                val added = vm.tryAddTodo(text, due, time)
-                scope.launch { added.fold({ it }, { it.message })?.let { snackbar.showSnackbar(it) } }
-                added.isSuccess
+                vm.sendTodoDraft()
             }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = toolbarClearance(extra = 76.dp)))
@@ -569,39 +574,18 @@ private fun dueLabel(t: Todo, today: String): String {
 /** Text, and optionally a date and a reminder time. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun AddTodo(onAdd: suspend (String, String?, String?) -> Boolean) {
+private fun AddTodo(draft: TodoDraft, onChange: (TodoDraft) -> Unit, onAdd: () -> Unit) {
     val motion = MaterialTheme.motionScheme
-    val scope = rememberCoroutineScope()
     var pickDate by remember { mutableStateOf(false) }
     var pickTime by remember { mutableStateOf(false) }
-    var text by remember { mutableStateOf("") }
-    var due by remember { mutableStateOf<LocalDate?>(null) }
-    var time by remember { mutableStateOf<LocalTime?>(null) }
-    val submit = {
-        val t = text.trim()
-        if (t.isNotEmpty()) {
-            val d = due
-            val tm = time
-            text = ""
-            due = null
-            time = null
-            scope.launch {
-                val added = onAdd(t, d?.toString(), tm?.let { "%02d:%02d".format(java.util.Locale.ROOT, it.hour, it.minute) })
-                // Back in the field to try again, unless something else is being typed there.
-                if (!added && text.isEmpty()) {
-                    text = t
-                    due = d
-                    time = tm
-                }
-            }
-        }
-    }
+    val (text, due, time) = draft
+    val submit = { if (text.isNotBlank()) onAdd() }
     Column(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
     ) {
         TextField(
             value = text,
-            onValueChange = { text = it },
+            onValueChange = { onChange(draft.copy(text = it)) },
             placeholder = { Text("Add a todo") },
             leadingIcon = { Icon(Icons.Outlined.AddTask, null) },
             trailingIcon = {
@@ -622,13 +606,12 @@ private fun AddTodo(onAdd: suspend (String, String?, String?) -> Boolean) {
             ),
             modifier = Modifier.fillMaxWidth(),
         )
-        if (pickDate) SinkDatePickerDialog(due ?: LocalDate.now(), onPick = { due = it; pickDate = false }, onDismiss = { pickDate = false })
+        if (pickDate) SinkDatePickerDialog(due ?: LocalDate.now(), onPick = { onChange(draft.copy(due = it)); pickDate = false }, onDismiss = { pickDate = false })
         if (pickTime) {
             SinkTimePickerDialog(
                 time ?: LocalTime.of(9, 0),
                 onPick = {
-                    time = it
-                    if (due == null) due = LocalDate.now().plusDays(if (it.isAfter(LocalTime.now())) 0 else 1)
+                    onChange(draft.copy(time = it, due = due ?: LocalDate.now().plusDays(if (it.isAfter(LocalTime.now())) 0 else 1)))
                     pickTime = false
                 },
                 onDismiss = { pickTime = false },
@@ -649,10 +632,7 @@ private fun AddTodo(onAdd: suspend (String, String?, String?) -> Boolean) {
             Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 InputChip(
                     selected = true,
-                    onClick = {
-                        due = null
-                        time = null
-                    },
+                    onClick = { onChange(draft.copy(due = null, time = null)) },
                     label = { Text(lastChipText[0]) },
                     leadingIcon = { Icon(Icons.Outlined.Event, null, Modifier.size(16.dp)) },
                 )
