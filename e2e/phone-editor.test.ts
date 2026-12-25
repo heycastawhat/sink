@@ -106,6 +106,16 @@ s.it("an image added from a table cell, or right under a table, leaves the table
   expect(await text(under)).toBe(`${TABLE}\n\n![[x.png]]\n`);
 });
 
+s.it("the bar's list and heading buttons on an empty line leave the caret after the marker", async () => {
+  for (const [kind, marker] of [["task", "- [ ] "], ["bullet", "- "], ["h1", "# "], ["quote", "> "]] as const) {
+    const page = await phone("Top\n\n");
+    await caret(page);
+    await format(page, kind);
+    await page.keyboard.type("milk");
+    expect(await text(page)).toBe(`Top\n\n${marker}milk`);
+  }
+});
+
 s.it("brackets, equals signs and arrows in ordinary text show as they were typed", async () => {
   const page = await phone("m[i][j] == arr[0] and a == b, 🔼 up, see [docs][d] and ==this==\n\n- [ ] ship 🔼\n\n[d]: https://example.com\n\nend");
   const all = await shown(page);
@@ -118,6 +128,40 @@ s.it("a link's text shows its formatting, or its picture", async () => {
   expect((await shown(page)).split("\n")[0]).toBe("bold code");
   expect(await shown(page)).not.toContain("badge");
   expect(await page.locator('.cm-embed[data-href="https://example.com/b"] img').count()).toBe(1);
+});
+
+s.it("the caret steps over a checkbox instead of into it", async () => {
+  const page = await phone("Top\n- [ ] milk");
+  await caret(page);
+  for (let i = 0; i < 6; i++) await page.keyboard.press("ArrowLeft");
+  await page.keyboard.type("Z");
+  expect(await text(page)).toBe("Top\n- Z[ ] milk");
+});
+
+s.it("Enter in a code block is a new line, not a /command or a link", async () => {
+  const page = await phone("```sh\nrun\n```\n\nend", { links: [{ label: "Label" }] });
+  await caret(page, "run");
+  await page.keyboard.type(" /ta");
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("[[ La");
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Enter");
+  expect(await text(page)).toBe("```sh\nrun /ta\n[[ La\n]]\n```\n\nend");
+});
+
+s.it("choosing another note inside an existing link keeps the link's alias", async () => {
+  const page = await phone("[[Lab Name#Part|alias]]", { links: [{ label: "Label" }] });
+  await caret(page);
+  // The link's markup shows once the caret is on its line.
+  await eventually(async () => expect(await shown(page)).toContain("[[Lab"));
+  await page.keyboard.press("Home");
+  for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+  await page.keyboard.type("b");
+  await page.locator(".cm-tooltip-autocomplete li").first().waitFor();
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Enter");
+  expect(await text(page)).toBe("[[Label#Part|alias]]");
 });
 
 s.it("a dropped image still lands when the note is edited while it uploads", async () => {

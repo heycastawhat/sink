@@ -652,7 +652,9 @@ function formatLines(view, kind) {
     const [whole, indent] = line.text.match(LINE_START);
     return { from: line.from + indent.length, to: line.from + whole.length, insert: off ? '' : LINE_KINDS[kind](i) };
   });
-  view.dispatch(state.update({ changes, scrollIntoView: true, userEvent: 'input.format' }));
+  // A caret at the start of the line goes after the new marker, ready to type.
+  const selection = state.selection.map(state.changes(changes), 1);
+  view.dispatch(state.update({ changes, selection, scrollIntoView: true, userEvent: 'input.format' }));
 }
 
 /** Wraps the selection in a mark (bold, italic, …) or takes it off; with nothing selected the caret goes in between. */
@@ -742,6 +744,8 @@ function commandContext(view, opts) {
     /** Inserts text at the cursor (on its own line if it starts with a block like ``` or - [ ]). */
     insert(text) {
       const at = view.state.selection.main.head;
+      const line = view.state.doc.lineAt(at);
+      if (/^(```|~~~|- )/.test(text) && line.text.slice(0, at - line.from).trim()) text = `\n${text}`;
       view.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, scrollIntoView: true });
       view.focus();
     },
@@ -974,15 +978,23 @@ function livePreview(opts) {
   return ViewPlugin.fromClass(
     class {
       constructor(view) {
-        this.decorations = build(view);
+        this.build(view);
       }
       update(u) {
         if (u.docChanged || u.viewportChanged || u.selectionSet || u.focusChanged || syntaxTree(u.startState) !== syntaxTree(u.state)) {
-          this.decorations = build(u.view);
+          this.build(u.view);
         }
       }
+      build(view) {
+        this.decorations = build(view);
+        this.checkboxes = this.decorations.update({ filter: (_from, _to, deco) => deco.spec.widget instanceof CheckboxWidget });
+      }
     },
-    { decorations: (v) => v.decorations },
+    {
+      decorations: (v) => v.decorations,
+      // A checkbox shows even on the caret's line, so the caret steps over it, never unseen into its `[ ]`.
+      provide: (plugin) => EditorView.atomicRanges.of((view) => view.plugin(plugin)?.checkboxes ?? Decoration.none),
+    },
   );
 }
 
@@ -1050,16 +1062,18 @@ export function createEditor(opts) {
   const embedCache = opts.embedCache ?? new Map();
   const completeLinks = (ctx) => {
     const m = ctx.matchBefore(/\[\[[^\]\n]*/);
-    if (!m || !opts.linkTargets) return null;
+    if (!m || !opts.linkTargets || inCode(ctx.state, m.from)) return null;
     return {
       from: m.from + 2,
-      // The closing ]] is often there already (typing [[ closes the brackets): use it rather than add another.
+      // The closing ]] is often there already (typing [[ closes the brackets): use it rather than add another. In a
+      // link that was there before, the rest of its old name goes and its #heading and |alias stay.
       options: opts.linkTargets().map((o) => ({
         label: o.label,
         detail: o.detail,
         apply: (view, _c, from, to) => {
-          const end = view.state.sliceDoc(to, to + 2) === ']]' ? to + 2 : to;
-          view.dispatch({ changes: { from, to: end, insert: `${o.label}]]` }, selection: { anchor: from + o.label.length + 2 } });
+          const rest = /^[^[\]|#]*?((?:#[^[\]|]*?)?(?:\\?\|[^[\]]*)?)\]\]/.exec(view.state.sliceDoc(to, view.state.doc.lineAt(to).to));
+          const insert = `${o.label}${rest?.[1] ?? ''}]]`;
+          view.dispatch({ changes: { from, to: to + (rest?.[0].length ?? 0), insert }, selection: { anchor: from + insert.length } });
         },
       })),
       validFor: /^[^\]\n]*$/,
@@ -1075,6 +1089,7 @@ export function createEditor(opts) {
     const m = ctx.matchBefore(/(?:^|\s)\/[\w-]*$/);
     if (!m) return null;
     const slash = m.from + m.text.indexOf('/');
+    if (inCode(ctx.state, slash)) return null;
     const typed = ctx.state.sliceDoc(slash + 1, ctx.pos).toLowerCase();
     // Just the "/": the menu is opening.
     if (!typed) buzz('tick');
