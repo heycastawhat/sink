@@ -172,6 +172,10 @@ suspend fun Api.saveNote(path: String, content: String, baseHash: String?, keepV
 
     if (live == null) return putNote(null)
     if (baseHash.isNullOrEmpty()) throw ApiException(400, "invalid live save")
+    if (!takesLive()) {
+        settleLive(this, path, live)
+        return putNote(null)
+    }
     if (live.update.length > MAX_LIVE_UPDATE_LENGTH) return putNote(null)
     return try {
         putNote(live)

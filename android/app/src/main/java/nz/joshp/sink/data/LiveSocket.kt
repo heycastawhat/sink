@@ -1,10 +1,16 @@
 package nz.joshp.sink.data
 
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.Buffer
 import okio.ByteString
+import okio.ByteString.Companion.decodeBase64
+import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -57,6 +63,52 @@ internal class LiveSocket(api: Api, path: String, listener: Listener) {
         val client = Http.client.newBuilder().readTimeout(0, TimeUnit.SECONDS).pingInterval(30, TimeUnit.SECONDS).build()
     }
 }
+
+/**
+ * Sends [edit] into the live document it was typed in, and has the server write the note. For a server too old to take it
+ * along with a save: that may have part of the edit already, not in the file yet, and a save would add that part again.
+ * After this one either finds its text there, or a note that has changed.
+ */
+internal suspend fun settleLive(api: Api, path: String, edit: LiveHandoff, timeoutMs: Long = 20_000) {
+    val heard = Channel<String>(Channel.UNLIMITED)
+    val socket = LiveSocket(api, "/api/live?path=" + URLEncoder.encode(path, "UTF-8"), object : LiveSocket.Listener {
+        override fun opened() {}
+        override fun text(text: String) { heard.trySend(text) }
+        override fun binary(bytes: ByteString) {}
+        // Sink refusing it (the note is gone, say) is for the save to run into.
+        override fun closed(status: Int, fromSink: Boolean) {
+            heard.close(if (fromSink && status in 400..499) null else IOException("Can't reach the server"))
+        }
+    })
+    try {
+        withTimeoutOrNull(timeoutMs) {
+            var sent = false
+            for (text in heard) {
+                val msg = json.decodeFromString<LiveMessage>(text)
+                when (msg.t) {
+                    "hello" -> if (msg.guid == edit.guid) {
+                        socket.send(Buffer().writeByte(LIVE_UPDATE).write(edit.update.decodeBase64()!!).readByteString())
+                        continue
+                    }
+                    "ack" -> {}
+                    // Someone else's typing, or from before it had ours.
+                    "saved" -> if (!sent) continue else if (!msg.dirty) return@withTimeoutOrNull
+                    else -> continue
+                }
+                sent = true
+                socket.send("""{"t":"save"}""")
+            }
+        } ?: throw IOException("The server didn't answer")
+    } finally {
+        socket.close()
+    }
+}
+
+/** As in server/src/live.ts: the byte before a Yjs update. */
+private const val LIVE_UPDATE = 2
+
+@Serializable
+private data class LiveMessage(val t: String = "", val guid: String? = null, val dirty: Boolean = false)
 
 /**
  * What to tell the page a refused socket was. To the page a 404 is the note deleted, but a proxy's own, while the server

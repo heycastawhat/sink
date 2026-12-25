@@ -99,6 +99,9 @@ class Api(private val session: Session) {
         if (me.server != null && me.subject != null) "${me.server}\n${me.subject}" else me.subject
     }
 
+    /** Whether a save can carry the live document it was typed in. The server has said who it is for as long as it could. */
+    internal suspend fun takesLive(): Boolean = call(request("/api/auth/me").build()) { json.decodeFromString<MeResponse>(it).server != null }
+
     companion object {
         /** Swaps the one-time code from a QR code shown on a signed-in browser for a device token. */
         suspend fun exchangeQr(serverUrl: String, code: String, device: String): String =

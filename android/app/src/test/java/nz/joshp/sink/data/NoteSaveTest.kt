@@ -6,13 +6,21 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okio.ByteString.Companion.encodeUtf8
+import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.DataInputStream
+import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.thread
 
 class NoteSaveTest {
     @get:Rule val files = TemporaryFolder()
@@ -121,6 +129,72 @@ class NoteSaveTest {
         }
     }
 
+    /** An older server, by hand: OkHttp's client has nothing to answer its sockets here. [says] is its live side's reply to each message. */
+    private suspend fun withOldServer(says: (String) -> List<String>, check: suspend (Api, List<String>) -> Unit) {
+        val seen = CopyOnWriteArrayList<String>()
+        val server = ServerSocket(0, 10, InetAddress.getLoopbackAddress())
+        fun serve(socket: Socket) = socket.use {
+            val input = DataInputStream(socket.getInputStream())
+            val out = socket.getOutputStream()
+            val head = generateSequence { input.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+            fun header(name: String) = head.firstOrNull { it.startsWith("$name:", ignoreCase = true) }?.substringAfter(": ")
+            fun json(body: String) = out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+            fun text(body: String) = out.write(byteArrayOf(0x81.toByte(), body.length.toByte()) + body.toByteArray())
+            if ("/api/auth/me" in head[0]) return@use json("""{"subject":"ann"}""")
+            if ("/api/notes/file" in head[0]) {
+                val body = ByteArray(header("Content-Length")!!.toInt()).also { input.readFully(it) }
+                seen.add(String(body))
+                return@use json("""{"path":"Scratch.md","title":"Scratch","hash":"saved"}""")
+            }
+            seen.add(head[0].split(" ")[1])
+            val accept = (header("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encodeUtf8().sha1().base64()
+            out.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n".toByteArray())
+            says("open").forEach(::text)
+            while (true) {
+                val kind = input.readUnsignedByte() and 0xf
+                val size = input.readUnsignedByte() and 0x7f
+                val mask = ByteArray(4).also { input.readFully(it) }
+                val data = ByteArray(size).also { input.readFully(it) }.mapIndexed { i, b -> (b.toInt() xor mask[i % 4].toInt()).toByte() }.toByteArray()
+                if (kind == 8) break
+                val message = if (kind == 2) data.toByteString().hex() else String(data)
+                seen.add(message)
+                says(message).forEach(::text)
+            }
+        }
+        thread(isDaemon = true) {
+            while (!server.isClosed) runCatching { server.accept() }.onSuccess { thread(isDaemon = true) { runCatching { serve(it) } } }
+        }
+        server.use { check(Api(Session("http://127.0.0.1:${server.localPort}", "test-token")), seen) }
+    }
+
+    @Test fun `an older server gets a live edit into its document before the save`() = runBlocking {
+        val save = """{"t":"save"}"""
+        val answers = ArrayDeque(listOf(true, false))
+        withOldServer({
+            when (it) {
+                // A write from before it has the edit doesn't count.
+                "open" -> listOf("""{"t":"hello","guid":"${handoff.guid}"}""", """{"t":"saved","dirty":false}""", """{"t":"presence","people":[]}""")
+                "0200" -> listOf("""{"t":"ack"}""")
+                else -> listOf("""{"t":"saved","dirty":${answers.removeFirst()}}""")
+            }
+        }) { api, seen ->
+            api.saveNote("Scratch.md", "Edited text", "last-seen", keepVersion = true, live = handoff)
+            assertEquals(listOf("/api/live?path=Scratch.md", "0200", save, save, plainBody.toString()), seen)
+        }
+        // Its document is another by now: only what it holds is written first.
+        withOldServer({ if (it == "open") listOf("""{"t":"hello","guid":"another"}""") else listOf("""{"t":"saved"}""") }) { api, seen ->
+            api.saveNote("Scratch.md", "Edited text", "last-seen", keepVersion = true, live = handoff)
+            assertEquals(listOf("/api/live?path=Scratch.md", save, plainBody.toString()), seen)
+        }
+    }
+
+    @Test fun `an edit an older server doesn't settle isn't saved over it`() = runBlocking {
+        withOldServer({ if (it == "open") listOf("""{"t":"hello","guid":"${handoff.guid}"}""") else emptyList() }) { api, seen ->
+            assertTrue(runCatching { settleLive(api, "Scratch.md", handoff, timeoutMs = 300) }.exceptionOrNull() is IOException)
+            assertEquals(listOf("/api/live?path=Scratch.md", "0200"), seen)
+        }
+    }
+
     private suspend fun withServer(vararg statuses: Int, check: suspend (Api, List<JsonObject>) -> Unit) {
         val requests = CopyOnWriteArrayList<JsonObject>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -130,6 +204,11 @@ class NoteSaveTest {
             val status = statuses.getOrElse(requests.size - 1) { 500 }
             val reply = """{"path":"Scratch.md","title":"Scratch","hash":"saved"}""".toByteArray()
             exchange.sendResponseHeaders(status, reply.size.toLong())
+            exchange.responseBody.use { it.write(reply) }
+        }
+        server.createContext("/api/auth/me") { exchange ->
+            val reply = """{"subject":"ann","server":"home"}""".toByteArray()
+            exchange.sendResponseHeaders(200, reply.size.toLong())
             exchange.responseBody.use { it.write(reply) }
         }
         server.start()
