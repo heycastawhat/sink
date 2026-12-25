@@ -32,6 +32,8 @@ class Plugin {
   loadData = async () => (this.disk.json ? JSON.parse(this.disk.json) : null);
   saveData = async (d: unknown) => void (this.disk.json = JSON.stringify(d));
 }
+// As in Obsidian (1.8.10): every path in a vault has been through this, whatever the file is called on disk.
+const normalizePath = (path: string) => path.replace(/\u00a0|\u202f/g, " ").normalize("NFC");
 let clock = 0;
 let http: Http;
 const notices: string[] = [];
@@ -62,13 +64,19 @@ class App {
     getFiles: () => [...this.files.values()].filter((f) => f instanceof TFile),
     getAbstractFileByPath: (path: string) => this.files.get(path) ?? null,
     read: async (f: TFile) => new TextDecoder().decode(f.data),
-    createFolder: async (path: string) => void this.files.set(path, new TFolder(path)),
-    create: async (path: string, text: string) => this.put(path, text),
+    readBinary: async (f: TFile) => f.data.slice().buffer,
+    createFolder: async (path: string) => void this.files.set(normalizePath(path), new TFolder(normalizePath(path))),
+    create: async (path: string, data: string | ArrayBuffer) => {
+      if (this.files.has(normalizePath(path))) throw new Error("File already exists.");
+      this.put(normalizePath(path), data);
+    },
+    createBinary: async (path: string, data: ArrayBuffer) => this.vault.create(path, data),
+    process: async (f: TFile, fn: (now: string) => string) => this.put(f.path, fn(new TextDecoder().decode(f.data))),
   };
 
-  put(path: string, text: string) {
+  put(path: string, data: string | ArrayBuffer) {
     const f = new TFile(path);
-    f.data = new TextEncoder().encode(text);
+    f.data = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
     f.stat.size = f.data.length;
     this.files.set(path, f);
   }
@@ -216,4 +224,47 @@ test("a sync left over from the last account doesn't sign the new one out", asyn
   await old;
   expect(p.data.token).toBe(next);
   expect(notices.join()).not.toContain("you've been signed out");
+});
+
+test("names Obsidian spells its own way (a Mac's accents, its screenshots) sync as one file each", async () => {
+  const s = server();
+  http = bridge(s);
+  const [note, shot] = ["Cafe\u0301/Mu\u0308sli.md", "Cafe\u0301/Screenshot at 5.00.00\u202fPM.png"];
+  await s.edit(note, "oats");
+  await s.edit(shot, "png");
+  const app = new App();
+  const p = await start(app, settings(s));
+  await p.syncNow();
+  expect(p.statusText()).toBe("synced");
+  expect(s.paths()).toEqual([note, shot].sort());
+  const here = [...app.files.keys()].filter((f) => f.includes("/"));
+  expect(here.sort()).toEqual(["Caf\u00e9/M\u00fcsli.md", "Caf\u00e9/Screenshot at 5.00.00 PM.png"]);
+
+  // Edits, new notes beside them and deletions all reach the files that are there.
+  app.put("Caf\u00e9/M\u00fcsli.md", "oats, nuts");
+  app.put("Caf\u00e9/new.md", "new");
+  app.files.delete("Caf\u00e9/Screenshot at 5.00.00 PM.png");
+  await p.syncNow();
+  expect(s.read(note)).toBe("oats, nuts");
+  expect(s.paths()).toEqual([note, "Cafe\u0301/new.md"].sort());
+  await s.edit(note, "oats, nuts, milk");
+  await p.syncNow();
+  expect(new TextDecoder().decode((app.files.get("Caf\u00e9/M\u00fcsli.md") as TFile).data)).toBe("oats, nuts, milk");
+  expect(p.statusText()).toBe("synced");
+});
+
+test("a server that already has both spellings of a name keeps both", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("Cafe\u0301.md", "a Mac's");
+  await s.edit("Caf\u00e9.md", "the vault's");
+  const app = new App();
+  const p = await start(app, settings(s));
+  await p.syncNow();
+  // Only one can be in the vault, so it says which is left out.
+  expect(p.statusText()).toBe("1 problem");
+  expect(p.last.errors[0].path).toBe("Cafe\u0301.md");
+  expect(s.read("Cafe\u0301.md")).toBe("a Mac's");
+  expect(s.read("Caf\u00e9.md")).toBe("the vault's");
+  expect([...app.files.keys()]).toEqual(["Caf\u00e9.md"]);
 });

@@ -13,6 +13,12 @@ export function syncable(path: string): boolean {
   );
 }
 
+/**
+ * A path as Obsidian has it, whatever the file is called on disk: accents as one character, and plain spaces for the
+ * no-break ones macOS puts in screenshot names (its normalizePath, which every path in a vault has been through).
+ */
+export const vaultPath = (path: string) => path.replace(/\u00a0|\u202f/g, " ").normalize("NFC");
+
 const CONFLICT = / \(conflict \d{4}-\d{2}-\d{2}(?: \d+)?\)(?:\.excalidraw)?(?:\.[^./]+)?$/;
 export const isConflictCopy = (path: string) => CONFLICT.test(path);
 

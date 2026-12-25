@@ -39,6 +39,7 @@ export default class SinkPlugin extends Plugin {
   data!: Data;
   private tab!: SinkSettingTab;
   private statusEl!: HTMLElement;
+  private names = new Map<string, string>();
   private runner = new Runner((o) => this.sync(o));
   private live: Live | null = null;
   private syncing: ObsidianLocal | null = null;
@@ -67,7 +68,7 @@ export default class SinkPlugin extends Plugin {
 
     this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void this.syncNow() });
     this.noteCommand("open-in-sink", "Open in Sink", (path) => {
-      window.open(`${normalizeServer(this.data.server)}/#/n/${path.split("/").map(encodeURIComponent).join("/")}`);
+      window.open(`${normalizeServer(this.data.server)}/#/n/${this.api().real(path).split("/").map(encodeURIComponent).join("/")}`);
     });
     this.noteCommand("copy-share-link", "Copy share link", (path) => this.copyShareLink(path));
     this.noteCommand("version-history", "Version history", (path) =>
@@ -143,7 +144,7 @@ export default class SinkPlugin extends Plugin {
   }
 
   api() {
-    return new SinkApi(normalizeServer(this.data.server), this.data.token, http);
+    return new SinkApi(normalizeServer(this.data.server), this.data.token, http, this.names);
   }
 
   async saveNow() {
