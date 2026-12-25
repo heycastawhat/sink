@@ -158,3 +158,14 @@ s.it("an address opens whole when a word of it is lit up by the search", async (
   await page.locator("#note-editor .cm-url").first().click();
   expect(await page.evaluate(() => (window as any).opened)).toEqual(["https://example.invalid/zebra/page"]);
 });
+
+s.it("clicking a [text][ref] link in a note that starts with an address opens nothing else", async () => {
+  await s.sink.note("Editor/Ref.md", "https://example.invalid/first\n\nsee [docs][d] here\n\n[d]: https://example.invalid/docs\n\nend\n");
+  const page = await s.browser.open("#/n/Editor/Ref.md");
+  await page.evaluate(() => {
+    (window as any).opened = [];
+    window.open = (url) => ((window as any).opened.push(String(url)), null);
+  });
+  await page.locator("#note-editor .cm-link-text", { hasText: "docs" }).click();
+  expect(await page.evaluate(() => (window as any).opened)).toEqual([]);
+});

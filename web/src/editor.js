@@ -1259,7 +1259,8 @@ export function createEditor(opts) {
               // From the text, not the element: a highlighted search word splits an address into several.
               let node = syntaxTree(view.state).resolveInner(view.posAtDOM(href), 1);
               while (node.parent && node.name !== 'URL') node = node.parent;
-              const url = href.dataset.href ?? view.state.sliceDoc(node.from, node.to);
+              // A `[text][ref]` link has none of its own.
+              const url = href.dataset.href ?? (node.name === 'URL' ? view.state.sliceDoc(node.from, node.to) : '');
               if (/^(https?:|mailto:)/i.test(url)) {
                 e.preventDefault();
                 opts.onOpenLink?.(url, { external: true });
