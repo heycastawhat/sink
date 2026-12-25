@@ -241,19 +241,25 @@ export class SyncEngine {
     }
   }
 
-  /** Moves on the server what was renamed here, when the server's copy is untouched; otherwise the plan handles it. */
+  /**
+   * Moves on the server what was renamed here. If its copy has changed since, that comes along: the plan then sees an
+   * ordinary edit there, to pull or keep beside one made here.
+   */
   private async applyRenames(local: Map<string, LocalFile>, remote: Map<string, string>): Promise<boolean> {
     let moved = false;
+    // Renamed there too, with another note at its old name since? That one isn't what was renamed here.
+    const elsewhere = new Set([...remote].filter(([path]) => !this.state.files[path] && !local.has(path)).map(([, hash]) => hash));
     while (this.state.renames.length) {
       const { from, to } = this.state.renames[0]!;
       const s = this.state.files[from];
-      if (s && remote.get(from) === s.hash && !remote.has(to) && !this.state.files[to] && !local.has(from) && local.has(to)) {
+      const there = remote.get(from);
+      if (s && there && (there === s.hash || !elsewhere.has(s.hash)) && !remote.has(to) && !this.state.files[to] && !local.has(from) && local.has(to)) {
         try {
           await this.api.move(from, to);
           this.state.files[to] = s;
           delete this.state.files[from];
           remote.delete(from);
-          remote.set(to, s.hash);
+          remote.set(to, there);
           moved = true;
         } catch (err) {
           if (err instanceof OfflineError || err instanceof AuthError) throw err;
