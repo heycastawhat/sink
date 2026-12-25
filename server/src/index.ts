@@ -74,6 +74,8 @@ const server = Bun.serve({
   port: config.port,
   fetch: app.fetch,
   websocket: liveSocket,
+  // Bun's most. Its default drops a request after 10s without an answer: exporting a big vault, a slow sign-in provider.
+  idleTimeout: 255,
   maxRequestBodySize: config.maxUploadBytes + 1024 * 1024,
 });
 
