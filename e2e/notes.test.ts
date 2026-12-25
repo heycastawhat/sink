@@ -48,3 +48,23 @@ s.it("a long-named note that changed elsewhere still gets its conflict copy", as
   await page.reload();
   await eventually(() => expect(s.sink.files().filter((f) => f.startsWith("Long/")).map((f) => s.sink.read(f)).sort()).toEqual(["mine", "theirs"]));
 });
+
+for (const id of ["classic", "keep", "split", "tabs"]) {
+  s.it(`${id}: Escape gives focus back to the note's card`, async () => {
+    await layout(id);
+    for (let i = 0; i < 40; i++) if (id === "classic") await s.sink.note(`Focus/Note ${i}.md`, `# Note ${i}\n\nSome words`);
+    const page = await s.browser.open("#/notes/Focus");
+    const card = page.locator('.note-card[data-path="Focus/Note 5.md"]');
+    await card.focus();
+    await page.waitForTimeout(400);
+    await page.keyboard.press("Enter");
+    await page.locator("#note-status", { hasText: /Saved|Edited/ }).waitFor();
+    await page.locator("#note-editor .cm-content").click();
+    await page.keyboard.press("Escape");
+    await page.locator("#note-screen").waitFor({ state: "hidden" });
+    await eventually(async () => expect(await focusedCard(page)).toBe("Focus/Note 5.md"));
+    await page.waitForTimeout(800);
+    expect(await focusedCard(page)).toBe("Focus/Note 5.md");
+    await layout("classic");
+  });
+}

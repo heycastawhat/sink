@@ -463,6 +463,11 @@ function masonry() {
   for (const card of document.querySelectorAll('#notes-pinned .note-card, #notes-grid .note-card')) cardSizes.observe(card);
 }
 
+function focusCard(path) {
+  const cards = document.querySelectorAll('#notes-pinned .note-card, #notes-grid .note-card');
+  [...cards].find((c) => c.dataset.path === path)?.focus({ preventScroll: true });
+}
+
 function renderGrid() {
   const root = $('notes');
   if (!root) return;
@@ -497,12 +502,14 @@ function renderGrid() {
   const others = state.results ? [...list, ...docs] : [...list.filter((n) => !n.pinned), ...docs].sort((a, b) => b.mtime - a.mtime);
   $('notes-pinned-head').hidden = !pinned.length;
   $('notes-others-head').hidden = !pinned.length || !others.length;
+  const focused = document.activeElement?.closest('#notes-pinned .note-card, #notes-grid .note-card')?.dataset.path;
   $('notes-pinned').innerHTML = pinned.map(cardHtml).join('');
   $('notes-grid').innerHTML = others.map((n) => (isPdf(n.path) ? pdfCardHtml(n) : cardHtml(n))).join('');
   trimClamped($('notes-pinned'));
   trimClamped($('notes-grid'));
   popInNewCards();
   masonry();
+  if (focused) focusCard(focused);
 
   const empty = state.loaded && !list.length && !docs.length;
   $('notes-empty').hidden = !empty;
@@ -2481,6 +2488,7 @@ async function linkMention(path, { src, hash, start, text }) {
   }
   if (screen.path === path) renderBacklinks(path, { open: true });
 }
+/** Resolves to the closed note's path, if it has one. */
 async function closeEditor() {
   if (!screen.editor) return void holdNote(null);
   clearInterval(screen.poll);
@@ -2516,6 +2524,7 @@ async function closeEditor() {
   renderPeople($('note-people'), []);
   screen.editor.destroy();
   screen.editor = null;
+  const { path } = screen;
   screen.path = null;
   holdNote(null);
   document.dispatchEvent(new CustomEvent('sink:outbox'));
@@ -2523,6 +2532,7 @@ async function closeEditor() {
   $('note-screen').classList.remove('expanded');
   $('note-expand').querySelector('m3e-icon').setAttribute('name', 'open_in_full');
   announce();
+  return path;
 }
 
 export async function closeNote() {
@@ -2539,11 +2549,16 @@ export async function closeNote() {
     await morph(path, () => seq === openSeq && hideScreen());
     if (seq !== openSeq) return;
   }
-  await closeEditor();
+  const path = await closeEditor();
   if (seq !== openSeq) return;
   closing = false;
+  const free = () => !document.activeElement || document.activeElement === document.body || document.activeElement.closest('#note-screen');
+  const refocus = () => path && free() && focusCard(path);
   hideScreen();
-  loadNotes();
+  refocus();
+  await loadNotes();
+  // A new note has a card only now.
+  if (seq === openSeq) refocus();
 }
 
 export const noteIsOpen = () => opening || !$('note-screen').hidden;
