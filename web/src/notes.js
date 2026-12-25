@@ -554,6 +554,17 @@ const moreCards = new IntersectionObserver((entries) => {
   if (focusNext) focusCard(focusNext);
 });
 
+/** The browser's own find and print only know what's on the page. */
+function drawAll() {
+  if (!$('notes').clientWidth || noteIsOpen() || drawn === Infinity) return;
+  drawn = Infinity;
+  drawCards({ more: true });
+}
+window.addEventListener('beforeprint', drawAll);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'F3' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f')) drawAll();
+});
+
 function focusCard(path) {
   const cards = document.querySelectorAll('#notes-pinned .note-card, #notes-grid .note-card');
   const card = [...cards].find((c) => c.dataset.path === path);

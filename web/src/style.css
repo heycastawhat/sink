@@ -4478,3 +4478,39 @@ body.note-open .shell[data-layout='keep']:has(> .note-screen:not(.expanded, .boa
 ::view-transition-old(sink-scrim) {
   animation: 180ms ease both fade-out;
 }
+
+/* ---------- printing ---------- */
+/* A list of notes or todos (an open note's editor sees to itself): the page as long as it is, without what's around it. */
+@media print {
+  body:not(.note-open) .shell.shell {
+    display: block;
+    height: auto;
+    padding: 0;
+  }
+
+  body:not(.note-open) .shell > :not(.main),
+  body:not(.note-open) :is(.search-row, .take-note, .folder-actions, .sync-status, .recent-strip, .todo-form) {
+    display: none !important;
+  }
+
+  body:not(.note-open) .shell.shell > .main {
+    height: auto;
+    margin: 0;
+    padding: 0;
+    overflow: visible;
+    border-radius: 0;
+    background: none;
+  }
+
+  /* Cards just drawn aren't measured in time for the grid, and it would cut them where a page ends. */
+  .note-grid {
+    display: block;
+    columns: 2;
+    column-gap: 14px;
+  }
+
+  .note-card.note-card {
+    break-inside: avoid;
+    animation: none;
+  }
+}

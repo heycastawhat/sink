@@ -129,3 +129,26 @@ s.it("a search covers notes that aren't drawn", async () => {
   await page.locator("#search").fill(name(690));
   await eventually(async () => expect((await paths(page))[0]).toBe(`Many/${name(690)}.md`));
 });
+
+for (const layout of ["classic", "split"]) {
+  s.it(`${layout}: the browser's find and print get every card`, async () => {
+    const page = await open(layout);
+    await eventually(async () => expect((await paths(page)).length).toBeGreaterThan(200));
+    expect((await paths(page)).length).toBeLessThan(400);
+    await page.keyboard.press("Control+f");
+    expect((await paths(page)).length).toBe(COUNT - 3);
+
+    const other = await open(layout);
+    await eventually(async () => expect((await paths(other)).length).toBeGreaterThan(200));
+    await other.pdf();
+    expect((await paths(other)).length).toBe(COUNT - 3);
+    // On paper nothing is cut off at the height of the window, and each card has its text.
+    await other.emulateMedia({ media: "print" });
+    const { page: height, cards } = await other.evaluate(() => ({
+      page: document.documentElement.scrollHeight,
+      cards: [...document.querySelectorAll("#notes-grid .note-card")].map((c) => c.getBoundingClientRect().height),
+    }));
+    expect(height).toBeGreaterThan(cards.reduce((a, b) => a + b) / 2);
+    expect(Math.min(...cards)).toBeGreaterThan(50);
+  });
+}
