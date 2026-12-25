@@ -503,6 +503,10 @@ export class Room {
       this.savedState = Y.encodeStateAsUpdate(fork);
       fork.destroy();
       Y.applyUpdate(this.doc, update, FILE);
+      // Lines added at the end (a todo, a daily note's entry) can land right after words typed there meanwhile.
+      const added = /(^|\n)$/.test(this.savedText) && theirs.startsWith(this.savedText) ? theirs.slice(this.savedText.length) : "";
+      const at = this.str.length - added.length;
+      if (added && at && this.str.endsWith(added) && this.str[at - 1] !== "\n") this.doc.transact(() => textOf(this.doc).insert(at, "\n"), FILE);
     }
     this.savedText = theirs;
     this.savedHash = current.hash;
