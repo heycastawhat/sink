@@ -156,3 +156,37 @@ export function extractArticle(html: string, url: string): { title: string; mark
   if (first && first[1]!.trim().toLowerCase() === title.toLowerCase()) markdown = markdown.slice(first[0].length);
   return { title, markdown };
 }
+
+export type Reading = { title: string; markdown: string } | { status: ClipError["status"]; message: string };
+
+// Within the limits above a page can still take seconds, longer on a small server.
+const READ_MS = 20_000;
+
+// Kept for the next page: Bun gets slower at starting workers, and larger, with each one that's ended.
+let idle: Worker | null = null;
+
+/**
+ * extractArticle (or with `selection`, fragmentMarkdown) in a worker, so a slow page keeps nobody else waiting, and
+ * one that takes too long is given up on.
+ */
+export async function readPage(html: string, url: string, selection = false, timeoutMs = READ_MS): Promise<{ title: string; markdown: string }> {
+  const worker = idle ?? new Worker(new URL("./clip-worker.ts", import.meta.url));
+  idle = null;
+  worker.ref();
+  let timer: ReturnType<typeof setTimeout>;
+  const reading = await new Promise<Reading>((resolve, reject) => {
+    worker.onmessage = (e) => resolve(e.data);
+    worker.onerror = (e) => reject(new Error(e.message));
+    timer = setTimeout(() => reject(new ClipError(413, "that page is too complicated to clip")), timeoutMs);
+    worker.postMessage({ html, url, selection });
+  })
+    .catch((err) => {
+      worker.terminate();
+      throw err;
+    })
+    .finally(() => clearTimeout(timer));
+  if (idle) worker.terminate();
+  else (idle = worker).unref();
+  if ("status" in reading) throw new ClipError(reading.status, reading.message);
+  return reading;
+}

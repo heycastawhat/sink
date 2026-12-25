@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { AuthEnv } from "../auth";
-import { ClipError, extractArticle, fetchPage, fragmentMarkdown } from "../clip";
+import { ClipError, fetchPage, readPage } from "../clip";
 import { VaultError, type Vault } from "../notes";
 import { rateLimit } from "../ratelimit";
 import { localIso } from "../time";
@@ -28,10 +28,10 @@ export function clipRoutes(vault: Vault, timeZone: string, allowHost?: string) {
     if (html === undefined && !allowed(c.get("subject"))) return c.json({ error: "slow down" }, 429);
     try {
       if (html !== undefined && !/^https?:\/\//i.test(url)) throw new ClipError(400, "only http and https pages can be clipped");
-      if (html !== undefined && selection) return c.json({ markdown: fragmentMarkdown(html, url) });
+      if (html !== undefined && selection) return c.json({ markdown: (await readPage(html, url, true)).markdown });
       if (selection) return c.json({ error: "a selection needs its html" }, 400);
       const page = html !== undefined ? { html, url } : await fetchPage(url, allowHost);
-      const { title, markdown } = extractArticle(page.html, page.url);
+      const { title, markdown } = await readPage(page.html, page.url);
       const content = [
         ["---", `source: ${JSON.stringify(page.url)}`, `clipped: ${localIso(new Date(), timeZone).slice(0, 10)}`, "---"].join("\n"),
         `# ${title}`,

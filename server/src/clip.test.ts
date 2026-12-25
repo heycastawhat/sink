@@ -6,7 +6,7 @@ import { brotliCompressSync, gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuthEnv } from "./auth";
-import { ClipError, extractArticle, fetchPage } from "./clip";
+import { ClipError, extractArticle, fetchPage, readPage } from "./clip";
 import { htmlToMarkdown, pageText } from "./html";
 import { parseHTML } from "linkedom";
 import { parseTodos } from "./todos";
@@ -331,4 +331,36 @@ test("a page that declares its charset in a meta tag is decoded with it", async 
   } finally {
     old.stop(true);
   }
+});
+
+describe("reading a page in a worker", () => {
+  const URL_ = "https://example.com/a";
+  // About 5 s of work inside the limits.
+  const SLOW = `<html><body>${("<div class=a>".repeat(40) + "some text, with commas, and words long enough to count" + "</div>".repeat(40)).repeat(1000)}</body></html>`;
+
+  test("gives what reading it here does, refusals included", async () => {
+    expect(await readPage(ARTICLE, URL_)).toEqual(extractArticle(ARTICLE, URL_));
+    expect(await readPage("<p>Hi <a href=b>there</a>", URL_, true)).toEqual({ title: "", markdown: "Hi [there](https://example.com/b)" });
+    const refused = await readPage("<div>x".repeat(1000), URL_).catch((e) => e);
+    expect(refused).toBeInstanceOf(ClipError);
+    expect(refused).toMatchObject({ status: 413, message: "that page is too complicated to clip" });
+  });
+
+  test("a slow one doesn't hold up the server, and is stopped when its time is up", async () => {
+    let longest = 0;
+    let last = performance.now();
+    const beat = setInterval(() => {
+      longest = Math.max(longest, performance.now() - last);
+      last = performance.now();
+    }, 10);
+    const err = await readPage(SLOW, URL_, false, 1500).catch((e) => e);
+    clearInterval(beat);
+    expect(err).toMatchObject({ status: 413 });
+    expect(longest).toBeLessThan(500);
+    // Really stopped: the processor is idle again.
+    await Bun.sleep(1000);
+    const cpu = process.cpuUsage();
+    await Bun.sleep(500);
+    expect(process.cpuUsage(cpu).user / 1000).toBeLessThan(250);
+  });
 });
