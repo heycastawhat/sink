@@ -91,6 +91,26 @@ s.it("a word composed under a table (an input method, a phone's keyboard) stays 
   await eventually(async () => expect(await text(page)).toBe(`${TABLE}\n\n你好\nend`));
 });
 
+s.it("a new note's title composed with an input method isn't doubled, and gets its heading", async () => {
+  for (const [parts, done] of [[["n", "ni", "nih"], "你好"], [["H", "He"], "Hello"], [["1"], "1"]] as const) {
+    const page = await phone("");
+    await page.locator(".cm-content").click();
+    const cdp = await page.context().newCDPSession(page);
+    for (const text of parts) await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+    await cdp.send("Input.insertText", { text: done });
+    await eventually(async () => expect(await text(page)).toBe(done === "1" ? "1" : `# ${done}`));
+  }
+});
+
+s.it("a table's --- line can be typed by hand", async () => {
+  for (const [header, rule] of [["a | b", "--- | ---"], ["| a | b |", "| --- | --- |"]] as const) {
+    const page = await phone(`# T\n\n${header}\n`);
+    await caret(page);
+    await page.keyboard.type(rule);
+    expect(await text(page)).toBe(`# T\n\n${header}\n${rule}`);
+  }
+});
+
 s.it("leaving a table with Enter and typing on doesn't break the text up", async () => {
   const page = await phone("# T\n\n");
   await caret(page);

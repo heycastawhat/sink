@@ -716,10 +716,20 @@ function newNoteHint() {
 
 // A note's first line is its title: typing into an empty note starts a heading, unless what's typed starts
 // other markup (a list, quote, table, embed, slash command…).
-const titleFirst = EditorState.transactionFilter.of((tr) => {
-  if (tr.startState.doc.length || !tr.isUserEvent('input.type') || !/^[^\s#\-*+>|`!\[/%=<~_\d]/u.test(tr.newDoc.sliceString(0, 1))) return tr;
-  return [tr, { changes: { from: 0, insert: '# ' }, sequential: true }];
-});
+const TITLE_START = /^[^\s#\-*+>|`!\[/%=<~_\d]/u;
+const titleFirst = [
+  EditorState.transactionFilter.of((tr) => {
+    if (tr.startState.doc.length || !tr.isUserEvent('input.type') || !TITLE_START.test(tr.newDoc.sliceString(0, 1))) return tr;
+    return [tr, { changes: { from: 0, insert: '# ' }, sequential: true }];
+  }),
+  // Before an input method's first letter lands: moving the text it's composing would leave that letter in twice.
+  EditorView.domEventHandlers({
+    beforeinput(e, view) {
+      if (e.inputType !== 'insertCompositionText' || view.state.doc.length || view.state.readOnly || !TITLE_START.test(e.data ?? '')) return;
+      view.dispatch({ changes: { from: 0, insert: '# ' }, selection: { anchor: 2 }, userEvent: 'input' });
+    },
+  }),
+];
 
 /** Enter after a new note's title leaves a blank line under it, the gap a saved note shows between title and text. */
 function enterAfterTitle(view) {
