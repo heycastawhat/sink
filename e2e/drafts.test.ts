@@ -1,5 +1,8 @@
 import { expect } from "bun:test";
+import { join } from "node:path";
 import type { Page } from "playwright-core";
+import { Auth } from "../server/src/auth";
+import { openDb } from "../server/src/db";
 import { eventually, suite } from "./harness";
 
 const s = suite();
@@ -12,6 +15,10 @@ const append = async (page: Page, text: string) => {
   await page.keyboard.type(text);
 };
 const saved = (page: Page) => page.locator("#note-status", { hasText: "Saved" }).waitFor();
+const home = async (page: Page) => {
+  await page.evaluate(() => void (location.hash = "#/notes"));
+  await page.locator("#note-screen").waitFor({ state: "hidden", timeout: 15_000 });
+};
 const draftKey = (path: string) => `sink:account-unsaved:${JSON.stringify(["e2e-user", path])}`;
 const put = (page: Page, path: string, draft: object) =>
   page.evaluate(([k, v]) => localStorage.setItem(k!, v!), [draftKey(path), JSON.stringify(draft)]);
@@ -323,4 +330,38 @@ for (const locks of [true, false]) {
     await eventually(() => expect(texts(folder)).toEqual(["start edited"]));
     await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
   });
+}
+
+for (const kind of ["a note", "a note saved over REST", "a new note"]) {
+  s.it(`${kind} still open after another tab signs in as someone else isn't saved into their account`, async () => {
+    const db = openDb(join(s.sink.notesDir, "../data/sink.db"));
+    const other = new Auth(db).issueToken("e2e", "someone-else");
+    db.close();
+    const as = async (path: string, init: RequestInit = {}) => fetch(`${s.sink.url}/api${path}`, { ...init, headers: { authorization: `Bearer ${other}`, "content-type": "application/json" } });
+    const path = `Switch ${kind.length}/Note.md`;
+    await s.sink.note(path, "mine");
+    await as(`/notes/file?path=${encodeURIComponent(path)}`, { method: "PUT", body: JSON.stringify({ content: "mine", base_hash: null }) });
+    const mine = await profile();
+    const sockets: { close(): Promise<void> }[] = [];
+    await mine.context.routeWebSocket(/\/api\/live/, (ws) => {
+      if (kind === "a note saved over REST") return void ws.close();
+      ws.connectToServer();
+      sockets.push(ws);
+    });
+    if (kind === "a note saved over REST") await mine.context.route(/\/api\/live/, (route) => route.fulfill({ status: 403, body: "" }));
+    const page = await mine.open(kind === "a new note" ? "#/new?folder=Switch" : `#/n/${path}`);
+    await page.locator(editor).waitFor();
+    await Bun.sleep(1000);
+    await mine.context.addCookies([{ name: "sink_session", value: other, url: s.sink.url }]);
+    for (const ws of sockets) await ws.close();
+    await append(page, " secret");
+    await Bun.sleep(4000);
+    const theirs = (await (await as("/notes")).json()) as { notes: { path: string }[] };
+    for (const n of theirs.notes) expect(await (await as(`/notes/file?path=${encodeURIComponent(n.path)}`)).text()).not.toContain("secret");
+    // Back as yourself, it's all there.
+    await page.goto("about:blank");
+    await mine.context.addCookies([{ name: "sink_session", value: s.sink.token, url: s.sink.url }]);
+    await mine.open("#/notes");
+    await eventually(() => expect(texts(kind === "a new note" ? "Switch" : path.split("/")[0]!)).toEqual([kind === "a new note" ? " secret" : "mine secret"]));
+  }, 40_000);
 }

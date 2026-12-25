@@ -1793,6 +1793,22 @@ describe("notes", () => {
     expect(await (await get(first, q("Shopping.md"))).json()).toMatchObject({ pinned: true });
   });
 
+  test("a note can't be made or saved in another vault than the one it was written in", async () => {
+    const first = await login();
+    const second = setup.auth.issueToken("another browser session", "another-account");
+    const expected_subject = "abc123";
+    const make = (token: string) => send(token, "POST", "/api/notes", { title: "Mine", content: "mine", expected_subject });
+    const save = (token: string) => send(token, "PUT", q("Saved.md"), { content: "mine", base_hash: null, expected_subject });
+    for (const write of [make, save]) {
+      expect((await write(second)).status).toBe(412);
+      expect((await write(first)).ok).toBe(true);
+    }
+    expect(((await (await get(second, "/api/notes")).json()) as any).notes).toEqual([]);
+    const live = (token: string) => get(token, `/api/live?path=Saved.md&subject=${expected_subject}`);
+    expect((await live(second)).status).toBe(412);
+    expect((await live(first)).status).toBe(426);
+  });
+
   test("symlinks can't reach outside the vault", async () => {
     const token = await login();
     const outside = mkdtempSync(join(tmpdir(), "sink-outside-"));

@@ -5,7 +5,7 @@
 import { Compartment } from '@codemirror/state';
 import { copyText, cut, decodeLink, esc, fitMenu, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
 import { backlinksHtml, mentionsHtml, onLinkMention } from './backlinks.js';
-import { api, ApiError, Unauthorized } from './api.js';
+import { api, ApiError, setAccount, Unauthorized } from './api.js';
 import { createEditor } from './editor.js';
 import { liveSession, renderPeople, sendDraftDoc } from './live.js';
 import { deferredEditorText } from './deferred-editor-text.js';
@@ -130,6 +130,7 @@ function changeMeta(path, changes, toggle = false) {
 export function setDraftOwner(subject) {
   if (subject !== draftOwner) recentRevisions.clear();
   draftOwner = subject;
+  setAccount(subject);
 }
 
 let toast = (msg) => console.log(msg);
@@ -1413,7 +1414,7 @@ export async function newBoard() {
   }
 }
 
-const liveUrl = (path) => `/api/live?path=${encodeURIComponent(path)}`;
+const liveUrl = (path) => `/api/live?path=${encodeURIComponent(path)}${draftOwner == null ? '' : `&subject=${encodeURIComponent(draftOwner)}`}`;
 
 /**
  * Live co-editing for the open note: everyone with it open (here, in other tabs and devices, on its share link) types
@@ -2430,8 +2431,14 @@ async function doSave() {
     }
     afterSave();
   } catch (err) {
-    if (!screen.path && (err instanceof Unauthorized || unreachable(err))) queueNewDraft();
+    const switched = err instanceof ApiError && err.status === 412;
+    if (!screen.path && (err instanceof Unauthorized || unreachable(err) || switched)) queueNewDraft();
     if (err instanceof Unauthorized) throw err;
+    if (switched) {
+      // Kept for the account it was written in, and sent when that one is back.
+      if (screen.path) stashUnsaved();
+      return setStatus('Not saved: signed in as someone else', 'error');
+    }
     if (err instanceof ApiError && err.status === 409 && err.body?.current) return resolveConflict(text, err.body.current);
     if (err instanceof ApiError && err.status === 409 && err.body?.moved_to && screen.path) {
       follow(screen.path, err.body.moved_to);

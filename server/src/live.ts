@@ -800,6 +800,9 @@ export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, 
 
 /** Signed in: `/api/live?path=…`. Full-scope tokens only (see app.ts). */
 export async function signedInSocket(c: Context, vault: Vault, subject: string, name: string, publicUrls: string[], active: () => boolean) {
+  // An open note reconnecting after another tab signed in as someone else mustn't join a note of theirs.
+  const expected = c.req.query("subject");
+  if (expected !== undefined && expected !== subject) return c.json({ error: "The signed-in account changed" }, 412);
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
     // A browser can't see why its socket was refused, so a note deleted meanwhile has to answer 404 here.
     const err = await vault.read(c.req.query("path") ?? "").then(() => null, (err) => err);
