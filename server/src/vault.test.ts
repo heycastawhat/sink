@@ -338,3 +338,13 @@ test("a picture embedded by a relative path isn't swapped for another of the sam
 test("a # in any kind of code block isn't a tag", () => {
   expect(inlineTags("~~~\n#one\n~~~\n````\n```\n#two\n````\n> ```\n> #three\n> ```\n#four\n\n```\n#five")).toEqual(["four"]);
 });
+
+test("the trash can be listed while notes in it are restored or purged", async () => {
+  mkdirSync(file(".trash"));
+  for (let i = 0; i < 1000; i++) writeFileSync(file(`.trash/n${i}.md`), "x");
+  const items = await mid(vault.listTrash(), async () => {
+    await Bun.sleep(5);
+    for (let i = 0; i < 1000; i += 2) rmSync(file(`.trash/n${i}.md`));
+  });
+  expect(items.length).toBeGreaterThanOrEqual(500);
+});

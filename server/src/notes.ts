@@ -1508,8 +1508,9 @@ export class Vault {
           continue;
         }
         const abs = join(this.dir, TRASH, path);
-        const st = await stat(abs);
-        const content = pdf || st.size > MAX_NOTE_BYTES ? "" : await readFile(abs, "utf8");
+        const st = await stat(abs).catch(vanished);
+        const content = !st ? undefined : pdf || st.size > MAX_NOTE_BYTES ? "" : await readFile(abs, "utf8").catch(vanished);
+        if (!st || content === undefined) continue;
         const { title, body, private: secret } = pdf ? { title: basename(original, extname(original)), body: "", private: false } : parseNote(original, content);
         if (secret && limited()) continue;
         out.push({
