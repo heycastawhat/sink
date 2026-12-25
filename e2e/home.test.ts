@@ -261,3 +261,23 @@ s.it("deleting a folder takes what was just typed in its open note, and Undo bri
   expect(s.sink.files().filter((f) => f.startsWith("Bin/"))).toEqual(["Bin/Note.md"]);
   await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
 });
+
+s.it("Back and Forward while a new note is saving come back to that note", async () => {
+  const context = await s.browser.profile();
+  await context.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() === "POST") await Bun.sleep(500);
+    await route.continue();
+  });
+  const page = await s.browser.page(context);
+  await page.goto(`${s.sink.url}/#/notes/Forward`);
+  await page.locator("#take-body").waitFor();
+  await page.keyboard.press("n");
+  await page.locator(editor).waitFor();
+  await page.keyboard.type("# First words");
+  await page.goBack();
+  await page.goForward();
+  await eventually(async () => expect(await page.evaluate(() => location.hash)).toBe("#/n/Forward/First%20words.md"));
+  await page.locator(editor, { hasText: "First words" }).waitFor();
+  await page.keyboard.type(" and more");
+  await eventually(() => expect(s.sink.read("Forward/First words.md")).toBe("# First words and more"));
+});

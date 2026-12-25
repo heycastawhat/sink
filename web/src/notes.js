@@ -2120,7 +2120,12 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
   const route = location.hash;
   opening = closing = false;
   await closeEditor();
-  if (seq !== openSeq || location.hash !== route) return;
+  if (seq !== openSeq) return;
+  if (location.hash !== route) {
+    // Back and Forward while the draft was saving: it's a note now, and its address says which.
+    const path = /^#\/n\/([^?]+)/.exec(location.hash)?.[1];
+    return path && openNote(path.split('/').map(decodeURIComponent).join('/'));
+  }
   if (validDraftId(id)) {
     const draft = readNewDraft(id) ?? waiting(draftOwner).find((item) => item.id === id);
     if (draft) ({ folder, text } = draft);
