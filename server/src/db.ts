@@ -495,6 +495,10 @@ export const migrations: string[] = [
   CREATE TABLE oauth_used (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, client_id TEXT NOT NULL, used_at INTEGER NOT NULL);
   CREATE INDEX oauth_used_family ON oauth_used(family);
   `,
+  // Todos with only a scheduled date remind too, and times skipped by daylight saving moved; mtime 0 re-reads every note.
+  `
+  UPDATE notes SET mtime = 0;
+  `,
 ];
 
 export function openDb(path: string): Database {

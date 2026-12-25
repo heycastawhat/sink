@@ -11,8 +11,8 @@ import { VaultError, type Vault } from "./notes";
  *   - [ ] Pay rates 📅 2026-11-02 ⏫
  *   - [x] Book flights ✅ 2026-10-20
  *   - [ ] Call mum (@2026-10-30 18:00)        <- reminder time, the Obsidian Reminder plugin's syntax
- * A due date with no reminder time reminds at 9am that day. A scheduled date (⏳) stands in for a missing due date;
- * a start date (🛫) keeps the todo out of the way until then.
+ * A due date with no reminder time reminds at 9am that day. A scheduled date (⏳) stands in for a missing due date,
+ * reminder included; a start date (🛫) keeps the todo out of the way until then.
  */
 
 export const TODO_FILE = "Todo.md";
@@ -119,7 +119,7 @@ function parseTask(line: string, i: number, timeZone: string): Todo | null {
   const doneOn = dateField("✅", rest) ?? dateField("❌", rest);
   const priority = /[🔺⏫🔼🔽⏬]/u.exec(rest)?.[0];
   const remind = new RegExp(`\\(@(${DATE})(?:[ T](\\d{1,2}):(\\d{2}))?\\)`).exec(rest);
-  const remindRaw = remind ? (remind[2] ? `${remind[1]}T${remind[2].padStart(2, "0")}:${remind[3]}:00` : remind[1]!) : due;
+  const remindRaw = remind ? (remind[2] ? `${remind[1]}T${remind[2].padStart(2, "0")}:${remind[3]}:00` : remind[1]!) : (due ?? scheduled);
   const status = mark === " " || !/[xX-]/.test(mark) ? "open" : mark === "-" ? "cancelled" : "done";
   return {
     line: i,

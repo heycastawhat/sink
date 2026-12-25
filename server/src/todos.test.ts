@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "./db";
 import { Vault } from "./notes";
+import { localIso, localTime } from "./time";
 import { editTodo, nextDate, nextOccurrence, parseQuick, parseTodos, setDone, todoRoutes } from "./todos";
 
 test("code lines cannot start lists or comments, and comments cannot start fences", () => {
@@ -288,3 +289,32 @@ test("undoing a tick puts back the mark an in-progress todo had", () =>
     await post("/todos/toggle", { path: "B.md", line: 0, raw: "- [ ] Same", done: true });
     expect((await post("/todos/toggle", { path: "B.md", line: 0, raw: first.raw, done: false })).body.raw).toBe("- [ ] Same");
   }));
+
+test("a scheduled date reminds as a due date does, unless there's one of those", () => {
+  const at = (raw: string) => parseTodos(raw, "UTC")[0]!.remind_at;
+  expect(at("- [ ] Call ⏳ 2026-12-01")).toBe(Date.parse("2026-12-01T09:00:00Z"));
+  expect(at("- [ ] Call ⏳ 2026-12-01 📅 2026-12-05")).toBe(Date.parse("2026-12-05T09:00:00Z"));
+  expect(at("- [ ] Call ⏳ 2026-12-01 (@2026-11-30 18:00)")).toBe(Date.parse("2026-11-30T18:00:00Z"));
+  expect(at("- [ ] Call 🛫 2026-12-01")).toBeNull();
+});
+
+test("a time daylight saving skips is an hour later on the clock, everywhere", () => {
+  const at = (time: string, zone: string) => localIso(new Date(localTime(time, zone)!), zone);
+  expect(at("2026-03-08T02:30", "America/New_York")).toBe("2026-03-08T03:30:00-04:00");
+  expect(at("2026-03-08T02:00", "America/Los_Angeles")).toBe("2026-03-08T03:00:00-07:00");
+  expect(at("2026-09-27T02:30", "Pacific/Auckland")).toBe("2026-09-27T03:30:00+13:00");
+  expect(at("2026-03-29T01:30", "Europe/London")).toBe("2026-03-29T02:30:00+01:00");
+  // Every other half hour of the days around a change, either way, is the time it says.
+  for (const [zone, days, skipped] of [
+    ["America/New_York", ["2026-03-07", "2026-03-08", "2026-10-31", "2026-11-01"], /^2026-03-08T02/],
+    ["Pacific/Auckland", ["2026-09-26", "2026-09-27", "2026-04-04", "2026-04-05"], /^2026-09-27T02/],
+    ["Europe/London", ["2026-03-28", "2026-03-29", "2026-10-24", "2026-10-25"], /^2026-03-29T01/],
+  ] as const) {
+    for (const day of days) {
+      for (let half = 0; half < 48; half++) {
+        const time = `${day}T${String(half >> 1).padStart(2, "0")}:${half % 2 ? "30" : "00"}`;
+        if (!skipped.test(time)) expect(at(time, zone).slice(0, 16)).toBe(time);
+      }
+    }
+  }
+});
