@@ -184,6 +184,8 @@ export function readFrontmatter(yaml: string): {
   private?: boolean;
 } {
   const unquote = (s: string) => s.trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+  // Without a comment after it: `private: true # not for assistants` is private.
+  const word = (s: string) => unquote(s.replace(/\s#.*$/, "")).toLowerCase();
   const out: ReturnType<typeof readFrontmatter> = { tags: [], aliases: [] };
   const lines = yaml.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -1320,15 +1322,17 @@ export class Vault {
               this.db.query("UPDATE OR REPLACE push_sent SET key = ? WHERE key = ?").run((isNote ? to : to + old.slice(from.length)) + key.slice(old.length), key);
           }
         })();
-        // A note with no heading is titled by its file name, and nothing else would notice: the file itself didn't change.
-        if (isNote) {
-          const row = this.db.query<{ title: string }, [string]>("SELECT title FROM notes WHERE path = ?").get(to);
-          const was = basename(from).replace(/(\.excalidraw)?\.md$/i, "");
-          if (row && row.title === was) {
+        // A note with no heading is titled by its file name, and its todos are listed unless it's in Templates. Nothing
+        // else would notice: the file itself didn't change.
+        const named = isNote && this.title(to) === basename(from).replace(/(\.excalidraw)?\.md$/i, "");
+        const template = /^templates(\/|$)/i;
+        if (named || template.test(from) !== template.test(to)) {
+          for (const old of moved) {
             try {
-              const abs = await this.abs(to);
+              const path = to + old.slice(from.length);
+              const abs = await this.abs(path);
               const st = await stat(abs);
-              this.index(to, await readFile(abs, "utf8"), st.size, Math.floor(st.mtimeMs));
+              this.index(path, await readFile(abs, "utf8"), st.size, Math.floor(st.mtimeMs));
             } catch {}
           }
         }

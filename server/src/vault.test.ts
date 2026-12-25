@@ -310,3 +310,15 @@ test("a comment after a property doesn't turn it off", () => {
   const note = parseNote("a.md", "---\nprivate: true # not for assistants\npinned: \"yes\"  # top\ncolor: Red # urgent\npublish: false # not true\n---\nx");
   expect(note).toMatchObject({ private: true, pinned: true, color: "red", publish: false });
 });
+
+test("todos leave the list when their note moves into Templates, and come back with it", async () => {
+  const listed = () => db.query("SELECT path FROM todos ORDER BY path").values().flat();
+  await vault.create("", "Trip", "# Packing\n- [ ] passport");
+  await vault.create("Lists", "Shop", "- [ ] milk");
+  await vault.move("Trip.md", "Templates/Trip.md");
+  await vault.move("Lists", "Templates/Lists");
+  expect(listed()).toEqual([]);
+  await vault.move("Templates/Trip.md", "Trip.md");
+  await vault.move("Templates/Lists", "Lists");
+  expect(listed()).toEqual(["Lists/Shop.md", "Trip.md"]);
+});
