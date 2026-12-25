@@ -1,5 +1,6 @@
 // Todos and new notes the server hasn't got yet, kept per account in this browser until it does. Edits to notes that
-// exist aren't here: their unsaved drafts (notes.js) already hold them.
+// exist aren't here: their unsaved drafts (notes.js) already hold them. (One a second tab would write over goes here,
+// as a conflict copy.)
 
 const PREFIX = 'sink:outbox:';
 const keyOf = (owner, id) => PREFIX + JSON.stringify([owner, id]);

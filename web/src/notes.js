@@ -993,9 +993,9 @@ function wireGrid() {
     const b = body.value.replace(/\s+$/, '');
     if (!t && !b.trim()) return reset();
     reset();
-    // With no title, the first line is the title, as in the editor (unless it's a list or other markup).
     const id = newId();
     const { folder } = state;
+    // With no title, the first line is the title, as in the editor (unless it's a list or other markup).
     const content = t ? `# ${t}\n\n${b}${b ? '\n' : ''}` : /^[^\s#\-*+>|`!\[%=<~_\d]/u.test(b) ? `# ${b.replace(/\n+/, '\n\n')}\n` : `${b}\n`;
     try {
       await api.createNote({ folder, client_id: id, title: t || b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, '').slice(0, 60), content });
@@ -1262,6 +1262,7 @@ const screen = {
   live: null, // the live co-editing session (live.js), while the note is open on the server for it
   deletedGuid: null,
   retainedDraft: null, // the stash of a conflict copy that failed on opening, kept while live saves clear the rest
+  stashed: null, // the draft kept for this note, as this editor last wrote or restored it
   restoredLiveDraft: undefined, // after a restore, only clear drafts this session wrote
 };
 
@@ -1554,10 +1555,14 @@ function holdNote(path) {
   return held.ready;
 }
 
-/** Keeps unsaved text in the browser, so a crash or a dead NAS doesn't lose it. */
-function stashUnsaved() {
+/**
+ * Keeps unsaved text in the browser, so a crash or a dead NAS doesn't lose it. `closing`: no editor will hold it after
+ * this. There's one draft per note, so when tabs have different unsent edits, one that's closing or closed is kept as
+ * a conflict copy instead of being written over.
+ */
+function stashUnsaved(closing = false) {
   holdNote(screen.path);
-  if (!dirty()) return live() ? clearLiveDraft() : clearUnsaved(screen.path);
+  if (!dirty()) return live() ? clearLiveDraft() : clearSaved();
   let { hash: base } = screen;
   let text = screen.editor.getText();
   const revision = recentRevisions.get(screen.path);
@@ -1569,8 +1574,15 @@ function stashUnsaved() {
     text = frontmatterOf(revision.content) + bodyOf(text);
   }
   try {
-    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now() });
+    const raw = rawUnsaved(screen.path);
+    const other = raw === screen.stashed ? null : parseUnsaved(raw);
+    if (other && other.text !== text && other.text !== screen.saved && draftOwner != null && (closing || other.closed)) {
+      queue(draftOwner, newId(), { kind: 'note', folder: screen.folder, title: conflictTitle(screen.path), text: other.closed ? other.text : text });
+      if (!other.closed) return;
+    }
+    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now(), closed: closing || undefined });
     localStorage.setItem(draftKey(screen.path), draft);
+    screen.stashed = draft;
     if (live() && screen.restoredLiveDraft !== undefined) screen.restoredLiveDraft = draft;
   } catch {}
 }
@@ -1580,6 +1592,11 @@ function clearUnsaved(path, owner = draftOwner) {
     localStorage.removeItem(draftKey(path, owner));
     if (hadDraft && owner != null && owner === draftOwner && pendingMeta(owner).has(path)) retryPendingMeta();
   } catch {}
+}
+/** The open note is saved, so its draft can go, unless it's what a tab closed since had still to send. */
+function clearSaved() {
+  const raw = rawUnsaved(screen.path);
+  if (raw === screen.stashed || !parseUnsaved(raw)?.closed) clearUnsaved(screen.path);
 }
 function moveUnsaved(from, to) {
   const raw = rawUnsaved(from);
@@ -1622,7 +1639,7 @@ function clearLiveDraft() {
     if (screen.restoredLiveDraft && rawUnsaved(screen.path) === screen.restoredLiveDraft) clearUnsaved(screen.path);
     return;
   }
-  if (!screen.retainedDraft || rawUnsaved(screen.path) !== screen.retainedDraft) clearUnsaved(screen.path);
+  if (!screen.retainedDraft || rawUnsaved(screen.path) !== screen.retainedDraft) clearSaved();
 }
 
 /** Notes with unsaved edits in this browser, except the one open here (its editor is seeing to them). */
@@ -1688,7 +1705,7 @@ async function sendTodo(owner, item) {
 async function sendNewNote(owner, item) {
   // Open here, or about to be: the editor saves it.
   if ((screen.editor && !screen.path && screen.draftId === item.id) || location.hash.includes(item.id)) return false;
-  const made = await api.createNote({ folder: item.folder, title: draftTitle(item.text), content: item.text, client_id: item.id });
+  const made = await api.createNote({ folder: item.folder, title: item.title ?? draftTitle(item.text), content: item.text, client_id: item.id });
   // An earlier try had got through: `content` is what it saved.
   if (made.content != null && normalizeLineEndings(made.content) !== item.text) await api.saveNote(made.path, item.text, made.hash);
   unqueue(owner, item.id, item);
@@ -1862,7 +1879,7 @@ export async function openNote(path, { line } = {}) {
     if (draft && !rawUnsaved(note.path)) note = await read();
     if (seq !== openSeq) return;
     const content = normalizeLineEndings(note.content);
-    Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false });
+    Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, stashed: null });
     adoptLegacyDraft({ path: note.path, hash: note.hash, content });
     const liveDraft = recentRevisions.get(note.path)?.liveDraft;
     rememberRevision(note.mtime);
@@ -1886,6 +1903,7 @@ export async function openNote(path, { line } = {}) {
         if (!offline || matchingBase) clearUnsaved(note.path);
       } else if (matchingBase) {
         text = draftText;
+        screen.stashed = rawUnsaved(note.path);
         toast('Restored unsaved changes');
       } else if (!offline) {
         // The note changed elsewhere since: keep them as a sibling note, like a conflict.
@@ -2134,7 +2152,7 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
   } else id = newId();
   // Clean shared text out of the address once it's in the draft.
   history.replaceState(history.state, '', draftHash(folder, id));
-  Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true });
+  Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true, stashed: null });
   const show = () => {
     showScreen();
     mountEditor(text);
@@ -2282,7 +2300,7 @@ function afterSave() {
     setStatus('Editing…');
     screen.timer = setTimeout(save, SAVE_DELAY);
   } else {
-    clearUnsaved(screen.path);
+    clearSaved();
     setStatus('Saved');
   }
 }
@@ -2462,10 +2480,10 @@ async function closeEditor() {
   // Another open or close finished it while the save was out.
   if (!screen.editor) return;
   if (dirty() && screen.path) {
-    stashUnsaved();
+    stashUnsaved(true);
     const revision = recentRevisions.get(screen.path);
     const snapshot = live()?.snapshot();
-    if (revision && snapshot) {
+    if (revision && snapshot && rawUnsaved(screen.path) === screen.stashed) {
       revision.liveDraft = { stash: rawUnsaved(screen.path), snapshot, base: { hash: screen.hash, content: screen.saved } };
     }
   }
@@ -2904,9 +2922,9 @@ function wireScreen() {
     if (!dirty() || !screen.path) return;
     if (live()) {
       if (screen.live.connected) return screen.live.sendNow();
-      return stashUnsaved();
+      return stashUnsaved(true);
     }
-    stashUnsaved();
+    stashUnsaved(true);
     if (screen.deletedGuid) return;
     api.saveNote(screen.path, screen.editor.getText(), screen.hash, { keepalive: true }).catch(() => {});
   });
