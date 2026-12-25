@@ -1,19 +1,19 @@
 import { expect } from "bun:test";
 import type { Page } from "playwright-core";
-import { suite } from "./harness";
+import { eventually, suite } from "./harness";
 
 const s = suite();
 
 /** The Android app's editor page, with its bridge stubbed out. */
-async function phone(text: string) {
+async function phone(text: string, load: Record<string, unknown> = {}) {
   const page = await s.browser.page(await s.browser.profile());
   await page.addInitScript(() => {
     (window as any).SinkBridge = new Proxy({}, { get: () => () => {} });
   });
   await page.goto(`${s.sink.url}/editor.html`);
   await page.waitForFunction(() => !!(window as any).sink?.load);
-  await page.evaluate((text) => (window as any).sink.load({ text, path: "A.md", links: [], plugins: [] }), text);
-  await page.locator(".cm-content").waitFor();
+  await page.evaluate((opts) => (window as any).sink.load(opts), { text, path: "A.md", links: [], plugins: [], ...load });
+  await page.locator(load.board ? ".excalidraw canvas.interactive" : ".cm-content").waitFor();
   return page;
 }
 const text = (page: Page) => page.evaluate(() => (window as any).sink.getText() as string);
@@ -58,4 +58,68 @@ s.it("dropping two images keeps their order", async () => {
   const t = await text(page);
   expect(t).toContain("b.png");
   expect(t.indexOf("a.png")).toBeLessThan(t.indexOf("b.png"));
+});
+
+const TABLE = "| a | b |\n| --- | --- |\n| c | d |";
+const shown = (page: Page) => page.locator(".cm-content").evaluate((el) => (el as HTMLElement).innerText);
+/** The caret at the end of the text, or on a line of it. */
+async function caret(page: Page, line?: string) {
+  if (line === undefined) await page.evaluate(() => (window as any).sink.focus());
+  else {
+    await page.locator(".cm-line", { hasText: line }).click();
+    await page.keyboard.press("End");
+  }
+}
+
+s.it("typing under a table at the end of a note is kept, in a paragraph of its own", async () => {
+  for (const end of ["", "\n"]) {
+    const page = await phone(TABLE + end);
+    await caret(page);
+    await page.keyboard.type("hello");
+    expect(await text(page)).toBe(`${TABLE}\n\nhello`);
+  }
+});
+
+s.it("leaving a table with Enter and typing on doesn't break the text up", async () => {
+  const page = await phone("# T\n\n");
+  await caret(page);
+  await page.keyboard.type("| a | b |");
+  await page.keyboard.press("Enter");
+  await page.locator(".cm-table-source").first().waitFor();
+  await page.keyboard.type("x");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("hello");
+  expect(await text(page)).toBe("# T\n\n| a   | b   |\n| --- | --- |\n| x   |     |\n\nhello");
+});
+
+s.it("an image added from a table cell, or right under a table, leaves the table whole", async () => {
+  const page = await phone(`${TABLE}\n\nend`);
+  await page.locator(".cm-table td", { hasText: "c" }).click();
+  await page.locator(".cm-table textarea").waitFor();
+  await page.evaluate(() => (window as any).sink.insert("![[x.png]]"));
+  expect(await text(page)).toBe("| a | b |\n| --- | --- |\n|![[x.png]] c | d |\n\nend");
+
+  const under = await phone(`${TABLE}\n`);
+  await caret(under);
+  await under.evaluate(() => (window as any).sink.insert("![[x.png]]"));
+  expect(await text(under)).toBe(`${TABLE}\n\n![[x.png]]\n`);
+});
+
+s.it("a dropped image still lands when the note is edited while it uploads", async () => {
+  const page = await phone("One line\n\nTwo lines here");
+  await page.evaluate(() => {
+    const line = [...document.querySelectorAll(".cm-line")].at(-1)!;
+    const r = line.getBoundingClientRect();
+    const d = new DataTransfer();
+    d.items.add(new File(["x"], "a.png", { type: "image/png" }));
+    line.dispatchEvent(new DragEvent("drop", { dataTransfer: d, bubbles: true, cancelable: true, clientX: r.right - 5, clientY: r.top + 5 }));
+  });
+  await page.waitForTimeout(200);
+  await caret(page, "One line");
+  await page.keyboard.press("Shift+Home");
+  await page.keyboard.press("Backspace");
+  await page.evaluate(() => (window as any).sink.uploaded(1, "![[a.png]]"));
+  await page.waitForTimeout(200);
+  expect(await text(page)).toBe("\n\nTwo lines here\n![[a.png]]\n");
 });

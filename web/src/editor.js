@@ -23,7 +23,7 @@ import { buzz } from './haptics.js';
 import { pasteHtmlImage } from './paste-image.js';
 import { inlineHtml, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
-import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter } from './table-edit.js';
+import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode } from './table-edit.js';
 
 const highlight = HighlightStyle.define([
   { tag: t.heading1, class: 'cm-h1' },
@@ -369,7 +369,10 @@ function tablesDeco(state) {
       const to = state.doc.lineAt(node.to).to;
       const active = sel.some((r) => r.head >= from && r.head <= to) && state.field(activeCell);
       if (active || !sel.some((r) => r.to >= from && r.from < to)) {
-        ranges.push(Decoration.replace({ widget: new TableWidget(state.sliceDoc(from, to), active), block: true }).range(from, to));
+        // At the very end of the note an empty line stays under it: without one the caret has nowhere to be, and what's
+        // typed is lost.
+        const inclusiveEnd = state.readOnly || to < state.doc.length;
+        ranges.push(Decoration.replace({ widget: new TableWidget(state.sliceDoc(from, to), active), block: true, inclusiveEnd }).range(from, to));
       } else {
         // Being edited: monospace, so the columns table-edit.js pads line up.
         for (let n = state.doc.lineAt(from).number; n <= state.doc.lineAt(to).number; n++) ranges.push(tableLine.range(state.doc.line(n).from));
@@ -1083,22 +1086,30 @@ export function createEditor(opts) {
   const insertEmbed = (view, text, pos) => {
     const at = pos ?? view.state.selection.main.head;
     const line = view.state.doc.lineAt(at);
-    const insert = (line.length && at === line.to ? '\n' : '') + text + '\n';
+    const table = tableNode(view.state, at);
+    // A line break would cut a table's row in two, a line right under a table is another row of it, and one right
+    // above it stops it being a table.
+    const inRow = table && at > table.from && at < table.to;
+    const under = table || (line.from > 0 && !line.length && tableNode(view.state, line.from - 1));
+    const insert = inRow ? text : (line.length && at === line.to ? '\n' : '') + (under && at >= under.to ? '\n' : '') + text + (table && at <= table.from ? '\n\n' : '\n');
     view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length } });
-    return at + insert.length;
   };
 
+  // Where dropped files go, kept in step with edits made while they upload (and each one goes after the last).
+  const drops = new Set();
   const insertFiles = async (view, files, pos) => {
     if (!opts.uploadFile || !files.length) return false;
+    const drop = { pos };
+    if (pos != null) drops.add(drop);
     for (const file of files) {
       try {
-        const end = insertEmbed(view, await opts.uploadFile(file), pos);
-        // The next one goes after it, not before.
-        if (pos != null) pos = end;
+        const text = await opts.uploadFile(file);
+        insertEmbed(view, text, drop.pos);
       } catch (err) {
         opts.onError?.(err);
       }
     }
+    drops.delete(drop);
     return true;
   };
 
@@ -1153,7 +1164,9 @@ export function createEditor(opts) {
         // writingsuggestions: no macOS/Chrome predicted words greyed in after the cursor (they look like note text).
         EditorView.contentAttributes.of({ spellcheck: 'true', autocapitalize: 'sentences', writingsuggestions: 'false', 'aria-label': 'Note text' }),
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) opts.onChange?.(u.state.doc.toString());
+          if (!u.docChanged) return;
+          for (const drop of drops) drop.pos = u.changes.mapPos(drop.pos, 1);
+          opts.onChange?.(u.state.doc.toString());
         }),
         EditorView.domEventHandlers({
           mousedown(e, view) {
@@ -1287,6 +1300,8 @@ export function createEditor(opts) {
     },
     /** Lights up these words instead (the search changed; none clears them). */
     setHighlight: (words) => view.dispatch({ effects: setHits.of(words) }),
+    /** Puts an embed on a line of its own at the cursor (or into the table cell the cursor is in). */
+    insertEmbed: (text) => insertEmbed(view, text),
     /** Uploads files and puts their embeds at the cursor, as a paste or drop does. */
     insertFiles: (files) => insertFiles(view, files),
     destroy: () => view.destroy(),

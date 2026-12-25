@@ -2,7 +2,7 @@
 // a toolbar over the table adds, removes and aligns rows and columns, and Enter after a `| header |` line or a paste
 // of spreadsheet cells starts a table.
 import { redo, undo } from '@codemirror/commands';
-import { EditorSelection, StateEffect, StateField } from '@codemirror/state';
+import { EditorSelection, EditorState, StateEffect, StateField } from '@codemirror/state';
 import { EditorView, showTooltip } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
 import { cellSpans, normalizeLineEndings, tableCells } from './util.js';
@@ -10,7 +10,7 @@ import { cellSpans, normalizeLineEndings, tableCells } from './util.js';
 const cellsOf = (text) => cellSpans(text).map(([a, b]) => text.slice(a, b).trim());
 
 /** The Table node around `pos`, excluding quotes and list markers just like the preview widget. */
-function tableNode(state, pos) {
+export function tableNode(state, pos) {
   for (const side of [-1, 1]) {
     let table = null;
     for (let n = syntaxTree(state).resolveInner(pos, side); n; n = n.parent) {
@@ -375,4 +375,17 @@ const toolbar = StateField.define({
   provide: (f) => showTooltip.from(f),
 });
 
-export const tableEditing = [activeCell, toolbar, tablePaste];
+// Markdown reads a line right under a table as another row, so the first letter typed there would jump into the table
+// and take the caret with it. It gets a blank line first.
+const typeUnder = EditorState.transactionFilter.of((tr) => {
+  const { startState: state } = tr;
+  const { head, empty } = state.selection.main;
+  if (!empty || !tr.isUserEvent('input.type') || state.field(activeCell)) return tr;
+  const line = state.doc.lineAt(head);
+  if (head !== line.to) return tr;
+  const table = tableNode(state, line.length ? head : Math.max(0, line.from - 1));
+  if (table?.to !== (line.length ? head : line.from - 1) || tr.changes.mapPos(head, -1) !== head || tr.newDoc.sliceString(head, head + 1) === '\n') return tr;
+  return [tr, { changes: { from: head, insert: line.length ? '\n\n' : '\n' }, sequential: true }];
+});
+
+export const tableEditing = [activeCell, toolbar, tablePaste, typeUnder];
