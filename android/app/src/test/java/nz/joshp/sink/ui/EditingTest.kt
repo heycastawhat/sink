@@ -145,6 +145,16 @@ class EditingTest {
     }
 
     @Test
+    fun aSaveAfterTheEditWasKeptSendsThatSameEdit() {
+        val editor = offlineEditor("Typed").apply { queued = null }
+        val kept = editor.pendingEdit()!!.copy(at = 7)
+        editor.kept = kept
+        assertEquals(kept, editor.pendingEdit())
+        editor.current = "Typed more"
+        assertEquals("Typed more", editor.pendingEdit()!!.text)
+    }
+
+    @Test
     fun aDeadPageLeavesOnlyWhatItsLiveSocketDidNotTake() {
         val editor = offlineEditor("Typed offline").apply { queued = null; liveMode = true }
         val offline = LiveState(connected = false, bound = true, pending = true)

@@ -1,5 +1,9 @@
 package nz.joshp.sink.ui
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import nz.joshp.sink.data.Note
 import nz.joshp.sink.data.PendingEdit
 import org.junit.Assert.assertEquals
@@ -186,5 +190,18 @@ class EditorLoadTest {
         assertEquals("h3", ed.hash)
         assertEquals(original + "Saved newer edit\n", ed.saved)
         assertEquals(original + "Saved newer edit\n", ed.current)
+    }
+
+    @Test fun `a rebuilt screen waits for the closing one to keep its text`() = runBlocking {
+        Leaving.settle("draft:1")
+        Leaving.begin("draft:1")
+        Leaving.begin("draft:1")
+        val rebuilt = async(start = CoroutineStart.UNDISPATCHED) { Leaving.settle("draft:1") }
+        Leaving.settle("Other.md")
+        Leaving.end("draft:1")
+        yield()
+        assertFalse(rebuilt.isCompleted)
+        Leaving.end("draft:1")
+        rebuilt.await()
     }
 }

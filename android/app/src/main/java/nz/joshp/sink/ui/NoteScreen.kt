@@ -490,7 +490,7 @@ fun NoteScreen(
                 status = "Signed out, will save"
                 return
             }
-            when (val result = NoteSaver.save(saveContext, api, edit, queued = ed.queued)) {
+            when (val result = NoteSaver.save(saveContext, api, edit, queued = ed.queued, kept = edit == ed.kept)) {
                 is SaveResult.Saved -> {
                     if (ed.path == null) {
                         ed.path = result.meta.path
@@ -514,6 +514,7 @@ fun NoteScreen(
                     status = "Offline, will save"
                 }
                 is SaveResult.Failed -> {
+                    ed.queued = edit
                     status = "Can't save"
                     if (!ed.closed) scope.launch { snackbar.showSnackbar(result.message) }
                 }
@@ -538,6 +539,11 @@ fun NoteScreen(
     /** Saves the latest text outside this screen's scope, so it finishes even if the screen goes. */
     fun saveInBackground() {
         saveJob?.cancel()
+        // On the phone first: the app can be killed, or this screen rebuilt, long before a bad network answers.
+        if (!ed.liveMode) ed.pendingEdit()?.let {
+            store.putPending(it)
+            ed.kept = it
+        }
         if (ed.dirty || ed.queued != null) {
             val app = context.applicationContext
             NoteSaver.scope.launch(Dispatchers.Main.immediate) {
@@ -705,7 +711,10 @@ fun NoteScreen(
         if (w == null || !ed.loaded) return then()
         w.evaluateJavascript("document.activeElement && document.activeElement.blur()", null)
         ed.flushing++
+        val key = ed.key
+        Leaving.begin(key)
         val done = {
+            Leaving.end(key)
             if (--ed.flushing == 0 && ed.closed) destroyPage(w)
             then()
         }
@@ -798,6 +807,7 @@ fun NoteScreen(
 
     // Load: the phone's copy first (works offline), then the server's.
     LaunchedEffect(path) {
+        Leaving.settle(shownPath ?: draftKey)
         if (path == null) {
             // Rebuilt (a rotation, or back from another note) after this draft was saved or queued: starting blank again
             // under the same key would write over it.
@@ -1227,6 +1237,7 @@ fun NoteScreen(
                         store.forget(p)
                         store.clearPending(p)
                         ed.saved = ed.current
+                        ed.queued = null
                         vm.trashed(p, trashedTo)
                         leave()
                     }

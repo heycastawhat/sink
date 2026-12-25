@@ -619,12 +619,13 @@ class NoteStore internal constructor(private val filesDir: File) {
     fun allPending(): List<PendingEdit> =
         pendingDir.listFiles().orEmpty().mapNotNull { f -> runCatching { json.decodeFromString<PendingEdit>(f.readText()) }.getOrNull() }
 
-    /** Number of edits waiting for a network connection or conflict resolution. */
-    fun pendingCount(): Int = pendingDir.listFiles().orEmpty().count { it.isFile && !it.name.endsWith(".tmp") }
+    /** Number of edits waiting for a network connection or conflict resolution; one only just kept is still being sent. */
+    fun pendingCount(now: Long = System.currentTimeMillis()): Int =
+        pendingDir.listFiles().orEmpty().count { it.isFile && !it.name.endsWith(".tmp") && now - it.lastModified() >= 3_000 }
 
     private val createdDir = File(dir, "created").apply { mkdirs() }
 
-    /** A new note's draft [key] became [path] (saved by the sync worker), so its screen can carry on in that file. */
+    /** A new note's draft [key] became [path], so its screen can carry on in that file, even rebuilt after it was closed. */
     fun rememberCreated(key: String, path: String) = atomic(File(createdDir, id(key)), path)
 
     /** Where the draft [key] was saved, once; null if it hasn't been. */
@@ -636,6 +637,12 @@ class NoteStore internal constructor(private val filesDir: File) {
     fun putPending(p: PendingEdit) = atomic(File(pendingDir, id(p.key)), json.encodeToString(PendingEdit.serializer(), p))
     fun clearPending(key: String) {
         File(pendingDir, id(key)).delete()
+    }
+
+    /** [edit] is on the server. Text kept since by the same note stays; a new note's goes, as its next save has a path. */
+    internal fun clearSaved(edit: PendingEdit) {
+        val now = pending(edit.key)
+        if (edit.path == null || now == null || now.at <= edit.at || now.text == edit.text) clearPending(edit.key)
     }
 
     private fun atomic(file: File, text: String) {
@@ -720,30 +727,34 @@ object NoteSaver {
         return first.replace(Regex("""^[-*+]\s+(\[.]\s+)?|^#+\s+"""), "").take(60)
     }
 
-    internal suspend fun save(context: Context, api: Api, edit: PendingEdit, queued: PendingEdit?): SaveResult =
-        save(edit, queued) { saveLocked(context, api, edit, requeue = true) }
+    /** [kept]: the edit is in the store already, where a rebuilt screen may have found it, so that one hears how it went. */
+    internal suspend fun save(context: Context, api: Api, edit: PendingEdit, queued: PendingEdit?, kept: Boolean): SaveResult =
+        save(edit, queued, kept) { saveLocked(NoteStore(context), api, edit) { NoteSync.enqueue(context) } }
 
-    internal suspend fun save(edit: PendingEdit, queued: PendingEdit?, write: suspend () -> SaveResult): SaveResult = lock.withLock {
+    internal suspend fun save(edit: PendingEdit, queued: PendingEdit?, kept: Boolean = false, write: suspend () -> SaveResult): SaveResult = lock.withLock {
         outcomes[edit.key]?.beforeWrite(edit, queued)?.let { return@withLock it }
         write().also { result ->
-            if (edit == queued && result is SaveResult.Conflict) {
-                val resolved = QueuedSave.Conflict(edit, result.theirs, result.copy)
+            val resolved = outcome(edit, result)
+            if ((kept || edit == queued) && resolved != null) {
                 outcomes[edit.key] = resolved
                 scope.launch { _completed.emit(resolved) }
             }
         }
     }
 
+    private fun outcome(edit: PendingEdit, result: SaveResult): QueuedSave? = when (result) {
+        is SaveResult.Saved -> QueuedSave.Saved(edit, result.meta.path, result.meta.hash)
+        is SaveResult.Conflict -> QueuedSave.Conflict(edit, result.theirs, result.copy)
+        else -> null
+    }
+
     internal suspend fun sync(context: Context, api: Api, edit: PendingEdit): SaveResult? {
         var outcome: QueuedSave? = null
         val result = lock.withLock {
-            if (NoteStore(context).pending(edit.key) != edit) return@withLock null
-            saveLocked(context, api, edit, requeue = false).also { result ->
-                val completed = when (result) {
-                    is SaveResult.Saved -> QueuedSave.Saved(edit, result.meta.path, result.meta.hash)
-                    is SaveResult.Conflict -> QueuedSave.Conflict(edit, result.theirs, result.copy)
-                    else -> null
-                }
+            val store = NoteStore(context)
+            if (store.pending(edit.key) != edit) return@withLock null
+            saveLocked(store, api, edit, requeue = null).also { result ->
+                val completed = outcome(edit, result)
                 if (completed != null) {
                     outcomes[edit.key] = completed
                     outcome = completed
@@ -795,10 +806,16 @@ object NoteSaver {
         }
     }
 
-    private suspend fun saveLocked(context: Context, api: Api, edit: PendingEdit, requeue: Boolean): SaveResult {
-        val store = NoteStore(context)
+    internal suspend fun saveLocked(store: NoteStore, api: Api, edit: PendingEdit, requeue: (() -> Unit)?): SaveResult {
+        // Whatever stopped it, the text stays on the phone: the screen it was typed in may already be gone.
+        fun keep() {
+            if ((store.pending(edit.key)?.at ?: 0) <= edit.at) store.putPending(edit)
+            requeue?.invoke()
+        }
+        fun offline() = SaveResult.Offline.also { keep() }
+        fun failed(e: ApiException) = SaveResult.Failed(e.message ?: "Couldn't save").also { keep() }
         return try {
-            if (edit.conflictCopy && edit.path != null) return resolveConflict(context, api, edit, null)
+            if (edit.conflictCopy && edit.path != null) return resolveConflict(store, api, edit, null)
             val meta = if (edit.path == null) {
                 if (edit.text.isBlank()) return SaveResult.Saved(NoteMeta("", ""))
                 val made = api.createNote(edit.folder, titleFor(edit.text), edit.text, edit.key)
@@ -808,37 +825,31 @@ object NoteSaver {
                 api.saveNote(edit.path, edit.text, edit.baseHash, live = edit.live)
             }
             store.saveNote(Note(meta.path, meta.title, meta.hash, edit.text, meta.mtime, meta.pinned, meta.color))
-            store.clearPending(edit.key)
-            // A queued new note the worker just created: tell its screen (if still open) which file it is now.
-            if (edit.path == null && !requeue) store.rememberCreated(edit.key, meta.path)
+            store.clearSaved(edit)
+            // Tell the new note's screen which file it is now: one still open behind the worker, or one Android closed before
+            // it heard and rebuilds later. Starting blank, that one's next save would go over this file.
+            if (edit.path == null) store.rememberCreated(edit.key, meta.path)
             SaveResult.Saved(meta)
         } catch (e: ApiException) {
             when {
                 // Saving our copy beside theirs needs the network too; if that fails, keep the edit queued (the
                 // retry meets the same conflict and tries again) rather than lose it.
                 e.code == 409 && edit.path != null -> try {
-                    resolveConflict(context, api, edit, e.body)
+                    resolveConflict(store, api, edit, e.body)
                 } catch (e2: ApiException) {
-                    if (e2.code == 401 || e2.code >= 500) offline(context, edit, requeue) else SaveResult.Failed(e2.message ?: "Couldn't save")
+                    if (e2.code == 401 || e2.code >= 500) offline() else failed(e2)
                 } catch (_: IOException) {
-                    offline(context, edit, requeue)
+                    offline()
                 }
-                e.code == 401 || e.code >= 500 -> offline(context, edit, requeue)
-                else -> SaveResult.Failed(e.message ?: "Couldn't save")
+                e.code == 401 || e.code >= 500 -> offline()
+                else -> failed(e)
             }
         } catch (_: IOException) {
-            offline(context, edit, requeue)
+            offline()
         }
     }
 
-    private fun offline(context: Context, edit: PendingEdit, requeue: Boolean): SaveResult {
-        NoteStore(context).putPending(edit)
-        if (requeue) NoteSync.enqueue(context)
-        return SaveResult.Offline
-    }
-
-    private suspend fun resolveConflict(context: Context, api: Api, edit: PendingEdit, body: String?): SaveResult {
-        val store = NoteStore(context)
+    private suspend fun resolveConflict(store: NoteStore, api: Api, edit: PendingEdit, body: String?): SaveResult {
         val theirs = body?.let { runCatching { json.decodeFromString<Conflict>(it).current }.getOrNull() }
         if (theirs != null && theirs.content == edit.text) {
             store.saveNote(theirs)

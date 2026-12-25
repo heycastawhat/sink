@@ -1,7 +1,26 @@
 package nz.joshp.sink.ui
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 import nz.joshp.sink.data.Note
 import nz.joshp.sink.data.PendingEdit
+
+/**
+ * Notes whose closing screen is still reading its page, by [Editing.key]. A rotation builds the new screen before the
+ * old one has the text, so the new one waits here for it to be kept rather than start without it.
+ */
+internal object Leaving {
+    private val keys = MutableStateFlow(emptyList<String>())
+    fun begin(key: String) = keys.update { it + key }
+    fun end(key: String) = keys.update { it - key }
+
+    /** Not forever: a dead page never answers. Longer than a live flush takes to give up. */
+    suspend fun settle(key: String) {
+        withTimeoutOrNull(4_000) { keys.first { key !in it } }
+    }
+}
 
 internal fun editorLoadText(pageReady: Boolean, loadedNote: String?, current: String): String? =
     if (pageReady && loadedNote != null) current else null

@@ -18,6 +18,8 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
     /** Latest text from the editor. */
     var current: String = ""
     var queued: PendingEdit? = null
+    /** The edit last put in the store before sending it. */
+    var kept: PendingEdit? = null
     var loaded = false
     private var followsConflictCopy = false
     /** The page is editing live (web/src/live.js) and syncs every edit itself: nothing here saves it. */
@@ -43,7 +45,7 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
         val live = retiredLive?.takeIf { it.first == path && it.second == hash }?.third
             ?: queued?.takeIf { it.path == path && it.baseHash == hash }?.live
         val edit = PendingEdit(key, path, folder, hash, current, conflictCopy = deletedLiveNote, live = live)
-        return queued?.takeIf {
+        return listOfNotNull(queued, kept).firstOrNull {
             it == edit.copy(folder = if (path == null) folder else it.folder, at = it.at)
         } ?: edit.copy(at = System.currentTimeMillis())
     }
