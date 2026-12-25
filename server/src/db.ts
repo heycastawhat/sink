@@ -465,6 +465,12 @@ export const migrations: string[] = [
   `
   UPDATE notes SET mtime = 0;
   `,
+  // Link targets and file names are kept with accents composed now. Only what holds a separate accent is re-read:
+  // reading every picture's text again would take hours.
+  `
+  UPDATE notes SET mtime = 0 WHERE path IN (SELECT src FROM links WHERE target GLOB '*[\u0300-\u036f\u1100-\u11ff\u3099\u309a]*');
+  DELETE FROM attachment_text WHERE lpath GLOB '*[\u0300-\u036f\u1100-\u11ff\u3099\u309a]*';
+  `,
 ];
 
 export function openDb(path: string): Database {

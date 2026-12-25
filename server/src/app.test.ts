@@ -2171,7 +2171,7 @@ describe("todos", () => {
     const path = join(mkdtempSync(join(tmpdir(), "sink-migrate-")), "sink.db");
     const old = new Database(path, { create: true, strict: true });
     // The database as it was before this migration, with a note already indexed.
-    const last = migrations.findLastIndex((m) => /UPDATE notes SET mtime = 0/.test(m));
+    const last = migrations.findLastIndex((m) => /UPDATE notes SET mtime = 0;/.test(m));
     for (const m of migrations.slice(0, last)) old.exec(m);
     old.exec(`PRAGMA user_version = ${last}`);
     old.exec("INSERT INTO notes (path, title, tags, body, hash, size, mtime, indexed_at) VALUES ('Plan.md', 'Plan', '[]', '', 'h', 1, 12345, 1)");

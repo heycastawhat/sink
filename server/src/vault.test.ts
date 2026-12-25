@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDb } from "./db";
+import { migrations, openDb } from "./db";
 import { setFrontmatterKey, toFtsQuery, Vault } from "./notes";
 
 const day = 86_400_000;
@@ -258,3 +258,50 @@ test("a save under way while its folder moves or goes to the trash leaves no sec
     }
   }
 }, 30_000);
+
+test("accents split by macOS and composed ones are the same letters to links, embeds and search", async () => {
+  const nfd = (s: string) => s.normalize("NFD");
+  mkdirSync(file("attachments"));
+  writeFileSync(file(`${nfd("Résumé")}.md`), "hi");
+  writeFileSync(file(`attachments/${nfd("Reçu")}.png`), "x");
+  await vault.create("", "a", "my résumé: [[Résumé]], [it](R%C3%A9sum%C3%A9.md), ![[Reçu.png]]");
+  vault.extractor = async () => "taxi fare";
+  await vault.scan();
+  await vault.indexAttachments();
+  expect(vault.backlinks(`${nfd("Résumé")}.md`).map((b) => b.path)).toEqual(["a.md"]);
+  expect(vault.resolveFile("Reçu.png")).toBe(`attachments/${nfd("Reçu")}.png`);
+  expect(found("taxi")).toEqual(["a.md"]);
+  expect(found(nfd("résumé"))).toContain("a.md");
+  await vault.move(`${nfd("Résumé")}.md`, "CV.md");
+  expect(text("a.md")).toBe("my résumé: [[CV]], [it](CV.md), ![[Reçu.png]]");
+});
+
+test("upgrading re-reads only the notes and files whose accents were stored split", () => {
+  const path = join(dir, "old.db");
+  const old = openDb(path);
+  const nfd = "é".normalize("NFD");
+  for (const [note, target] of [["a.md", nfd], ["b.md", "é"]] as const) {
+    old.query("INSERT INTO notes (path, title, body, hash, size, mtime, indexed_at) VALUES (?, 'x', 'x', 'x', 1, 5, 5)").run(note);
+    old.query("INSERT INTO links VALUES (?, ?, 'x')").run(note, target);
+    old.query("INSERT INTO attachment_text (path, name, lpath, size, mtime, text) VALUES (?, ?, ?, 1, 1, 'x')").run(target, target, target);
+  }
+  old.exec(`PRAGMA user_version = ${migrations.findIndex((m) => m.includes("links WHERE target GLOB"))}`);
+  old.close();
+  const upgraded = openDb(path);
+  expect(upgraded.query("SELECT path, mtime FROM notes ORDER BY path").values()).toEqual([["a.md", 0], ["b.md", 5]]);
+  expect(upgraded.query("SELECT path FROM attachment_text").values()).toEqual([["é"]]);
+});
+
+test("markdown links by a relative path follow a rename, and stay when they still fit", async () => {
+  await vault.create("Work/Notes", "todo", "x");
+  await vault.create("Work", "index", "[t](Notes/todo.md#Top)");
+  await vault.move("Work", "Job");
+  expect(text("Job/index.md")).toBe("[t](Notes/todo.md#Top)");
+  await vault.move("Job/Notes/todo.md", "Job/Notes/done.md");
+  expect(text("Job/index.md")).toBe("[t](Job/Notes/done.md#Top)");
+  // Another note answers to the same path: not ours to change.
+  await vault.create("Home/Notes", "done", "y");
+  await vault.create("Home", "index", "[t](Notes/done.md)");
+  await vault.move("Job/Notes/done.md", "Job/Notes/old.md");
+  expect(text("Home/index.md")).toBe("[t](Notes/done.md)");
+});

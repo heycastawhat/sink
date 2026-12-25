@@ -128,7 +128,8 @@ export function fileNameFor(title: string): string {
 
 /** Turns free text into a safe FTS5 query: every word becomes a quoted prefix term. */
 export function toFtsQuery(q: string): string | null {
-  const words = q.match(/[\p{L}\p{N}]+/gu);
+  // Accents typed or pasted as marks of their own (macOS file names) would cut a word in two.
+  const words = q.normalize().match(/[\p{L}\p{N}]+/gu);
   if (!words?.length) return null;
   return words.map((w) => `"${w}"*`).join(" ");
 }
@@ -278,13 +279,13 @@ type Row = { path: string; title: string; tags: string; mtime: number; size: num
 /**
  * Every link to another note in a file, frontmatter included: `[[target]]` (with `#heading`, `|alias`, or `!` embed;
  * in a table the alias is `\|alias`) and `[text](target.md)`. Targets come back as the backlinks lookup wants them:
- * lower case, no `.md` or `#heading`, no leading `./`, `../` or `/`. One entry per target per line, with the line
- * trimmed for display.
+ * lower case and NFC, no `.md` or `#heading`, no leading `./`, `../` or `/`. One entry per target per line, with the
+ * line trimmed for display.
  */
 export function parseLinks(content: string): { target: string; line: string }[] {
   const out: { target: string; line: string }[] = [];
   const norm = (ref: string) =>
-    ref.trim().replace(/\\$/, "").replace(/#.*$/, "").replace(/^(\.{1,2}\/|\/)+/, "").replace(/\.md$/i, "").toLowerCase();
+    ref.trim().replace(/\\$/, "").replace(/#.*$/, "").replace(/^(\.{1,2}\/|\/)+/, "").replace(/\.md$/i, "").toLowerCase().normalize();
   // The lengths are capped (a path has at most 1024) so that a line of unclosed brackets can't take minutes.
   for (const raw of content.split("\n")) {
     if (!raw.includes("[[") && !raw.includes("](")) continue;
@@ -356,8 +357,8 @@ export function findMentions(content: string, terms: string[]): Mention[] {
 type Renamed = { oldFull: string; oldName: string; newFull: string; newName: string; byName: boolean; others?: string[] };
 
 /**
- * Rewrites links to a note that moved (see Vault.relink), but not in code. `oldFull`/`oldName` are lower case, without
- * ".md".
+ * Rewrites links to a note that moved (see Vault.relink), but not in code. `oldFull`/`oldName` are lower case and
+ * NFC, without ".md".
  */
 export function rewriteLinks(content: string, m: Renamed): string {
   let out = "";
@@ -373,7 +374,7 @@ export function rewriteLinks(content: string, m: Renamed): string {
 function rewriteProse(content: string, m: Renamed): string {
   // A partial path (`[[Notes/todo]]` for `Work/Notes/todo`) is ours only if no other note answers to it too.
   const ours = (n: string) => n === m.oldFull || (m.oldFull.endsWith("/" + n) && !m.others?.some((o) => o === n || o.endsWith("/" + n)));
-  const norm = (t: string) => t.trim().replace(/^(\.{1,2}\/|\/)+/, "").replace(/\.md$/i, "").toLowerCase();
+  const norm = (t: string) => t.trim().replace(/^(\.{1,2}\/|\/)+/, "").replace(/\.md$/i, "").toLowerCase().normalize();
   // A table cell escapes the alias's pipe (`[[target\|alias]]`): the backslash belongs with the alias, not the target.
   const wiki = content.replace(/(!?\[\[)(?!\[)([^\]|#\\]{1,1100})((?:#[^\]|\\]{0,1100})?(?:\\?\|[^\]]{0,1100})?\]\])/g, (all, open: string, t: string, rest: string) => {
     const n = norm(t);
@@ -391,7 +392,9 @@ function rewriteProse(content: string, m: Renamed): string {
     } catch {}
     if (/^[a-z][a-z0-9+.-]*:/i.test(decoded)) return all;
     const n = norm(decoded);
-    const to = n === m.oldFull ? m.newFull : m.byName && n === m.oldName ? m.newName : null;
+    // A path relative to its note stays if it still fits (both moved with their folder).
+    const partial = n.includes("/") && ours(n) && !m.newFull.toLowerCase().normalize().endsWith(`/${n}`);
+    const to = n === m.oldFull || partial ? m.newFull : m.byName && n === m.oldName ? m.newName : null;
     if (to === null) return all;
     // encodeURI leaves these, and each would end the link or its path early.
     const next = close ? `${to}.md` : encodeURI(`${to}.md`).replace(/[()#?]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -477,7 +480,7 @@ export class Vault {
    */
   private isPrivateFile(path: string) {
     // The full path and every shorter end of it: an embed's path may be relative to its note.
-    const refs = path.toLowerCase().split("/").map((_, i, parts) => parts.slice(i).join("/"));
+    const refs = path.toLowerCase().normalize().split("/").map((_, i, parts) => parts.slice(i).join("/"));
     const embeds = this.db
       .query<{ private: number }, string[]>(
         `SELECT DISTINCT n.private FROM links l JOIN notes n ON n.path = l.src WHERE l.target IN (${refs.map(() => "?").join(", ")})`,
@@ -731,7 +734,7 @@ export class Vault {
             `INSERT INTO attachment_text (path, name, lpath, size, mtime, text) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, text = excluded.text`,
           )
-          .run(path, basename(path).toLowerCase(), path.toLowerCase(), st.size, mtime, text);
+          .run(path, fileKey(path), path.toLowerCase().normalize(), st.size, mtime, text);
       } catch {}
     }
   }
@@ -866,12 +869,12 @@ export class Vault {
   backlinks(path: string): { path: string; title: string; lines: string[] }[] {
     const clean = cleanPath(path, "note");
     this.hide(clean);
-    const target = clean.replace(/\.md$/i, "").toLowerCase();
+    const target = clean.replace(/\.md$/i, "").toLowerCase().normalize();
     const parts = target.split("/");
     // The full path, every shorter end of it ("garden/soil", "soil"), and the title.
     const refs = new Set(parts.map((_, i) => parts.slice(i).join("/")));
     const title = this.row(clean)?.title;
-    if (title) refs.add(title.toLowerCase());
+    if (title) refs.add(title.toLowerCase().normalize());
     const list = [...refs];
     const rows = this.db
       .query<{ src: string; title: string; line: string }, string[]>(
@@ -1377,20 +1380,20 @@ export class Vault {
    * the link may mean that one). Headings and aliases are kept. Titles used as links are left alone.
    */
   private async relink(from: string, to: string) {
-    const oldFull = from.replace(/\.md$/i, "").toLowerCase();
+    const oldFull = from.replace(/\.md$/i, "").toLowerCase().normalize();
     const parts = oldFull.split("/");
     const oldName = parts.at(-1)!;
     const newFull = to.replace(/\.md$/i, "");
     const newName = newFull.split("/").pop()!;
-    const renamed = newName.toLowerCase() !== oldName;
+    const renamed = newName.toLowerCase().normalize() !== oldName;
     // In JS: SQLite's lower() leaves non-ASCII letters alone, so `B/Été.md` wouldn't count as another `Été`.
     const others = this.db
       .query<{ path: string }, [string]>("SELECT path FROM notes WHERE path != ?")
       .all(to)
-      .map((r) => r.path.replace(/\.md$/i, "").toLowerCase());
+      .map((r) => r.path.replace(/\.md$/i, "").toLowerCase().normalize());
     const nameIsOurs = !others.some((o) => o.split("/").pop() === oldName);
     // Another note already has the new name: only the path says which one is meant (as in linkMention).
-    const newRef = others.some((o) => o.split("/").pop() === newName.toLowerCase()) ? newFull : newName;
+    const newRef = others.some((o) => o.split("/").pop() === newName.toLowerCase().normalize()) ? newFull : newName;
     const refs = parts.map((_, i) => parts.slice(i).join("/"));
     const srcs = this.db
       .query<{ src: string }, string[]>(`SELECT DISTINCT src FROM links WHERE target IN (${refs.map(() => "?").join(", ")})`)
