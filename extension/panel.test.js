@@ -356,3 +356,10 @@ test('the worker passes on what was selected in a frame, and says so when a page
   await Bun.sleep(1);
   expect(jobs.slice(1).map((j) => j.kind).sort()).toEqual(['link', 'page']);
 });
+
+test('a title is never cut through the middle of an emoji', async () => {
+  const { titleOf } = await import('./src/save.js');
+  expect(titleOf(`${'a'.repeat(59)}🐴 and more`)).toBe('a'.repeat(59));
+  expect(titleOf(`# ${'a'.repeat(199)}🐴`)).toBe('a'.repeat(199));
+  expect(titleOf('- [ ] 🐴 feed')).toBe('🐴 feed');
+});
