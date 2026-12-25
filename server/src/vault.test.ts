@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { migrations, openDb } from "./db";
-import { inlineTags, parseNote, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
+import { assistantWrites, inlineTags, parseNote, parseSearch, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
 
 const day = 86_400_000;
 let dir: string;
@@ -369,4 +369,78 @@ test("search ranks first and gives each note its own snippet, filtered or not", 
   expect(hits(2)).toEqual(all.slice(0, 2));
   expect(hits(10, ["work"])).toEqual([all[0]!, all[2]!]);
   expect(Object.keys(vault.search(toFtsQuery("walrus")!, 1)[0]!)).not.toContain("id");
+});
+
+test("a name too long for the disk is refused, not taken for storage being down", async () => {
+  await vault.create("", "Ideas", "text");
+  // Under 255 characters, but over 255 bytes.
+  const long = "é".repeat(200);
+  await expect(vault.move("Ideas.md", `${long}.md`)).rejects.toMatchObject({ status: 400 });
+  await expect(vault.createFolder(long)).rejects.toMatchObject({ status: 400 });
+  expect(text("Ideas.md")).toBe("text");
+});
+
+test("a PDF is still found by its text when its folder moves, without reading it again", async () => {
+  let reads = 0;
+  vault.extractor = async () => (reads++, "walrus");
+  mkdirSync(file("Work"));
+  writeFileSync(file("Work/Plan.pdf"), "x");
+  await vault.create("", "Note", "![[Plan.pdf]]");
+  await vault.scan();
+  await vault.indexAttachments();
+  await vault.move("Work", "Été/Job");
+  expect(vault.searchDocuments('"walrus"', 5).map((d) => d.path)).toEqual(["Été/Job/Plan.pdf"]);
+  expect((await vault.documents())[0]!.excerpt).toBe("walrus");
+  await vault.move("Été/Job/Plan.pdf", "Été/Job/Other.pdf");
+  expect(vault.searchDocuments('"walrus"', 5).map((d) => d.path)).toEqual(["Été/Job/Other.pdf"]);
+  // The note's embed has the old name.
+  expect(found("walrus")).toEqual([]);
+  await vault.scan();
+  await vault.indexAttachments();
+  expect(reads).toBe(1);
+});
+
+test("a private note's file with a name from a Mac can't be trashed, moved or embedded by an assistant", async () => {
+  const pdf = "Résumé.pdf".normalize("NFD");
+  mkdirSync(file("Work"));
+  writeFileSync(file(`Work/${pdf}`), "x");
+  writeFileSync(file("Secret.md"), "---\nprivate: true\n---\n![[Résumé.pdf]]");
+  await vault.scan();
+  await assistantWrites.run(true, async () => {
+    await expect(vault.trash(`Work/${pdf}`)).rejects.toMatchObject({ status: 404 });
+    await expect(vault.move(`Work/${pdf}`, "Mine.pdf")).rejects.toMatchObject({ status: 404 });
+    // Embedded in a note it can see, the file would be visible too.
+    await expect(vault.write("Mine.md", "![[Résumé.pdf]]", null)).rejects.toMatchObject({ status: 403 });
+  });
+});
+
+test("in: and # find folders and tags with accents stored split, as a Mac names them", async () => {
+  mkdirSync(file("Été".normalize("NFD")));
+  writeFileSync(file("Été/Plage.md".normalize("NFD")), "sable #café".normalize("NFD"));
+  await vault.scan();
+  for (const q of ["in:Été sable", "#café sable", "IN:été #CAFÉ sable"]) {
+    const { text, filters } = parseSearch(q.normalize("NFC"));
+    expect(vault.search(toFtsQuery(text)!, 5, filters!)).toHaveLength(1);
+  }
+});
+
+test("a private note's file stays hidden from assistants when its folder is renamed or restored under another name", async () => {
+  mkdirSync(file("Health"));
+  writeFileSync(file("Health/scan.pdf"), "x");
+  writeFileSync(file("Health/Notes.md"), "---\nprivate: true\n---\n![](Health/scan.pdf)");
+  await vault.scan();
+  const asked = (path: string) => assistantWrites.run(true, () => vault.readFile(path));
+  await expect(asked("Health/scan.pdf")).rejects.toMatchObject({ status: 404 });
+  await vault.move("Health", "Medical");
+  await expect(asked("Medical/scan.pdf")).rejects.toMatchObject({ status: 404 });
+  expect(await assistantWrites.run(true, () => vault.documents())).toEqual([]);
+  expect((await vault.documents()).map((d) => d.path)).toEqual(["Medical/scan.pdf"]);
+  const { trashed_to } = await vault.trash("Medical");
+  await vault.createFolder("Medical");
+  await vault.restore(trashed_to);
+  await expect(asked("Medical 1/scan.pdf")).rejects.toMatchObject({ status: 404 });
+  await vault.trash("Medical 1/scan.pdf");
+  await vault.writeFile("Medical 1/scan.pdf", new Uint8Array(1), null);
+  await vault.restore("Medical 1/scan.pdf");
+  await expect(asked("Medical 1/scan 1.pdf")).rejects.toMatchObject({ status: 404 });
 });

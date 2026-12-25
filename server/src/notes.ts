@@ -89,6 +89,7 @@ function fsError(err: unknown, what: string): never {
   if (err instanceof VaultError) throw err;
   const code = (err as NodeJS.ErrnoException).code;
   if (code === "ENOENT" || code === "ENOTDIR") throw new VaultError(404, `${what} not found`);
+  if (code === "ENAMETOOLONG") throw new VaultError(400, "that name is too long");
   if (code === "EEXIST" || code === "ENOTEMPTY") throw new VaultError(409, `${what} already exists`);
   console.warn(`[notes] ${what}: ${(err as Error).message}`);
   throw new VaultError(503, "notes storage unavailable");
@@ -145,9 +146,9 @@ export function parseSearch(q: string): { text: string; filters: SearchFilters |
   const filters: SearchFilters = { folders: [], tags: [], todo: false };
   const text = q.replace(/(^|\s)(?:in:(?:"([^"]*)"|(\S+))|(is:todo)|#([\p{L}\p{N}_/-]+))(?=\s|$)/giu, (all, space: string, quoted, folder, todo, tag) => {
     if (todo) filters.todo = true;
-    else if (tag) filters.tags.push(tag.toLowerCase());
+    else if (tag) filters.tags.push(tag.toLowerCase().normalize());
     else {
-      const name = (quoted ?? folder).trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+      const name = (quoted ?? folder).trim().replace(/^\/+|\/+$/g, "").toLowerCase().normalize();
       // `in:""` names no folder: left out rather than matching nothing.
       if (name) filters.folders.push(name);
     }
@@ -214,7 +215,7 @@ export function readFrontmatter(yaml: string): {
       }
     }
   }
-  out.tags = out.tags.map((t) => t.replace(/^#/, "")).filter(Boolean);
+  out.tags = out.tags.map((t) => t.replace(/^#/, "").normalize()).filter(Boolean);
   out.aliases = out.aliases.filter(Boolean);
   return out;
 }
@@ -228,7 +229,8 @@ const CODE_OR_COMMENT = new RegExp(`(?<code>${CODE.source})|%%[\\s\\S]*?(?:%%|(?
 /** `#tags` in the text, Obsidian rules: not in code, not all digits, may nest with `/`. */
 export function inlineTags(body: string): string[] {
   // Without quote marks, so a fence in a quote or callout starts its line too.
-  const text = body.replace(/^[ \t]*(?:>[ \t]?)+/gm, "").replace(CODE, " ");
+  // Composed, or an accent stored as a mark of its own would end the tag.
+  const text = body.normalize().replace(/^[ \t]*(?:>[ \t]?)+/gm, "").replace(CODE, " ");
   const tags = [...text.matchAll(/(?:^|[\s(])#([\p{L}\p{N}_\-/]+)/gu)].map((m) => m[1]!.replace(/\/+$/, ""));
   return tags.filter((t) => t && !/^[\d/]+$/.test(t));
 }
@@ -465,7 +467,7 @@ export class Vault {
   /** A private note (or its file), and the caller may not see it: answered as if it weren't there. */
   private hide(path: string) {
     if (limited() && this.isPrivate(path)) throw new VaultError(404, "note not found");
-    if (this.files.get(basename(path).toLowerCase())?.includes(path) && this.fileHidden(path)) throw new VaultError(404, "file not found");
+    if (this.files.get(fileKey(path))?.includes(path) && this.fileHidden(path)) throw new VaultError(404, "file not found");
   }
 
   /** As `hide`, and when the note is gone too: its history outlives its row, which is what said it was private. */
@@ -770,7 +772,7 @@ export class Vault {
     if (!filters) return () => true;
     const open = filters.todo ? new Set(this.db.query<{ path: string }, []>("SELECT DISTINCT path FROM todos WHERE status = 'open'").all().map((t) => t.path)) : null;
     return (r) => {
-      const path = r.path.toLowerCase();
+      const path = r.path.toLowerCase().normalize();
       if (filters.folders.length && !filters.folders.some((f) => path.startsWith(f + "/"))) return false;
       if (open && !open.has(r.path)) return false;
       if (!filters.tags.length) return true;
@@ -782,7 +784,7 @@ export class Vault {
   /** Documents (PDFs) in the folders a search names; none when it asks for tags or todos, which a PDF has none of. */
   documentMatches(path: string, filters: SearchFilters): boolean {
     if (filters.tags.length || filters.todo) return false;
-    return !filters.folders.length || filters.folders.some((f) => path.toLowerCase().startsWith(f + "/"));
+    return !filters.folders.length || filters.folders.some((f) => path.toLowerCase().normalize().startsWith(f + "/"));
   }
 
   /** Every note, pinned first then newest, each with the start of its text and its first image for a card preview. */
@@ -1256,7 +1258,7 @@ export class Vault {
         if ((next.publish && !was?.publish) || (next.searchable && !was?.searchable)) throw new VaultError(403, "not allowed with this token");
         // Embedding a private note's file would make it visible.
         for (const { target } of parseLinks(content))
-          if (this.files.get(basename(target))?.some((f) => `/${f.toLowerCase()}`.endsWith(`/${target}`) && this.isPrivateFile(f)))
+          if (this.files.get(basename(target))?.some((f) => `/${f.toLowerCase().normalize()}`.endsWith(`/${target}`) && this.isPrivateFile(f)))
             throw new VaultError(403, "not allowed with this token");
       }
       if (current !== null && !isBoard(path)) this.snapshot(path, current, opts.keepVersion);
@@ -1607,7 +1609,10 @@ export class Vault {
     } catch (err) {
       fsError(err, "folder");
     }
-    for (const path of files) this.addFile(path);
+    for (const path of files) {
+      this.keepPrivate(original + path.slice(dest.length), path);
+      this.addFile(path);
+    }
     if (files.length) void this.indexAttachments().catch(() => {});
     for (const path of files) if (isDocument(path)) this.emit({ type: "file.changed", path, source: "sink" });
     for (const path of restored) this.emit({ type: "note.created", path, source: "sink" });
@@ -1636,6 +1641,7 @@ export class Vault {
       const dest = await this.place(rel, false, (n) => (n ? `${stem} ${n}${ext}` : original));
       await this.tidyTrash(dirname(rel), from?.row);
       if (pdf) {
+        this.keepPrivate(original, dest);
         this.addFile(dest);
         for (let d = dirname(dest); d !== "."; d = dirname(d)) this.folders.add(d);
         void this.indexAttachments().catch(() => {});
@@ -1746,12 +1752,19 @@ export class Vault {
     if (row && !(await exists(join(this.dir, TRASH, row)))) this.db.query("DELETE FROM trash WHERE path = ?").run(row);
   }
 
+  /** A private note's file stays private where it goes: the note's embed still says the old path. */
+  private keepPrivate(from: string, to: string) {
+    if (this.isPrivateFile(from) && !this.isPrivateFile(to))
+      this.db.query("INSERT OR IGNORE INTO private_files (target) VALUES (?)").run(to.toLowerCase().normalize());
+  }
+
   /** Keeps the embed lookup in step with a file or folder that moved to `to`, or (with no `to`) went to the trash. */
   private refile(from: string, to?: string) {
     const files = new Map<string, string[]>();
     // The next scan sees the new paths as already indexed. Notify other devices here, even for
     // folders containing only PDFs, where there won't be any note events to refresh the grid.
     const documents = new Set<string>();
+    const moved: [from: string, to: string, name: string][] = [];
     if (isDocument(from) || (to && isDocument(to))) documents.add(to ?? from);
     for (const p of [...this.files.values()].flat()) {
       const next = p === from || p.startsWith(from + "/") ? (to === undefined ? null : to + p.slice(from.length)) : p;
@@ -1759,7 +1772,18 @@ export class Vault {
       if (next === null) continue;
       const key = fileKey(next);
       files.set(key, [...(files.get(key) ?? []), next]);
+      if (next !== p) {
+        moved.push([p, next, key]);
+        this.keepPrivate(p, next);
+      }
     }
+    // Its text goes with it: reading it again waits for a scan, and takes seconds a photo.
+    this.db.transaction(() => {
+      for (const [old, path, name] of moved) {
+        this.db.query("DELETE FROM attachment_text WHERE path = ?").run(path);
+        this.db.query("UPDATE attachment_text SET path = ?, name = ?, lpath = ? WHERE path = ?").run(path, name, path.toLowerCase().normalize(), old);
+      }
+    })();
     this.files = files;
     this.docStats.clear();
     for (const path of documents) this.emit({ type: "file.changed", path, source: "sink" });
