@@ -52,7 +52,7 @@ export type LiveView = "full" | "body";
 type Cursor = { anchor: unknown; head: unknown };
 /** A saved document: its identity, and its Yjs state. */
 type Saved = { guid: string; state: Uint8Array };
-type Stored = Saved & { hash: string; body: Saved | null };
+type Stored = Saved & { hash: string; body: Saved | null; hidden: number | null };
 type Logged = { id: number; state: Uint8Array | null; body_state: Uint8Array | null };
 type Delta = ({ retain: number } | { insert: string } | { delete: number })[];
 
@@ -67,7 +67,7 @@ export type Peer = {
   /** Yjs relative positions in the peer's own document. */
   cursor: Cursor | null;
   /** Checks a share client's change: an error message, or null if it may go in. */
-  allow?: (before: string, after: string) => string | null;
+  allow?: (before: string, after: string, hidden: number) => string | null;
   shareId?: string;
   onEdit?: () => void;
   budget: { start: number; count: number };
@@ -100,6 +100,40 @@ const frame = (type: number, payload: Uint8Array) => {
 export function frontmatterLength(s: string): number {
   return s.length - splitFrontmatter(s).body.length;
 }
+
+/** Properties whose closing `---` was joined to the line after it: still not for a share link's visitors. */
+const JOINED = /^\uFEFF?---\r?\n(?=[\w-]+:)[\s\S]*?\n---/;
+/** How much of the start of a note its share link leaves out, going by the text alone. */
+const hiddenIn = (s: string) => frontmatterLength(s) || (JOINED.exec(s)?.[0].length ?? 0);
+
+/** Whether `text` still has something of the properties `block` had: how they start or end, or a line of them. */
+function keepsSome(text: string, block: string): boolean {
+  let start = 0;
+  while (start < text.length && text[start] === block[start]) start++;
+  let end = 0;
+  while (end < text.length && end < block.length && text[text.length - 1 - end] === block[block.length - 1 - end]) end++;
+  if (block.slice(0, start).replace(/^\uFEFF?-{0,3}/, "").trim() || block.slice(block.length - end).replace(/-{0,3}[ \t]*\n?$/, "").trim()) return true;
+  const lines = new Set(text.split("\n").map((l) => l.trim()));
+  return block.split("\n").some((l) => /[^\s-]/.test(l) && lines.has(l.trim()));
+}
+const indexOf = (pos: Y.RelativePosition | null, doc: Y.Doc) => (pos && Y.createAbsolutePositionFromRelativePosition(pos, doc)?.index) ?? 0;
+
+/** Where the last block of properties in `text` ends, or 0. Whatever was typed where it went in can be before its first `---`. */
+function blockWithin(text: string): number {
+  let [at, end] = [0, 0];
+  let [open, keys] = [false, false];
+  for (const line of text.split(/(?<=\n)/)) {
+    at += line.length;
+    if (open && keys && /^---[ \t]*\n?$/.test(line)) [end, open] = [at, false];
+    else if (/---\n$/.test(line)) [open, keys] = [true, false];
+    else if (/^[^\s:]+:\s/.test(line)) keys = true;
+    else if (!PROPERTY_LINES.test(line)) open = false;
+  }
+  return end;
+}
+
+/** Lines that could be properties, the `---` that closes them, or one half typed. */
+const PROPERTY_LINES = /^(?:[ \t]*\n|-{1,3}[ \t]*\n|[^\s:]+:(?:[ \t].*)?\n|[ \t]+\S.*\n|- .*\n)*(?:-{1,3}[ \t]*)?$/;
 
 /** How much a comparison may cost, in squared characters (under 100 ms): beyond it a changed stretch is replaced whole. */
 const DIFF_BUDGET = 4_000_000;
@@ -197,6 +231,13 @@ export class Room {
   readonly doc: Y.Doc;
   private text: Y.Text;
   private str: string;
+  /** How much of the start of the text share links don't get, now and in the file as last written. */
+  private hidden = 0;
+  private savedHidden = 0;
+  /** The properties when they were last whole, and as positions in the document, their last letter and the body's first (see measure). */
+  private block = "";
+  private blockEnd: Y.RelativePosition | null = null;
+  private bodyStart: Y.RelativePosition | null = null;
   /** The body-only document for share links, made when the first one joins. */
   private body: Y.Doc | null = null;
   private bodyStr = "";
@@ -242,21 +283,24 @@ export class Room {
     if (stored) Y.applyUpdate(this.doc, stored.state, FILE);
     this.savedBody = stored?.body ?? null;
     this.savedState = Y.encodeStateAsUpdate(this.doc);
-    const had = (this.savedText = this.text.toString());
+    const had = (this.str = this.savedText = this.text.toString());
+    this.setHidden((this.savedHidden = stored?.hidden ?? hiddenIn(had)));
     if (stored && log.length) {
       // The server went down before it wrote these. The file may be from just after one of them: written, but not noted.
       let known = had === content;
       for (const { state, body_state } of log) {
         if (state) Y.applyUpdate(this.doc, state, FILE);
         if (body_state && this.savedBody) this.savedBody = { ...this.savedBody, state: Y.mergeUpdates([this.savedBody.state, body_state]) };
-        if (known || this.text.toString() !== content) continue;
+        this.str = this.text.toString();
+        this.setHidden(this.measure());
+        if (known || this.str !== content) continue;
         known = true;
+        this.savedHidden = this.hidden;
         this.savedText = content;
         this.savedState = Y.encodeStateAsUpdate(this.doc);
       }
       this.logged = log.at(-1)!.id;
       this.savedHash = known ? note.hash : stored.hash;
-      this.str = this.text.toString();
       this.dirty = this.str !== this.savedText;
       // Nobody can say whose they were.
       this.keepVersion = true;
@@ -264,6 +308,7 @@ export class Room {
       // Changed since the room last saw it (or never opened before): the file's text, as an edit on what was there.
       if (had !== content) this.doc.transact(() => this.text.applyDelta(diffDelta(had, content)), FILE);
       this.str = this.savedText = content;
+      this.setHidden((this.savedHidden = this.measure() || (this.hidden ? 0 : hiddenIn(content))));
       this.savedHash = note.hash;
       this.savedState = Y.encodeStateAsUpdate(this.doc);
       if (stored?.hash !== note.hash || had !== content) this.store();
@@ -275,12 +320,53 @@ export class Room {
     else if (log.length) this.storeAll();
   }
 
+  /**
+   * How much of the start of `doc` (the note, or a copy of it) isn't for share links. Its properties; but while an edit has
+   * them broken (the closing `---` joined to the next line, or two people replacing them at once), everything up to where
+   * they ended, until they're whole again or nothing's left of them.
+   */
+  private measure(doc = this.doc, str = this.str): number {
+    const whole = frontmatterLength(str);
+    const end = indexOf(this.blockEnd, doc);
+    // Someone's new properties can land after words typed at the start of the body meanwhile, or after someone else's.
+    const from = Math.max(whole, end);
+    const added = this.block && blockWithin(str.slice(from, indexOf(this.bodyStart, doc)));
+    if (added) return from + added;
+    if (end === whole) return whole;
+    // Closed by a line that was in the body: that's text, unless it was made into properties.
+    if (end < whole) return end && !PROPERTY_LINES.test(str.slice(end, whole)) && keepsSome(str.slice(0, end), this.block) ? end : whole;
+    const rest = str.slice(whole, end);
+    return keepsSome(rest, this.block) || frontmatterLength(rest) ? end : whole;
+  }
+
+  /** The same for the file as last written, whose document isn't at hand. */
+  private measureSaved(): number {
+    const saved = new Y.Doc();
+    Y.applyUpdate(saved, this.savedState);
+    const hidden = this.measure(saved, this.savedText);
+    saved.destroy();
+    return hidden || hiddenIn(this.savedText);
+  }
+
+  private setHidden(hidden: number) {
+    this.hidden = hidden;
+    if (frontmatterLength(this.str) === hidden || !keepsSome(this.str.slice(0, hidden), this.block)) this.block = this.str.slice(0, hidden);
+    this.blockEnd = hidden ? Y.createRelativePositionFromTypeIndex(this.text, hidden, -1) : null;
+    if (!this.block || !this.bodyStart || indexOf(this.bodyStart, this.doc) < hidden) this.bodyStart = Y.createRelativePositionFromTypeIndex(this.text, hidden);
+  }
+
+  /** The body document as the note has it. */
+  private syncBody() {
+    const body = this.body;
+    if (body && !this.closed) body.transact(() => textOf(body).applyDelta(diffDelta(this.bodyStr, this.str.slice(this.hidden))), BRIDGE);
+  }
+
   private docOf(view: LiveView): Y.Doc {
     if (view === "full") return this.doc;
     if (this.body) return this.body;
     const body = (this.body = new Y.Doc(this.savedBody ? { guid: this.savedBody.guid } : {}));
     if (this.savedBody) Y.applyUpdate(body, this.savedBody.state, BRIDGE);
-    this.bodyStr = this.str.slice(frontmatterLength(this.str));
+    this.bodyStr = this.str.slice(this.hidden);
     body.transact(() => textOf(body).applyDelta(diffDelta(textOf(body).toString(), this.bodyStr)), BRIDGE);
     this.savedBody = this.bodyNow();
     this.store();
@@ -300,7 +386,7 @@ export class Room {
    * change logged up to `written`.
    */
   private store(written = 0) {
-    this.hub.store(this.path, { guid: this.doc.guid, state: this.savedState, hash: this.savedHash, body: this.savedBody }, written);
+    this.hub.store(this.path, { guid: this.doc.guid, state: this.savedState, hash: this.savedHash, body: this.savedBody, hidden: this.savedHidden }, written);
   }
 
   /** Everything the room holds is in the file. */
@@ -308,6 +394,7 @@ export class Room {
     this.publish();
     this.savedState = Y.encodeStateAsUpdate(this.doc);
     this.savedBody = this.bodyNow();
+    this.savedHidden = this.hidden;
     this.store(this.logged);
   }
 
@@ -393,14 +480,16 @@ export class Room {
   private fullChanged(delta: Delta, origin: unknown) {
     const before = this.str;
     this.str = this.text.toString();
+    const hidden = this.hidden;
+    // What a visitor types is body, even if it looks like properties.
+    if (origin === BRIDGE && blockWithin(this.str.slice(hidden, indexOf(this.bodyStart, this.doc)))) this.bodyStart = null;
+    this.setHidden(this.measure());
     if (origin === REVERT) return;
     if (isPeer(origin) && this.str.length > MAX_NOTE_BYTES) return this.refuse(origin, this.doc, this.str, before, "note too large");
     if (this.body && origin !== BRIDGE) {
-      const fmBefore = frontmatterLength(before);
-      const fmAfter = frontmatterLength(this.str);
       // Only the body changed: the same steps, moved past the frontmatter. Otherwise the body's difference.
       const bodyDelta =
-        fmBefore === fmAfter && firstChange(delta) >= fmBefore ? shiftDelta(delta, -fmBefore) : diffDelta(before.slice(fmBefore), this.str.slice(fmAfter));
+        hidden === this.hidden && firstChange(delta) >= hidden ? shiftDelta(delta, -hidden) : diffDelta(before.slice(hidden), this.str.slice(this.hidden));
       const body = this.body;
       body.transact(() => textOf(body).applyDelta(bodyDelta), BRIDGE);
     }
@@ -419,11 +508,11 @@ export class Room {
     const before = this.bodyStr;
     this.bodyStr = textOf(this.body!).toString();
     if (!isPeer(origin)) return;
-    const fm = frontmatterLength(this.str);
+    const fm = this.hidden;
     // A closing `---` with no newline after it would join the visitor's first line onto it.
-    const gap = fm && this.bodyStr && this.str[fm - 1] !== "\n" ? "\n" : "";
+    const gap = fm && frontmatterLength(this.str) === fm && this.bodyStr && this.str[fm - 1] !== "\n" ? "\n" : "";
     const full = this.str.slice(0, fm) + gap + this.bodyStr;
-    const refused = full.length > MAX_NOTE_BYTES ? "note too large" : (origin.allow?.(this.str, full) ?? null);
+    const refused = full.length > MAX_NOTE_BYTES ? "note too large" : (origin.allow?.(this.str, full, fm) ?? null);
     if (refused) return this.refuse(origin, this.body!, this.bodyStr, before, refused);
     this.editingAs = origin.principal;
     this.doc.transact(() => {
@@ -431,6 +520,8 @@ export class Room {
       this.text.applyDelta(shiftDelta(delta, fm + gap.length));
     }, BRIDGE);
     this.editingAs = null;
+    // It made the properties whole: what closes them is no longer part of the body.
+    if (this.bodyStr !== this.str.slice(this.hidden)) queueMicrotask(() => this.syncBody());
     origin.onEdit?.();
   }
 
@@ -473,7 +564,7 @@ export class Room {
     if (!p.cursor || p.view === view) return p.cursor;
     const from = this.docOf(p.view);
     const to = textOf(this.docOf(view));
-    const fm = frontmatterLength(this.str);
+    const fm = this.hidden;
     const convert = (rel: unknown) => {
       try {
         const abs = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(rel), from);
@@ -578,6 +669,7 @@ export class Room {
     this.savedHash = saved.hash;
     this.savedState = state;
     Y.applyUpdate(this.doc, state, FILE);
+    this.savedHidden = this.measureSaved();
     this.dirty = this.str !== this.savedText;
     if (this.dirty) this.store();
     else this.storeAll();
@@ -593,10 +685,12 @@ export class Room {
     const text = this.str;
     const state = Y.encodeStateAsUpdate(this.doc);
     const body = this.bodyNow();
+    const hidden = this.hidden;
     if (text === this.savedText) {
       this.dirty = false;
       this.savedState = state;
       this.savedBody = body;
+      this.savedHidden = hidden;
       this.store(written);
       return this.sendSaved();
     }
@@ -609,6 +703,7 @@ export class Room {
       this.savedHash = saved.hash;
       this.savedState = state;
       this.savedBody = body;
+      this.savedHidden = hidden;
       this.store(written);
       this.dirty = this.str !== text;
       if (this.editors.size) this.lastEditors = this.editors;
@@ -661,6 +756,7 @@ export class Room {
     }
     this.savedText = theirs;
     this.savedHash = current.hash;
+    this.savedHidden = this.measureSaved();
     this.dirty = this.str !== theirs;
     if (this.dirty) this.store();
     else this.storeAll();
@@ -768,11 +864,11 @@ export class LiveHub {
     else if (e.type === "note.updated" || e.type === "note.created") void assistantWrites.exit(() => room.checkFile());
   }
 
-  store(path: string, { guid, state, hash, body }: Stored, written: number) {
+  store(path: string, { guid, state, hash, body, hidden }: Stored, written: number) {
     const { db } = this.vault;
     db.transaction(() => {
-      db.query("INSERT OR REPLACE INTO live_docs (path, guid, state, hash, body_guid, body_state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .run(path, guid, state, hash, body?.guid ?? null, body?.state ?? null, Date.now());
+      db.query("INSERT OR REPLACE INTO live_docs (path, guid, state, hash, body_guid, body_state, updated_at, hidden) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(path, guid, state, hash, body?.guid ?? null, body?.state ?? null, Date.now(), hidden);
       if (written) db.query("DELETE FROM live_updates WHERE guid = ? AND id <= ?").run(guid, written);
     })();
   }
@@ -794,8 +890,8 @@ export class LiveHub {
 
   private stored(path: string): Stored | null {
     const row = this.vault.db
-      .query<Saved & { hash: string; body_guid: string | null; body_state: Uint8Array | null }, [string]>(
-        "SELECT guid, state, hash, body_guid, body_state FROM live_docs WHERE path = ?",
+      .query<Saved & { hash: string; hidden: number | null; body_guid: string | null; body_state: Uint8Array | null }, [string]>(
+        "SELECT guid, state, hash, hidden, body_guid, body_state FROM live_docs WHERE path = ?",
       )
       .get(path);
     return row && { ...row, body: row.body_guid && row.body_state ? { guid: row.body_guid, state: row.body_state } : null };
@@ -820,6 +916,24 @@ export class LiveHub {
       this.opening.set(path, opening);
     }
     return opening;
+  }
+
+  /**
+   * How much of the start of a note its share link leaves out: its properties, and what's left of them if an edit broke
+   * their block. The last room to have the note knows where they ended, or can work it out if the file changed since.
+   */
+  async hidden(path: string, note: { content: string; hash: string }): Promise<number> {
+    let row = this.stored(path);
+    if (row && row.hash !== note.hash && !frontmatterLength(note.content)) {
+      const room = await this.open(path).catch(() => null);
+      await room?.checkFile();
+      row = this.stored(path);
+    }
+    if (row?.hidden == null || row.hash !== note.hash) return hiddenIn(note.content);
+    // The room counts its own line ends, \n; the file may have \r\n.
+    let at = 0;
+    for (let n = row.hidden; n > 0; n--) at += note.content.startsWith("\r\n", at) ? 2 : 1;
+    return at;
   }
 
   room(path: string) {
