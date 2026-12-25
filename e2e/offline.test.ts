@@ -273,3 +273,34 @@ s.it("the todos badge stays when the list refreshes", async () => {
   await Bun.sleep(1500);
   expect(await badge.count()).toBe(1);
 });
+
+s.it("a note taken on the home screen offline is kept, and added once", async () => {
+  const p = await profile();
+  const page = await p.open("#/notes/Quick");
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await p.cut();
+  await page.locator("#take-body").click();
+  await page.locator("#take-body").fill("Buy stamps");
+  await page.locator("#view-title").click();
+  await page.locator("#sync-status", { hasText: "1 change waiting" }).waitFor();
+  await page.close();
+  await p.restore();
+  await p.open("#/notes");
+  await eventually(() => expect(s.sink.read("Quick/Buy stamps.md")).toBe("# Buy stamps\n"));
+  expect(s.sink.files().filter((f) => f.startsWith("Quick/"))).toHaveLength(1);
+});
+
+s.it("a note taken after the session ended is kept for signing in again", async () => {
+  const p = await profile();
+  const page = await p.open("#/notes/Expired");
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  const cookies = await p.context.cookies();
+  await p.context.clearCookies();
+  await page.locator("#take-body").click();
+  await page.locator("#take-body").fill("Call the bank");
+  await page.locator("#view-title").click();
+  await page.locator("#login").waitFor();
+  await p.context.addCookies(cookies);
+  await page.reload();
+  await eventually(() => expect(s.sink.read("Expired/Call the bank.md")).toBe("# Call the bank\n"));
+});

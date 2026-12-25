@@ -989,11 +989,22 @@ function wireGrid() {
     if (!t && !b.trim()) return reset();
     reset();
     // With no title, the first line is the title, as in the editor (unless it's a list or other markup).
+    const id = newId();
+    const { folder } = state;
     const content = t ? `# ${t}\n\n${b}${b ? '\n' : ''}` : /^[^\s#\-*+>|`!\[%=<~_\d]/u.test(b) ? `# ${b.replace(/\n+/, '\n\n')}\n` : `${b}\n`;
     try {
-      await api.createNote({ folder: state.folder, title: t || b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, '').slice(0, 60), content });
+      await api.createNote({ folder, client_id: id, title: t || b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, '').slice(0, 60), content });
       await loadNotes();
     } catch (err) {
+      const signedOut = err instanceof Unauthorized;
+      if (draftOwner != null && (signedOut || unreachable(err))) {
+        try {
+          queue(draftOwner, id, { kind: 'note', folder, text: content });
+          toast('Kept here, and added once the server can be reached');
+          if (!signedOut) return;
+        } catch {}
+      }
+      if (signedOut) throw err;
       toast(`Couldn't save: ${err.message}`);
       title.value = t;
       body.value = b;
