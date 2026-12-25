@@ -36,9 +36,12 @@ internal fun serverNow(raw: String, remindAt: Long, now: Long): LocalDateTime? =
     LocalDateTime.parse("${day}T${reminderTime(raw) ?: "09:00"}").plus(Duration.ofMillis(now - remindAt))
 }.getOrNull()
 
-/** Alarms to leave alone: those to come, and those due but perhaps not delivered yet (Android may run them late). */
-internal fun trackedReminders(before: Set<String>, upcoming: Set<String>, open: Set<String>): Set<String> =
-    upcoming + (before intersect open)
+/**
+ * Alarms that should be set: those to come, and those due that haven't gone off ([waiting]), because Android is
+ * running late or the phone was off. One already past when first seen isn't news.
+ */
+internal fun <T> dueReminders(todos: Map<String, T>, waiting: Set<String>, now: Long, at: (T) -> Long): Map<String, T> =
+    todos.filter { (id, t) -> at(t) > now || id in waiting }
 
 /**
  * Alarms for todos with a due date or reminder time (`📅 2026-11-02`, `(@2026-11-02 18:00)`). The server works out
@@ -46,7 +49,8 @@ internal fun trackedReminders(before: Set<String>, upcoming: Set<String>, open: 
  */
 object TodoReminders {
     private const val PREFS = "todo_reminders"
-    private const val SCHEDULED = "scheduled"
+    /** Alarms set that haven't gone off. ("scheduled", from older versions, also held ones that had.) */
+    private const val WAITING = "waiting"
     private const val WINDOW_MS = 5 * 60 * 1000L
 
     private fun id(t: Todo) = t.key.hashCode()
@@ -69,16 +73,31 @@ object TodoReminders {
     /** Schedules every future reminder and cancels the ones that went away (ticked, deleted, re-dated). */
     suspend fun sync(context: Context, api: Api) {
         val todos = api.todos("open").todos
-        val now = System.currentTimeMillis()
         val am = context.getSystemService(AlarmManager::class.java)
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val before = prefs.getStringSet(SCHEDULED, emptySet())!!
-        val upcoming = todos.filter { (it.remindAt ?: 0) > now }
-        for (t in upcoming) am.setWindow(AlarmManager.RTC_WAKEUP, t.remindAt!!, WINDOW_MS, fireIntent(context, t))
-        val open = todos.filter { it.remindAt != null }.map { "${id(it)}" }.toSet()
-        val keep = trackedReminders(before, upcoming.map { "${id(it)}" }.toSet(), open)
-        for (gone in before - keep) cancel(context, am, gone)
-        prefs.edit().putStringSet(SCHEDULED, keep).apply()
+        synchronized(this) {
+            val before = waiting(context)
+            val due = dueReminders(todos.filter { it.remindAt != null }.associateBy { "${id(it)}" }, before, System.currentTimeMillis()) { it.remindAt!! }
+            for (t in due.values) am.setWindow(AlarmManager.RTC_WAKEUP, t.remindAt!!, WINDOW_MS, fireIntent(context, t))
+            for (gone in before - due.keys) cancel(context, am, gone)
+            setWaiting(context, due.keys)
+        }
+    }
+
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private fun waiting(context: Context): Set<String> = prefs(context).getStringSet(WAITING, emptySet())!!
+    private fun setWaiting(context: Context, ids: Set<String>) = prefs(context).edit().putStringSet(WAITING, ids).apply()
+
+    /** An alarm went off: shown once, even if a sync set it again as it did. */
+    internal fun alarm(context: Context, intent: Intent) {
+        val path = intent.getStringExtra(TodoReminderReceiver.EXTRA_PATH) ?: return
+        val raw = intent.getStringExtra(TodoReminderReceiver.EXTRA_RAW) ?: return
+        val id = "${id(Todo(path, 0, raw, "", "open"))}"
+        synchronized(this) {
+            val waiting = waiting(context)
+            if (id !in waiting) return
+            setWaiting(context, waiting - id)
+        }
+        fire(context, intent)
     }
 
     private fun cancel(context: Context, am: AlarmManager, scheduled: String) {
@@ -93,9 +112,10 @@ object TodoReminders {
     /** Signed out: no more of that account's todos on this phone's screen. */
     fun clear(context: Context) {
         val am = context.getSystemService(AlarmManager::class.java)
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        for (scheduled in prefs.getStringSet(SCHEDULED, emptySet())!!) cancel(context, am, scheduled)
-        prefs.edit().remove(SCHEDULED).apply()
+        synchronized(this) {
+            for (id in waiting(context)) cancel(context, am, id)
+            prefs(context).edit().clear().apply()
+        }
         NotificationManagerCompat.from(context).cancelAll()
     }
 
@@ -148,7 +168,7 @@ object TodoReminders {
 class TodoReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            ACTION_FIRE -> TodoReminders.fire(context, intent)
+            ACTION_FIRE -> TodoReminders.alarm(context, intent)
             ACTION_SNOOZE -> {
                 val path = intent.getStringExtra(EXTRA_PATH) ?: return
                 val raw = intent.getStringExtra(EXTRA_RAW) ?: return

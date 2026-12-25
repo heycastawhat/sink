@@ -8,11 +8,9 @@ import java.time.LocalDateTime
 
 class TodoRemindersTest {
     @Test
-    fun aDueReminderSurvivesUntilItsTodoGoes() {
-        assertEquals(
-            setOf("late", "next"),
-            trackedReminders(before = setOf("late", "ticked"), upcoming = setOf("next"), open = setOf("late", "next", "never")),
-        )
+    fun aReminderMissedWhileThePhoneWasOffIsStillSet() {
+        val todos = mapOf("missed" to 5L, "shown" to 5L, "next" to 20L)
+        assertEquals(setOf("missed", "next"), dueReminders(todos, waiting = setOf("missed", "ticked"), now = 10) { it }.keys)
     }
 
     @Test
