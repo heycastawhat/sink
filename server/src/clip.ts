@@ -123,14 +123,33 @@ export function fragmentMarkdown(html: string, url: string): string {
   return htmlToMarkdown(parseHTML(`<html><body>${html}</body></html>`).document.body as any, url);
 }
 
+// Finding the article takes time by the square of how deep elements nest (1000 unclosed <div>s, 5 kB, took half a
+// minute) and the whole server waits for it. Real pages nest a few dozen deep.
+const MAX_DEPTH = 200;
+const MAX_ELEMENTS = 50_000;
+type Tree = { children: ArrayLike<Tree> };
+function checkSize(root: Tree) {
+  let level = [root];
+  for (let depth = 0, count = 0; level.length; depth++) {
+    count += level.length;
+    if (depth > MAX_DEPTH || count > MAX_ELEMENTS) throw new ClipError(413, "that page is too complicated to clip");
+    level = level.flatMap((el) => Array.from(el.children));
+  }
+}
+
 /** The page's main article as a title and markdown. Falls back to the page's plain text when nothing looks like an article. */
 export function extractArticle(html: string, url: string): { title: string; markdown: string } {
-  const { document } = parseHTML(html);
-  const pageTitle = document.title?.trim();
+  let { document } = parseHTML(html);
+  // The parser needs the <html> and <body> that a page may leave out.
+  if (document.documentElement?.nodeName.toLowerCase() !== "html" || !document.querySelector("body")) document = parseHTML(`<html><body>${html}</body></html>`).document;
+  const pageTitle = (document.title || document.querySelector("title")?.textContent)?.trim();
+  const base = document.querySelector("base[href]")?.getAttribute("href");
+  const links = base && URL.canParse(base, url) ? new URL(base, url).href : url;
+  checkSize(document.documentElement);
   const article = new Readability(document as any).parse();
   const title = (article?.title || pageTitle || new URL(url).hostname).replace(/\s+/g, " ").trim();
   let markdown = article?.content
-    ? htmlToMarkdown(parseHTML(`<html><body>${article.content}</body></html>`).document.body as any, url)
+    ? htmlToMarkdown(parseHTML(`<html><body>${article.content}</body></html>`).document.body as any, links)
     : pageText(html).replace(/^Title: .*\n*/, "");
   // Readability usually drops the page's own h1; when it kept one, the note's title line replaces it.
   const first = markdown.match(/^# (.*)\n*/);
