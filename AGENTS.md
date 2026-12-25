@@ -43,7 +43,7 @@ database loses nothing a rescan can't rebuild.
   routes. `routes/share.ts` share links. `routes/events.ts` live change stream (SSE). `live.ts` live co-editing: one
   `Room` per open note holds a Yjs document; clients sync theirs with it over a WebSocket (signed in at `/api/live`,
   share links at `/api/public/share/<id>/live`; Bun.serve's `websocket` handlers are `liveSocket`), and it writes the
-  file a second after typing stops with the usual hash check. The document's state is kept in `live_docs` with the hash
+  file a second after typing stops (every ten seconds if it doesn't) with the usual hash check. The document's state is kept in `live_docs` with the hash
   of the file it matches, so after a restart clients sync into the same document instead of duplicating text. Outside
   edits (scan, REST, another device) are made as an edit on the document as of the room's last write and merged in,
   never a conflict. Share clients get a body-only document bridged to the full one both ways; their changes are checked
