@@ -101,7 +101,10 @@ private fun Pages(file: File) {
     DisposableEffect(renderer) { onDispose { renderer?.let { synchronized(it) { it.close() } } } }
     if (renderer == null) return EmptyState("Can't read this PDF", "It may be damaged or need a password. Try opening it in another app.", Icons.Outlined.PictureAsPdf)
     val sizes = remember(renderer) {
-        synchronized(renderer) { (0 until renderer.pageCount).map { i -> renderer.openPage(i).use { it.width.toFloat() / it.height } } }
+        synchronized(renderer) {
+            // A damaged page throws when opened. It stays blank, at the size of an A4 one, and the rest still show.
+            (0 until renderer.pageCount).map { i -> runCatching { renderer.openPage(i).use { it.width.toFloat() / it.height } }.getOrDefault(0.707f) }
+        }
     }
     BoxWithConstraints(Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 12.dp).clipToBounds()) {
         val width = constraints.maxWidth.coerceAtLeast(1)
