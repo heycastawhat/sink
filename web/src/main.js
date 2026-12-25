@@ -316,7 +316,8 @@ function applyRoute() {
   if (state.view === 'todos') notes.loadTodos();
   if (state.view === 'trash') notes.loadTrash();
   if (state.view === 'notes') {
-    notes.setFolder(state.folder);
+    // Opening a note from the grid leaves the folder as it was, and renderChrome has drawn the grid already.
+    if (viewChanged || !route.note) notes.setFolder(state.folder);
     if (viewChanged) {
       $('search').value = state.q = '';
       notes.setQuery('');
