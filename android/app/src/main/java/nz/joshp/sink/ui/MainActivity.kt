@@ -321,7 +321,7 @@ class MainActivity : ComponentActivity() {
     /** Text shared from another app that is nothing but a web address. */
     private fun sharedLink(intent: Intent): String? =
         if (intent.action != Intent.ACTION_SEND) null
-        else intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { Regex("https?://\\S+").matches(it) }
+        else intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()?.takeIf { Regex("https?://\\S+").matches(it) }
 
     /** A shared link is clipped on the server and the note opens; if that fails it becomes a plain note holding the link. */
     private fun handleSharedLink(intent: Intent) {
@@ -339,10 +339,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Shared text: the subject (a page title, say) as its heading. */
+    /** Shared text: the subject (a page title, say) as its heading. Styled text isn't a String, and reads as null when asked for as one. */
     private fun sharedText(intent: Intent): String {
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
-        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty().trim()
+        val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.trim().orEmpty()
         return if (subject.isNotEmpty() && subject != text) "# $subject\n\n$text\n" else if (text.isNotEmpty()) "$text\n" else ""
     }
 
