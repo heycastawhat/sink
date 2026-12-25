@@ -45,7 +45,7 @@ async function showNote(handle, notes, path) {
     const attachment = (name) => `${base}/attachment?path=${encodeURIComponent(path)}&name=${encodeURIComponent(name)}`;
     return {
       resolveEmbed: attachment,
-      resolveImage: (src) => (/^(https?:|data:)/i.test(src) ? src : attachment(decodeLink(src).replace(/^(\.\.\/)+/, '').split('/').pop())),
+      resolveImage: (src) => (/^(https?:|data:)/i.test(src) ? src : attachment(decodeLink(src).replace(/^(\.{1,2}\/)+/, ''))),
     };
   };
   // Links to notes that aren't published become their plain text, so they don't look like links that go nowhere, and

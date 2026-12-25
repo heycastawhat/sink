@@ -834,6 +834,34 @@ describe("notes", () => {
     });
   }
 
+  test("a share link shows images with a title, spaces or brackets in their path", async () => {
+    const token = await login();
+    mkdirSync(file("attachments"));
+    for (const name of ["a.png", "my photo.png", "b(1).png", "secret.png"]) writeFileSync(file(`attachments/${name}`), png);
+    await setup.vault.scan();
+    await send(token, "POST", "/api/notes", { title: "Pics", content: '![](attachments/a.png "A") ![x](<attachments/my photo.png>) ![](attachments/b(1).png)\n' });
+    const share = (await (await send(token, "POST", "/api/notes/share", { path: "Pics.md", editable: true })).json()) as any;
+    const status = async (name: string) => (await setup.app.request(`/api/public/share/${share.id}/attachment?name=${encodeURIComponent(name)}`)).status;
+    for (const name of ["attachments/a.png", "attachments/my photo.png", "attachments/b(1).png"]) expect(await status(name)).toBe(200);
+    // Nor can a visitor add one in those forms.
+    const { hash } = (await (await setup.app.request(`/api/public/share/${share.id}`)).json()) as any;
+    for (const content of ['![](attachments/secret.png "x")', "![](<attachments/secret.png>)", "![[secret.png|300]]", "![[secret.png#x]]"])
+      expect((await setup.app.request(`/api/public/share/${share.id}`, { method: "PUT", body: JSON.stringify({ content, base_hash: hash, name: "V" }) })).status).toBe(400);
+  });
+
+  test("a share link's visitor can't stall the server with unclosed brackets", async () => {
+    const token = await login();
+    await send(token, "POST", "/api/notes", { title: "Open", content: "hi\n" });
+    const share = (await (await send(token, "POST", "/api/notes/share", { path: "Open.md", editable: true })).json()) as any;
+    for (const content of ["![".repeat(20_000), "![[" + "a".repeat(40_000), "![](".repeat(20_000), "![[a|".repeat(20_000)]) {
+      const { hash } = (await (await setup.app.request(`/api/public/share/${share.id}`)).json()) as any;
+      const start = performance.now();
+      const res = await setup.app.request(`/api/public/share/${share.id}`, { method: "PUT", body: JSON.stringify({ content, base_hash: hash, name: "V" }) });
+      expect(res.status).toBe(200);
+      expect(performance.now() - start).toBeLessThan(1000);
+    }
+  });
+
   for (const how of ["created", "moved"]) {
     test(`a note ${how} where a shared one was removed outside Sink isn't public through the old link`, async () => {
       const token = await login();

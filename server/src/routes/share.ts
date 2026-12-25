@@ -104,11 +104,15 @@ export function shareRoutes(db: Database, vault: Vault) {
  * embeds, nothing else from the vault. An editable share also takes new text, which replaces the body and keeps the
  * frontmatter as it is.
  */
+// Every part is capped or stops at an opening bracket: a visitor's text full of unclosed ones mustn't take minutes.
+const EMBED =
+  /!\[\[([^[\]|#\n]{1,1100})(?:[|#][^[\]\n]{0,1100})?\]\]|!\[[^[\]\n]{0,1100}\]\((?:<([^<>\n]{1,1100})>|((?:[^()\s]|\([^()\s]{0,1100}\)){1,1100}))(?:[ \t]+(?:"[^"\n]{0,1100}"|'[^'\n]{0,1100}'))?\)/g;
+
 /** What a note embeds (![[name]] or ![](name)): all a public page may fetch besides the note itself. */
 export function embedsOf(content: string): Set<string> {
   return new Set(
-    [...content.matchAll(/!\[\[([^\]|#]+)[^\]]*\]\]|!\[[^\]]*\]\(<?([^)>\s]+)>?\)/g)].map((m) => {
-      let ref = (m[1] ?? m[2] ?? "").trim();
+    [...content.matchAll(EMBED)].map((m) => {
+      let ref = (m[1] ?? m[2] ?? m[3] ?? "").trim();
       try {
         ref = decodeURIComponent(ref);
       } catch {}

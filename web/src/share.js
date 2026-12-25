@@ -57,7 +57,7 @@ function mount(doc, readOnly, live = null) {
       if (/^https?:/i.test(target)) window.open(target, '_blank', 'noopener,noreferrer');
     },
     resolveEmbed: attachment,
-    resolveImage: (src) => (/^(https?:|data:)/i.test(src) ? src : attachment(decodeLink(src).replace(/^(\.\.\/)+/, '').split('/').pop())),
+    resolveImage: (src) => (/^(https?:|data:)/i.test(src) ? src : attachment(decodeLink(src).replace(/^(\.{1,2}\/)+/, ''))),
     linkTargets: () => [],
   });
 }
