@@ -8,6 +8,12 @@ import java.time.LocalDateTime
 
 class TodoRemindersTest {
     @Test
+    fun theSoonestRemindersAreSetFirstAndNotTooMany() {
+        val due = dueReminders((1..1_000).associate { "$it" to 2_000L - it }, waiting = emptySet(), now = 10) { it }
+        assertEquals((1_000L..1_399L).toList(), due.values.toList())
+    }
+
+    @Test
     fun aReminderMissedWhileThePhoneWasOffIsStillSet() {
         val todos = mapOf("missed" to 5L, "shown" to 5L, "next" to 20L)
         assertEquals(setOf("missed", "next"), dueReminders(todos, waiting = setOf("missed", "ticked"), now = 10) { it }.keys)

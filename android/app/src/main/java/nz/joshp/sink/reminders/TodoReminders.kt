@@ -15,6 +15,7 @@ import nz.joshp.sink.data.Api
 import nz.joshp.sink.data.ApiException
 import nz.joshp.sink.data.Settings
 import nz.joshp.sink.data.Todo
+import nz.joshp.sink.data.json
 import nz.joshp.sink.data.todos
 import nz.joshp.sink.data.toggleTodo
 import nz.joshp.sink.data.editTodo
@@ -38,10 +39,14 @@ internal fun serverNow(raw: String, remindAt: Long, now: Long): LocalDateTime? =
 
 /**
  * Alarms that should be set: those to come, and those due that haven't gone off ([waiting]), because Android is
- * running late or the phone was off. One already past when first seen isn't news.
+ * running late or the phone was off. One already past when first seen isn't news. Soonest first, and only as many as
+ * leave room under the 500 alarms Android allows an app; a later sync sets the rest.
  */
 internal fun <T> dueReminders(todos: Map<String, T>, waiting: Set<String>, now: Long, at: (T) -> Long): Map<String, T> =
-    todos.filter { (id, t) -> at(t) > now || id in waiting }
+    todos.filter { (id, t) -> at(t) > now || id in waiting }.entries.sortedBy { at(it.value) }.take(MAX_REMINDERS).associate { it.key to it.value }
+
+internal const val MAX_REMINDERS = 400
+private const val MAX_IDLE = 50
 
 /**
  * Alarms for todos with a due date or reminder time (`📅 2026-11-02`, `(@2026-11-02 18:00)`). The server works out
@@ -52,15 +57,17 @@ object TodoReminders {
     /** Alarms set that haven't gone off. ("scheduled", from older versions, also held ones that had.) */
     private const val WAITING = "waiting"
     private const val WINDOW_MS = 5 * 60 * 1000L
+    /** The todos those alarms are for, to set them again without a network. */
+    private const val SYNCED = "synced"
 
     private fun id(t: Todo) = t.key.hashCode()
 
-    private fun fireIntent(context: Context, t: Todo): PendingIntent =
+    private fun fireIntent(context: Context, t: Todo, action: String): PendingIntent =
         PendingIntent.getBroadcast(
             context,
             id(t),
             Intent(context, TodoReminderReceiver::class.java)
-                .setAction(TodoReminderReceiver.ACTION_FIRE)
+                .setAction(action)
                 .putExtra(TodoReminderReceiver.EXTRA_PATH, t.path)
                 .putExtra(TodoReminderReceiver.EXTRA_LINE, t.line)
                 .putExtra(TodoReminderReceiver.EXTRA_RAW, t.raw)
@@ -75,13 +82,29 @@ object TodoReminders {
         val todos = api.todos("open").todos
         // Signed out while waiting: these aren't this phone's reminders any more.
         if (Settings(context).session()?.token != api.token) return
+        schedule(context, todos)
+    }
+
+    /** Puts the alarms back after a reboot or an update, from what was last synced: there may be no network for a while. */
+    fun restore(context: Context) {
+        val synced = prefs(context).getString(SYNCED, null) ?: return
+        runCatching { json.decodeFromString<List<Todo>>(synced) }.onSuccess { schedule(context, it) }
+    }
+
+    private fun schedule(context: Context, todos: List<Todo>) {
         val am = context.getSystemService(AlarmManager::class.java)
         synchronized(this) {
             val before = waiting(context)
             val due = dueReminders(todos.filter { it.remindAt != null }.associateBy { "${id(it)}" }, before, System.currentTimeMillis()) { it.remindAt!! }
-            for (t in due.values) am.setWindow(AlarmManager.RTC_WAKEUP, t.remindAt!!, WINDOW_MS, fireIntent(context, t))
+            due.values.forEachIndexed { i, t ->
+                am.setWindow(AlarmManager.RTC_WAKEUP, t.remindAt!!, WINDOW_MS, fireIntent(context, t, TodoReminderReceiver.ACTION_FIRE))
+                // Doze holds that one back, and lets this one through, which can be late otherwise. The first to go off
+                // shows the reminder (see [alarm]).
+                if (i < MAX_IDLE) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t.remindAt!!, fireIntent(context, t, TodoReminderReceiver.ACTION_FIRE_IDLE))
+            }
             for (gone in before - due.keys) cancel(context, am, gone)
             setWaiting(context, due.keys)
+            prefs(context).edit().putString(SYNCED, json.encodeToString(due.values.toList())).apply()
         }
     }
 
@@ -104,10 +127,11 @@ object TodoReminders {
     }
 
     private fun cancel(context: Context, am: AlarmManager, scheduled: String) {
-        PendingIntent.getBroadcast(
+        val id = scheduled.toIntOrNull() ?: return
+        for (action in listOf(TodoReminderReceiver.ACTION_FIRE, TodoReminderReceiver.ACTION_FIRE_IDLE)) PendingIntent.getBroadcast(
             context,
-            scheduled.toIntOrNull() ?: return,
-            Intent(context, TodoReminderReceiver::class.java).setAction(TodoReminderReceiver.ACTION_FIRE),
+            id,
+            Intent(context, TodoReminderReceiver::class.java).setAction(action),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
         )?.let { am.cancel(it); it.cancel() }
     }
@@ -118,6 +142,7 @@ object TodoReminders {
         synchronized(this) {
             for (id in waiting(context)) cancel(context, am, id)
             setWaiting(context, emptySet())
+            prefs(context).edit().remove(SYNCED).apply()
         }
         NotificationManagerCompat.from(context).cancelAll()
     }
@@ -171,7 +196,7 @@ object TodoReminders {
 class TodoReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            ACTION_FIRE -> TodoReminders.alarm(context, intent)
+            ACTION_FIRE, ACTION_FIRE_IDLE -> TodoReminders.alarm(context, intent)
             ACTION_SNOOZE -> {
                 val path = intent.getStringExtra(EXTRA_PATH) ?: return
                 val raw = intent.getStringExtra(EXTRA_RAW) ?: return
@@ -222,6 +247,7 @@ class TodoReminderReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_FIRE = "nz.joshp.sink.todo.FIRE"
+        const val ACTION_FIRE_IDLE = "nz.joshp.sink.todo.FIRE_IDLE"
         const val ACTION_DONE = "nz.joshp.sink.todo.DONE"
         const val ACTION_SNOOZE = "nz.joshp.sink.todo.SNOOZE"
         const val EXTRA_UNTIL = "until"
