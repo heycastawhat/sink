@@ -169,3 +169,46 @@ s.it("clicking a [text][ref] link in a note that starts with an address opens no
   await page.locator("#note-editor .cm-link-text", { hasText: "docs" }).click();
   expect(await page.evaluate(() => (window as any).opened)).toEqual([]);
 });
+
+s.it("an image still uploading when its note is left lands in the note", async () => {
+  await s.sink.note("Editor/Left.md", "# Left\n\nbefore\n\nafter\n");
+  for (const kind of ["open", "changed", "new"]) {
+    const page = await s.browser.open(kind === "new" ? "#/notes" : "#/n/Editor/Left.md");
+    // Uploads wait until the note has been left.
+    await page.evaluate(() => {
+      const real = window.fetch;
+      const gate = new Promise<void>((resolve) => ((window as any).release = resolve));
+      window.fetch = (async (input: any, init: any) => {
+        if (String(input?.url ?? input).includes("/notes/attachments")) await gate;
+        return real(input, init);
+      }) as typeof fetch;
+    });
+    if (kind === "new") await page.keyboard.press("n");
+    await page.locator("#note-editor .cm-content").waitFor();
+    if (kind === "open") {
+      await page.locator("#note-editor .cm-line", { hasText: "before" }).click();
+      await page.keyboard.press("End");
+    }
+    await page.evaluate(
+      ([b64, name]) => {
+        const data = new DataTransfer();
+        data.items.add(new File([Uint8Array.from(atob(b64!), (c) => c.charCodeAt(0))], name!, { type: "image/png" }));
+        document.querySelector("#note-editor .cm-content")!.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      },
+      [PNG, `left-${kind}.png`],
+    );
+    await page.evaluate(() => (location.hash = "#/notes"));
+    await page.locator("#note-screen").waitFor({ state: "hidden" });
+    if (kind === "changed") {
+      const { content, hash } = await s.sink.api("/notes/file?path=Editor%2FLeft.md");
+      await s.sink.api("/notes/file?path=Editor%2FLeft.md", { method: "PUT", json: { content: `${content}more\n`, base_hash: hash } });
+    }
+    await page.evaluate(() => (window as any).release());
+    await eventually(() => {
+      const all = s.sink.files().filter((f) => f.endsWith(".md")).map((f) => s.sink.read(f)!);
+      if (kind === "new") expect(all).toContain("![[left-new.png]]\n");
+      else if (kind === "open") expect(all).toContain("# Left\n\nbefore\n![[left-open.png]]\n\n\nafter\n");
+      else expect(all).toContain("# Left\n\nbefore\n![[left-open.png]]\n\n\nafter\nmore\n\n![[left-changed.png]]\n");
+    });
+  }
+});

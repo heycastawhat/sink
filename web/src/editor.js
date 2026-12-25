@@ -1071,6 +1071,7 @@ function pasteLink(e, view) {
  *  path                          this note's path (so an embed never shows it inside itself)
  *  linkTargets() -> [{label, detail}]  for [[ completion
  *  uploadFile(file) -> Promise<string>  pasted/dropped file; returns the text to insert
+ *  onLateEmbed(note, embed, before, after) -> Promise  a file finished uploading after destroy(note): the text without and with it
  */
 export function createEditor(opts) {
   const embedCache = opts.embedCache ?? new Map();
@@ -1148,6 +1149,15 @@ export function createEditor(opts) {
     view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length } });
   };
 
+  // A file's embed, once it's uploaded. The note may have closed meanwhile: its text still takes the embed, but only
+  // the page can save that.
+  let left = null;
+  const insertUploaded = async (view, text, pos) => {
+    const before = view.state.doc.toString();
+    insertEmbed(view, text, pos);
+    if (left) await opts.onLateEmbed?.(left, text, before, view.state.doc.toString());
+  };
+
   // Where dropped files go, kept in step with edits made while they upload (and each one goes after the last).
   const drops = new Set();
   const insertFiles = async (view, files, pos) => {
@@ -1157,7 +1167,7 @@ export function createEditor(opts) {
     for (const file of files) {
       try {
         const text = await opts.uploadFile(file);
-        insertEmbed(view, text, drop.pos);
+        await insertUploaded(view, text, drop.pos);
       } catch (err) {
         opts.onError?.(err);
       }
@@ -1274,7 +1284,7 @@ export function createEditor(opts) {
             // Without an uploader (an older Android app) leave the paste to the browser rather than swallow the image.
             if (!files.length || !opts.uploadFile) {
               // An image copied from a web page arrives as HTML with no file: fetch it and upload it like a pasted one.
-              if (pasteHtmlImage(e, { uploadFile: opts.uploadFile, insert: (text) => insertEmbed(view, text), onError: opts.onError })) return true;
+              if (pasteHtmlImage(e, { uploadFile: opts.uploadFile, insert: (text) => insertUploaded(view, text).catch((err) => opts.onError?.(err)), onError: opts.onError })) return true;
               return pasteLink(e, view);
             }
             e.preventDefault();
@@ -1361,6 +1371,10 @@ export function createEditor(opts) {
     insertEmbed: (text) => insertEmbed(view, text),
     /** Uploads files and puts their embeds at the cursor, as a paste or drop does. */
     insertFiles: (files) => insertFiles(view, files),
-    destroy: () => view.destroy(),
+    /** `note`: whatever onLateEmbed needs to find the note again. */
+    destroy(note) {
+      left = note;
+      view.destroy();
+    },
   };
 }
