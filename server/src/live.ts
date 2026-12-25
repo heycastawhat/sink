@@ -108,7 +108,7 @@ const JOINED = /^\uFEFF?---\r?\n(?=[\w-]+:)[\s\S]*?\n---/;
 /** How much of the start of a note its share link leaves out, going by the text alone. */
 const hiddenIn = (s: string) => frontmatterLength(s) || (JOINED.exec(s)?.[0].length ?? 0);
 
-/** Whether `text` still has something of the properties `block` had: how they start or end, or a line of them. */
+/** Whether `text` still has something of the properties in `block`: how they start or end, or a line of them. */
 function keepsSome(text: string, block: string): boolean {
   let start = 0;
   while (start < text.length && text[start] === block[start]) start++;
@@ -249,7 +249,7 @@ export class Room {
   /** How much of the start of the text share links don't get, now and in the file as last written. */
   private hidden = 0;
   private savedHidden = 0;
-  /** The properties when they were last whole, and as positions in the document, their last letter and the body's first (see measure). */
+  /** What's hidden, and as positions in the document, their last letter and the body's first (see measure). */
   private block = "";
   private blockEnd: Y.RelativePosition | null = null;
   private bodyStart: Y.RelativePosition | null = null;
@@ -365,7 +365,7 @@ export class Room {
 
   private setHidden(hidden: number) {
     this.hidden = hidden;
-    if (frontmatterLength(this.str) === hidden || !keepsSome(this.str.slice(0, hidden), this.block)) this.block = this.str.slice(0, hidden);
+    this.block = this.str.slice(0, hidden);
     this.blockEnd = hidden ? Y.createRelativePositionFromTypeIndex(this.text, hidden, -1) : null;
     if (!this.block || !this.bodyStart || indexOf(this.bodyStart, this.doc) < hidden) this.bodyStart = Y.createRelativePositionFromTypeIndex(this.text, hidden);
   }
