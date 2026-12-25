@@ -166,6 +166,7 @@ import nz.joshp.sink.data.NoteSaver
 import nz.joshp.sink.data.LiveHandoff
 import nz.joshp.sink.data.frontmatterMeta
 import nz.joshp.sink.data.LiveSocket
+import nz.joshp.sink.data.liveCloseStatus
 import nz.joshp.sink.data.LiveState
 import nz.joshp.sink.data.MetaChange
 import nz.joshp.sink.data.MetaResult
@@ -591,7 +592,7 @@ fun NoteScreen(
                 override fun opened() = send("window.sink.live.opened()")
                 override fun text(text: String) = send("window.sink.live.text(${JsonPrimitive(text)})")
                 override fun binary(bytes: ByteString) = send("window.sink.live.binary('${bytes.base64()}')")
-                override fun closed(status: Int) = send("window.sink.live.closed($status)")
+                override fun closed(status: Int, fromSink: Boolean) = send("window.sink.live.closed(${liveCloseStatus(status, fromSink, live.state.bound)})")
             })
         }
     }
@@ -642,6 +643,26 @@ fun NoteScreen(
         }
     }
 
+    fun readAndSave(w: WebView, then: () -> Unit, saveLatest: () -> Unit = ::saveInBackground) {
+        val previous = ed.current
+        val hash = ed.hash
+        val finish: (String) -> Unit = { latest ->
+            if (ed.hash == hash || latest != previous) ed.current = latest
+            saveLatest()
+            then()
+        }
+        val base = live.retiredBase
+        if (base != null && base.first == ed.path && base.second == hash) {
+            w.evaluateJavascript("window.sink.retiredEdit()") { raw ->
+                val retired = raw?.let { runCatching { json.decodeFromString<RetiredEdit>(it) }.getOrNull() }
+                retired?.live?.let { ed.retireLive(base.first, base.second, it) }
+                finish(retired?.text ?: ed.current)
+            }
+        } else {
+            readEditorText({ ed.current }, { script, done -> w.evaluateJavascript(script) { done(it) } }, finish)
+        }
+    }
+
     fun onLive(raw: String) {
         val s = runCatching { json.decodeFromString<LiveState>(raw) }.getOrNull() ?: return
         live.state = s
@@ -660,9 +681,13 @@ fun NoteScreen(
             }
             return
         }
-        if (s.unavailable && !s.bound) {
+        if (s.unavailable) {
             exitLive()
-            if (ed.dirty) scheduleSave()
+            val w = web
+            if (s.bound && w != null) {
+                // Refused on the way back in (signed out, say): the page has what it couldn't send, and what it's based on.
+                readAndSave(w, { if (!saveLock.isLocked) status = if (ed.dirty) "Editing…" else "Saved" })
+            } else if (ed.dirty) scheduleSave()
             return
         }
         if (s.bound) ed.deletedLiveNote = false
@@ -696,26 +721,6 @@ fun NoteScreen(
                     }
                 }
             }
-        }
-    }
-
-    fun readAndSave(w: WebView, then: () -> Unit, saveLatest: () -> Unit = ::saveInBackground) {
-        val previous = ed.current
-        val hash = ed.hash
-        val finish: (String) -> Unit = { latest ->
-            if (ed.hash == hash || latest != previous) ed.current = latest
-            saveLatest()
-            then()
-        }
-        val base = live.retiredBase
-        if (base != null && base.first == ed.path && base.second == hash) {
-            w.evaluateJavascript("window.sink.retiredEdit()") { raw ->
-                val retired = raw?.let { runCatching { json.decodeFromString<RetiredEdit>(it) }.getOrNull() }
-                retired?.live?.let { ed.retireLive(base.first, base.second, it) }
-                finish(retired?.text ?: ed.current)
-            }
-        } else {
-            readEditorText({ ed.current }, { script, done -> w.evaluateJavascript(script) { done(it) } }, finish)
         }
     }
 

@@ -75,6 +75,10 @@ class Api(private val session: Session) {
         Http.client.newCall(req).execute().use { res ->
             val body = res.body.string()
             if (!res.isSuccessful) {
+                // Sink says so in JSON. A proxy's own 404, while the server behind it restarts, isn't about the note.
+                if (res.code == 404 && runCatching { json.parseToJsonElement(body) is JsonObject }.getOrDefault(false).not()) {
+                    throw IOException("Can't reach the server")
+                }
                 val msg = runCatching { json.decodeFromString<ErrorResponse>(body).error }.getOrNull()
                 throw ApiException(res.code, msg ?: "HTTP ${res.code}", body)
             }
