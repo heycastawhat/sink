@@ -2,7 +2,7 @@
 // a toolbar over the table adds, removes and aligns rows and columns, and Enter after a `| header |` line or a paste
 // of spreadsheet cells starts a table.
 import { redo, undo } from '@codemirror/commands';
-import { EditorSelection, StateEffect, StateField } from '@codemirror/state';
+import { EditorSelection, EditorState, StateEffect, StateField } from '@codemirror/state';
 import { EditorView, showTooltip } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
 import { cellSpans, normalizeLineEndings, tableCells } from './util.js';
@@ -10,7 +10,7 @@ import { cellSpans, normalizeLineEndings, tableCells } from './util.js';
 const cellsOf = (text) => cellSpans(text).map(([a, b]) => text.slice(a, b).trim());
 
 /** The Table node around `pos`, excluding quotes and list markers just like the preview widget. */
-function tableNode(state, pos) {
+export function tableNode(state, pos) {
   for (const side of [-1, 1]) {
     let table = null;
     for (let n = syntaxTree(state).resolveInner(pos, side); n; n = n.parent) {
@@ -375,4 +375,29 @@ const toolbar = StateField.define({
   provide: (f) => showTooltip.from(f),
 });
 
-export const tableEditing = [activeCell, toolbar, tablePaste];
+/** The line breaks text at the caret needs first, when the caret is right under a table (or at its very end). */
+function gapUnder(state) {
+  const { head, empty } = state.selection.main;
+  const line = state.doc.lineAt(head);
+  if (!empty || head !== line.to || state.readOnly || state.field(activeCell)) return '';
+  const end = line.length ? head : line.from - 1;
+  return end > 0 && tableNode(state, end)?.to === end ? (line.length ? '\n\n' : '\n') : '';
+}
+
+// Markdown reads a line right under a table as another row, so the first letter typed there would jump into the table
+// and take the caret with it. It gets a blank line first.
+const typeUnder = [
+  EditorState.transactionFilter.of((tr) => {
+    const insert = tr.isUserEvent('input.type') && gapUnder(tr.startState);
+    return insert ? [tr, { changes: { from: tr.startState.selection.main.head, insert }, sequential: true }] : tr;
+  }),
+  // Before an input method starts on a word: moving the text it's composing would cut the word off.
+  EditorView.domEventHandlers({
+    compositionstart(_e, view) {
+      const insert = gapUnder(view.state);
+      if (insert) view.dispatch({ ...view.state.replaceSelection(insert), userEvent: 'input' });
+    },
+  }),
+];
+
+export const tableEditing = [activeCell, toolbar, tablePaste, typeUnder];

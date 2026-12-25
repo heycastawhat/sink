@@ -23,7 +23,7 @@ import { buzz } from './haptics.js';
 import { pasteHtmlImage } from './paste-image.js';
 import { inlineHtml, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
-import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter } from './table-edit.js';
+import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode } from './table-edit.js';
 
 const highlight = HighlightStyle.define([
   { tag: t.heading1, class: 'cm-h1' },
@@ -88,17 +88,26 @@ class BulletWidget extends WidgetType {
 }
 
 class ImageWidget extends WidgetType {
-  constructor(src, alt) {
+  /** `href`: where a picture inside a link (`[![](a.png)](url)`) goes when clicked. */
+  constructor(src, alt, href) {
     super();
     this.src = src;
     this.alt = alt;
+    this.href = href;
   }
   eq(other) {
-    return other.src === this.src;
+    return other.src === this.src && other.href === this.href;
+  }
+  ignoreEvent() {
+    return !this.href;
   }
   toDOM() {
     const wrap = document.createElement('span');
     wrap.className = 'cm-embed';
+    if (this.href) {
+      wrap.classList.add('cm-link-text');
+      wrap.dataset.href = this.href;
+    }
     const img = document.createElement('img');
     img.alt = this.alt;
     img.loading = 'lazy';
@@ -196,10 +205,11 @@ class PropertiesWidget extends WidgetType {
     box.className = 'cm-properties';
     const rows = [];
     for (const line of this.yaml.split('\n')) {
-      const kv = /^([\w-]+):\s*(.*)$/.exec(line);
-      const item = /^\s+-\s+(.*)$/.exec(line);
-      if (kv) rows.push([kv[1], kv[2] ? [kv[2]] : []]);
-      else if (item && rows.length) rows[rows.length - 1][1].push(item[1]);
+      // A list's items may sit at the same indent as its key, and a key may have spaces or any script's letters.
+      const item = /^\s*-\s+(.*)$/.exec(line);
+      const kv = /^([^\s#:][^:]*):\s*(.*)$/.exec(line);
+      if (item && rows.length) rows[rows.length - 1][1].push(item[1]);
+      else if (kv) rows.push([kv[1], kv[2] ? [kv[2]] : []]);
     }
     // The app shows these itself (the note's colour, the pin), so they'd only be noise here; they stay in the YAML.
     const shown = rows.filter(([key]) => key !== 'color' && key !== 'pinned');
@@ -290,12 +300,13 @@ function pluginBlocksDeco(state) {
     enter(node) {
       if (node.name !== 'FencedCode') return;
       let lang = '';
-      let body = null;
+      // One piece per line inside a list or quote, whose indent or "> " isn't part of the code.
+      let source = '';
       const c = node.node.cursor();
       if (c.firstChild()) {
         do {
           if (c.name === 'CodeInfo') lang = state.sliceDoc(c.from, c.to).trim().toLowerCase();
-          if (c.name === 'CodeText') body = [c.from, c.to];
+          if (c.name === 'CodeText') source += state.sliceDoc(c.from, c.to);
         } while (c.nextSibling());
       }
       if (!registry.codeBlocks.has(lang)) return false;
@@ -303,7 +314,6 @@ function pluginBlocksDeco(state) {
       const to = state.doc.lineAt(node.to).to;
       // Editing inside it (or right at its edges): show the source.
       if (sel.some((r) => r.to >= from && r.from <= to)) return false;
-      const source = body ? state.sliceDoc(body[0], body[1]) : '';
       ranges.push(Decoration.replace({ widget: new PluginBlockWidget(lang, source), block: true }).range(from, to));
       return false;
     },
@@ -335,7 +345,7 @@ class TableWidget extends WidgetType {
   toDOM(view) {
     const [head, delim, ...rows] = this.source.split('\n').filter((l) => l.trim());
     const align = tableCells(delim ?? '').map((d) => (/^:-+:$/.test(d) ? 'center' : /^-+:$/.test(d) ? 'right' : ''));
-    const cell = (tag, text, i) => `<${tag}${align[i] ? ` style="text-align:${align[i]}"` : ''}>${inlineHtml(text)}</${tag}>`;
+    const cell = (tag, text, i) => `<${tag}${align[i] ? ` style="text-align:${align[i]}"` : ''}>${inlineHtml(text, true)}</${tag}>`;
     const width = tableCells(head).length;
     const pad = (cells) => [...cells, ...Array(Math.max(0, width - cells.length)).fill('')].slice(0, width);
     const wrap = document.createElement('div');
@@ -369,7 +379,10 @@ function tablesDeco(state) {
       const to = state.doc.lineAt(node.to).to;
       const active = sel.some((r) => r.head >= from && r.head <= to) && state.field(activeCell);
       if (active || !sel.some((r) => r.to >= from && r.from < to)) {
-        ranges.push(Decoration.replace({ widget: new TableWidget(state.sliceDoc(from, to), active), block: true }).range(from, to));
+        // At the very end of the note an empty line stays under it: without one the caret has nowhere to be, and what's
+        // typed is lost.
+        const inclusiveEnd = state.readOnly || to < state.doc.length;
+        ranges.push(Decoration.replace({ widget: new TableWidget(state.sliceDoc(from, to), active), block: true, inclusiveEnd }).range(from, to));
       } else {
         // Being edited: monospace, so the columns table-edit.js pads line up.
         for (let n = state.doc.lineAt(from).number; n <= state.doc.lineAt(to).number; n++) ranges.push(tableLine.range(state.doc.line(n).from));
@@ -505,9 +518,12 @@ class NoteEmbedWidget extends WidgetType {
 function noteEmbedsDeco(state, opts) {
   const ranges = [];
   const sel = state.readOnly ? [] : state.selection.ranges;
-  for (let n = 1; n <= state.doc.lines; n++) {
-    const line = state.doc.line(n);
-    if (!line.text.includes('![[')) continue;
+  let next = 0;
+  for (const text of state.doc.iterLines()) {
+    const at = next;
+    next += text.length + 1;
+    if (!text.includes('![[')) continue;
+    const line = state.doc.lineAt(at);
     const m = /^\s*!\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]\s*$/.exec(line.text);
     const target = m?.[1].trim();
     if (!target || IMAGE_EXT.test(target) || line.from < frontmatterEnd(state) || inCode(state, line.from + line.text.indexOf('!'))) continue;
@@ -639,7 +655,9 @@ function formatLines(view, kind) {
     const [whole, indent] = line.text.match(LINE_START);
     return { from: line.from + indent.length, to: line.from + whole.length, insert: off ? '' : LINE_KINDS[kind](i) };
   });
-  view.dispatch(state.update({ changes, scrollIntoView: true, userEvent: 'input.format' }));
+  // A caret at the start of the line goes after the new marker, ready to type.
+  const selection = state.selection.map(state.changes(changes), 1);
+  view.dispatch(state.update({ changes, selection, scrollIntoView: true, userEvent: 'input.format' }));
 }
 
 /** Wraps the selection in a mark (bold, italic, …) or takes it off; with nothing selected the caret goes in between. */
@@ -729,6 +747,8 @@ function commandContext(view, opts) {
     /** Inserts text at the cursor (on its own line if it starts with a block like ``` or - [ ]). */
     insert(text) {
       const at = view.state.selection.main.head;
+      const line = view.state.doc.lineAt(at);
+      if (/^(```|~~~|- )/.test(text) && line.text.slice(0, at - line.from).trim()) text = `\n${text}`;
       view.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, scrollIntoView: true });
       view.focus();
     },
@@ -756,6 +776,12 @@ function livePreview(opts) {
     const ranges = [];
     const add = (from, to, deco) => ranges.push({ from, to, deco });
     const lineOf = (pos) => state.doc.lineAt(pos).number;
+    // Labels with a `[label]: url` line. Any other `[text]` parses as a link too, but is only text (`list[0]`, `[sic]`).
+    let labels = null;
+    const defined = (label) => {
+      labels ??= new Set([...state.doc.toString().matchAll(/^ {0,3}\[([^\]\n]+)\]:/gm)].map((m) => m[1].trim().toLowerCase()));
+      return labels.has(label.trim().toLowerCase());
+    };
 
     // YAML frontmatter isn't markdown (its closing --- would read as a heading underline): show it as quiet properties.
     const fmEnd = frontmatterEnd(state);
@@ -797,6 +823,7 @@ function livePreview(opts) {
               if (c.firstChild()) {
                 do {
                   if (c.name === 'CodeMark' || c.name === 'CodeInfo') add(c.from, c.to, Decoration.replace({}));
+                  else if (c.name === 'QuoteMark') add(c.from, state.sliceDoc(c.to, c.to + 1) === ' ' ? c.to + 1 : c.to, Decoration.replace({}));
                 } while (c.nextSibling());
               }
             }
@@ -848,30 +875,36 @@ function livePreview(opts) {
           // So does `![[embed]]` (as an image of a link): that pass shows the picture.
           if (name === 'Image' && state.sliceDoc(node.from, node.from + 3) === '![[') return false;
           // A callout's `[!type]` reads as a link too; the Blockquote branch above deals with it.
-          if (name === 'Link' && state.sliceDoc(node.from, node.from + 2) === '[!') return false;
+          if (name === 'Link' && /^\[!\w+\]$/.test(state.sliceDoc(node.from, node.to))) return false;
           if (name === 'Link' || name === 'Image') {
             // [text](url): keep the text, hide the brackets and url.
             const marks = [];
             let url = null;
+            let label = '';
             const c = node.node.cursor();
             if (c.firstChild()) {
               do {
                 if (c.name === 'LinkMark') marks.push([c.from, c.to]);
-                if (c.name === 'URL') url = [c.from, c.to];
+                // `<…>` around an address (one with spaces, say) isn't part of it.
+                if (c.name === 'URL') url = state.sliceDoc(c.from, c.to).replace(/^<(.*)>$/, '$1');
+                if (c.name === 'LinkLabel') label = state.sliceDoc(c.from + 1, c.to - 1);
               } while (c.nextSibling());
             }
             if (name === 'Image' && url) {
-              const src = state.sliceDoc(url[0], url[1]);
-              const resolved = opts.resolveImage?.(src) ?? src;
-              add(node.from, node.to, Decoration.replace({ widget: new ImageWidget(resolved, '') }));
+              const resolved = opts.resolveImage?.(url) ?? url;
+              const link = node.node.parent.name === 'Link' && node.node.parent.getChild('URL');
+              const href = link ? state.sliceDoc(link.from, link.to) : undefined;
+              add(node.from, node.to, Decoration.replace({ widget: new ImageWidget(resolved, '', href) }));
               return false;
             }
+            if (marks.length >= 2 && !url && !defined(label || state.sliceDoc(marks[0][1], marks[1][0]))) return;
             if (marks.length >= 2) {
               add(marks[0][0], marks[0][1], Decoration.replace({}));
               add(marks[1][0], node.to, Decoration.replace({}));
-              add(marks[0][1], marks[1][0], Decoration.mark({ class: 'cm-link-text', attributes: url ? { 'data-href': state.sliceDoc(url[0], url[1]) } : {} }));
+              add(marks[0][1], marks[1][0], Decoration.mark({ class: 'cm-link-text', attributes: url ? { 'data-href': url } : {} }));
             }
-            return false;
+            // Into the link's text, for its own bold or picture.
+            return;
           }
         },
       });
@@ -884,7 +917,8 @@ function livePreview(opts) {
       // [ \t], not \s: a field never runs onto the next line.
       for (const m of text.matchAll(/(?:[📅⏳🛫✅➕❌]\uFE0F?[ \t]*\d{4}-\d{2}-\d{2}|\(@\d{4}-\d{2}-\d{2}(?:[ T]\d{1,2}:\d{2})?\)|[⏫🔼🔽🔺⏬]\uFE0F?|🔁\uFE0F?[ \t]*every[^📅⏳🛫✅➕❌⏫🔼🔽🔺⏬(\n]*)/gu)) {
         const start = base + m.index;
-        if (inCode(state, start)) continue;
+        // Only in a todo: anywhere else 🔼 is just an arrow.
+        if (inCode(state, start) || !/^[\s>]*(?:[-*+]|\d+[.)])\s+\[.\]\s/u.test(state.doc.lineAt(start).text)) continue;
         const field = m[0].trimEnd();
         if (active.has(lineOf(start))) add(start, start + field.length, Decoration.mark({ class: 'cm-taskfield' }));
         else {
@@ -910,7 +944,7 @@ function livePreview(opts) {
           add(start, end, Decoration.mark({ class: 'cm-wikilink', attributes: { 'data-link': target } }));
         }
       }
-      for (const m of text.matchAll(/==([^=\n]+)==/g)) {
+      for (const m of text.matchAll(/==(?=\S)([^=\n]*[^=\s])==/g)) {
         const start = base + m.index;
         if (inCode(state, start)) continue;
         if (!active.has(lineOf(start))) {
@@ -947,15 +981,23 @@ function livePreview(opts) {
   return ViewPlugin.fromClass(
     class {
       constructor(view) {
-        this.decorations = build(view);
+        this.build(view);
       }
       update(u) {
         if (u.docChanged || u.viewportChanged || u.selectionSet || u.focusChanged || syntaxTree(u.startState) !== syntaxTree(u.state)) {
-          this.decorations = build(u.view);
+          this.build(u.view);
         }
       }
+      build(view) {
+        this.decorations = build(view);
+        this.checkboxes = this.decorations.update({ filter: (_from, _to, deco) => deco.spec.widget instanceof CheckboxWidget });
+      }
     },
-    { decorations: (v) => v.decorations },
+    {
+      decorations: (v) => v.decorations,
+      // A checkbox shows even on the caret's line, so the caret steps over it, never unseen into its `[ ]`.
+      provide: (plugin) => EditorView.atomicRanges.of((view) => view.plugin(plugin)?.checkboxes ?? Decoration.none),
+    },
   );
 }
 
@@ -1023,16 +1065,18 @@ export function createEditor(opts) {
   const embedCache = opts.embedCache ?? new Map();
   const completeLinks = (ctx) => {
     const m = ctx.matchBefore(/\[\[[^\]\n]*/);
-    if (!m || !opts.linkTargets) return null;
+    if (!m || !opts.linkTargets || inCode(ctx.state, m.from)) return null;
     return {
       from: m.from + 2,
-      // The closing ]] is often there already (typing [[ closes the brackets): use it rather than add another.
+      // The closing ]] is often there already (typing [[ closes the brackets): use it rather than add another. In a
+      // link that was there before, the rest of its old name goes and its #heading and |alias stay.
       options: opts.linkTargets().map((o) => ({
         label: o.label,
         detail: o.detail,
         apply: (view, _c, from, to) => {
-          const end = view.state.sliceDoc(to, to + 2) === ']]' ? to + 2 : to;
-          view.dispatch({ changes: { from, to: end, insert: `${o.label}]]` }, selection: { anchor: from + o.label.length + 2 } });
+          const rest = /^[^[\]|#]*?((?:#[^[\]|]*?)?(?:\\?\|[^[\]]*)?)\]\]/.exec(view.state.sliceDoc(to, view.state.doc.lineAt(to).to));
+          const insert = `${o.label}${rest?.[1] ?? ''}]]`;
+          view.dispatch({ changes: { from, to: to + (rest?.[0].length ?? 0), insert }, selection: { anchor: from + insert.length } });
         },
       })),
       validFor: /^[^\]\n]*$/,
@@ -1048,6 +1092,7 @@ export function createEditor(opts) {
     const m = ctx.matchBefore(/(?:^|\s)\/[\w-]*$/);
     if (!m) return null;
     const slash = m.from + m.text.indexOf('/');
+    if (inCode(ctx.state, slash)) return null;
     const typed = ctx.state.sliceDoc(slash + 1, ctx.pos).toLowerCase();
     // Just the "/": the menu is opening.
     if (!typed) buzz('tick');
@@ -1083,22 +1128,30 @@ export function createEditor(opts) {
   const insertEmbed = (view, text, pos) => {
     const at = pos ?? view.state.selection.main.head;
     const line = view.state.doc.lineAt(at);
-    const insert = (line.length && at === line.to ? '\n' : '') + text + '\n';
+    const table = tableNode(view.state, at);
+    // A line break would cut a table's row in two, a line right under a table is another row of it, and one right
+    // above it stops it being a table.
+    const inRow = table && at > table.from && at < table.to;
+    const under = table || (line.from > 0 && !line.length && tableNode(view.state, line.from - 1));
+    const insert = inRow ? text : (line.length && at === line.to ? '\n' : '') + (under && at >= under.to ? '\n' : '') + text + (table && at <= table.from ? '\n\n' : '\n');
     view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length } });
-    return at + insert.length;
   };
 
+  // Where dropped files go, kept in step with edits made while they upload (and each one goes after the last).
+  const drops = new Set();
   const insertFiles = async (view, files, pos) => {
     if (!opts.uploadFile || !files.length) return false;
+    const drop = { pos };
+    if (pos != null) drops.add(drop);
     for (const file of files) {
       try {
-        const end = insertEmbed(view, await opts.uploadFile(file), pos);
-        // The next one goes after it, not before.
-        if (pos != null) pos = end;
+        const text = await opts.uploadFile(file);
+        insertEmbed(view, text, drop.pos);
       } catch (err) {
         opts.onError?.(err);
       }
     }
+    drops.delete(drop);
     return true;
   };
 
@@ -1153,7 +1206,9 @@ export function createEditor(opts) {
         // writingsuggestions: no macOS/Chrome predicted words greyed in after the cursor (they look like note text).
         EditorView.contentAttributes.of({ spellcheck: 'true', autocapitalize: 'sentences', writingsuggestions: 'false', 'aria-label': 'Note text' }),
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) opts.onChange?.(u.state.doc.toString());
+          if (!u.docChanged) return;
+          for (const drop of drops) drop.pos = u.changes.mapPos(drop.pos, 1);
+          opts.onChange?.(u.state.doc.toString());
         }),
         EditorView.domEventHandlers({
           mousedown(e, view) {
@@ -1190,7 +1245,10 @@ export function createEditor(opts) {
               return true;
             }
             if (href && (modifier || !lineActive)) {
-              const url = href.dataset.href ?? href.textContent;
+              // From the text, not the element: a highlighted search word splits an address into several.
+              let node = syntaxTree(view.state).resolveInner(view.posAtDOM(href), 1);
+              while (node.parent && node.name !== 'URL') node = node.parent;
+              const url = href.dataset.href ?? view.state.sliceDoc(node.from, node.to);
               if (/^(https?:|mailto:)/i.test(url)) {
                 e.preventDefault();
                 opts.onOpenLink?.(url, { external: true });
@@ -1287,6 +1345,8 @@ export function createEditor(opts) {
     },
     /** Lights up these words instead (the search changed; none clears them). */
     setHighlight: (words) => view.dispatch({ effects: setHits.of(words) }),
+    /** Puts an embed on a line of its own at the cursor (or into the table cell the cursor is in). */
+    insertEmbed: (text) => insertEmbed(view, text),
     /** Uploads files and puts their embeds at the cursor, as a paste or drop does. */
     insertFiles: (files) => insertFiles(view, files),
     destroy: () => view.destroy(),

@@ -131,3 +131,30 @@ s.it("pasting an image file uploads it to attachments/ and embeds it in the note
   await eventually(async () => expect(await page.locator(".cm-embed img").evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1));
   expect((await s.sink.api(`/notes/attachment?name=${encodeURIComponent(name)}`)).length).toBeGreaterThan(0);
 });
+
+s.it("a picture inside a link opens the link", async () => {
+  await s.sink.note("Editor/Badge.md", "# Badge\n\n[![badge](/logo-192.png)](https://example.invalid/b)\n\nend\n");
+  const page = await s.browser.open("#/n/Editor/Badge.md");
+  await page.evaluate(() => {
+    (window as any).opened = [];
+    window.open = (url) => ((window as any).opened.push(String(url)), null);
+  });
+  await page.locator("#note-editor .cm-embed").dispatchEvent("mousedown");
+  expect(await page.evaluate(() => (window as any).opened)).toEqual(["https://example.invalid/b"]);
+});
+
+s.it("an address opens whole when a word of it is lit up by the search", async () => {
+  await s.sink.note("Editor/Address.md", "# Address\n\nGo to https://example.invalid/zebra/page now\n");
+  const page = await s.browser.open("#/notes");
+  await page.locator("#search").fill("zebra");
+  const card = page.locator(".note-card");
+  await eventually(async () => expect(await card.count()).toBe(1));
+  await card.click();
+  await page.locator("#note-editor .cm-search-hit").first().waitFor();
+  await page.evaluate(() => {
+    (window as any).opened = [];
+    window.open = (url) => ((window as any).opened.push(String(url)), null);
+  });
+  await page.locator("#note-editor .cm-url").first().click();
+  expect(await page.evaluate(() => (window as any).opened)).toEqual(["https://example.invalid/zebra/page"]);
+});

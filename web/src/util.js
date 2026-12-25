@@ -16,13 +16,14 @@ const hideEscapes = (s) => s.replace(/\\([!-/:-@[-`{-~])/g, (_, c) => String.fro
 /**
  * Inline markdown as card HTML: links as their (link-coloured) text, embeds and Tasks fields dropped, and bold, italic, strikethrough,
  * `code`, ==highlight== and #tags kept as formatting. Escapes first, so the formatting is the only markup.
+ * `whole` (a table in a note) drops nothing: an embed shows its name, and Tasks fields stay as typed.
  */
-export function inlineHtml(s) {
+export function inlineHtml(s, whole = false) {
   const plain = hideEscapes(s)
-    .replace(/!\[\[[^\]]*\]\]|!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/!\[\[([^\]]*)\]\]|!\[([^\]]*)\]\(([^)]*)\)/g, (_, name, alt, src) => (whole ? `\u0001${name ?? (alt || src)}\u0002` : ''))
     .replace(/\[\[([^\]|]+)\|?([^\]]*)\]\]/g, (_, a, b) => `\u0001${b || a.replace(/#.*/, '')}\u0002`)
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '\u0001$1\u0002')
-    .replace(/[📅⏳🛫✅➕❌]️?\s*\d{4}-\d{2}-\d{2}|\(@[^)]*\)|[⏫🔼🔽🔺⏬]️?|🔁️?\s*every[^📅⏳🛫✅➕❌\n]*/gu, '')
+    .replace(/[📅⏳🛫✅➕❌]️?\s*\d{4}-\d{2}-\d{2}|\(@\d{4}-\d{2}-\d{2}[^)]*\)|[⏫🔼🔽🔺⏬]️?|🔁️?\s*every[^📅⏳🛫✅➕❌\n]*/gu, (field) => (whole ? field : ''))
     .trim();
   // Code spans first, so nothing inside them is read as formatting.
   const code = [];
@@ -32,7 +33,7 @@ export function inlineHtml(s) {
     .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, (_, a, b) => `<b>${a ?? b}</b>`)
     .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\w)|(^|\W)_([^_\s][^_]*)_(?!\w)/g, (_, p1, a, p2, b) => `${p1 ?? p2}<i>${a ?? b}</i>`)
     .replace(/~~([^~]+)~~/g, '<s>$1</s>')
-    .replace(/==([^=]+)==/g, '<mark>$1</mark>')
+    .replace(/==(?=\S)([^=]*[^=\s])==/g, '<mark>$1</mark>')
     .replace(/(^|\s)(#[\p{L}_][\p{L}\p{N}_/-]*)/gu, '$1<span class="ln-tag">$2</span>')
     .replace(/\u0001([^\u0002]*)\u0002/g, '<span class="ln-link">$1</span>');
   return html

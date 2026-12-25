@@ -24,8 +24,10 @@ export function parseBoard(text) {
   const block = /```(compressed-json|json)\r?\n([\s\S]*?)\r?\n```/.exec(text.slice(from));
   let scene = { elements: [], appState: {}, files: {} };
   if (block) {
-    const raw = block[1] === 'compressed-json' ? LZString.decompressFromBase64(block[2].replace(/\s+/g, '')) : block[2];
     try {
+      const raw = block[1] === 'compressed-json' ? LZString.decompressFromBase64(block[2].replace(/\s+/g, '')) : block[2];
+      // Damaged data can decompress to null, which would open (and save) as an empty board.
+      if (!raw) throw new Error();
       scene = { ...scene, ...JSON.parse(raw) };
     } catch {
       throw new Error("This board's drawing data is damaged");
@@ -116,6 +118,7 @@ export function createBoard({ parent, text, onChange, attachmentUrl, upload, onE
   let cached = text;
   let stale = false;
   let lastVersion = sceneVersion(scene.elements);
+  let background = null;
   const uploading = new Set();
 
   const loadFiles = async (map) => {
@@ -170,10 +173,13 @@ export function createBoard({ parent, text, onChange, attachmentUrl, upload, onE
           tools: { image: !!upload },
         },
         onChange: (elements, appState, sceneFiles) => {
-          // Excalidraw calls this on every pointer move; only element edits count as changes.
+          // Excalidraw calls this on every pointer move; only element edits and a new canvas colour count as changes.
           const v = sceneVersion(elements);
-          if (v !== lastVersion) {
+          const color = appState.viewBackgroundColor;
+          background ??= color;
+          if (v !== lastVersion || color !== background) {
             lastVersion = v;
+            background = color;
             stale = true;
             onChange?.();
           }
@@ -199,7 +205,8 @@ export function createBoard({ parent, text, onChange, attachmentUrl, upload, onE
       cached = next;
       stale = false;
       lastVersion = sceneVersion(scene.elements);
-      api?.updateScene({ elements: scene.elements });
+      background = scene.appState?.viewBackgroundColor ?? background;
+      api?.updateScene({ elements: scene.elements, appState: { viewBackgroundColor: background } });
       loadFiles(files);
     },
     focus() {},

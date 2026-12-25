@@ -189,12 +189,8 @@ window.sink = {
   },
   insert(text) {
     if (!editor) return;
-    const view = editor.view;
-    const at = view.state.selection.main.head;
-    const line = view.state.doc.lineAt(at);
-    const insert = (line.length && at === line.to ? '\n' : '') + text + '\n';
-    view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length } });
-    view.focus();
+    editor.insertEmbed(text);
+    editor.view.focus();
   },
   /** Flushes the pending change now (the app calls this before leaving the screen). */
   getText() {
