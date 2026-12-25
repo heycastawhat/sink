@@ -1783,15 +1783,18 @@ function rememberTab() {
 let openSeq = 0;
 // A note is on its way: the desktop layouts keep the page hidden until it has loaded, and leaving meanwhile cancels it.
 let opening = false;
+// The open note is on its way out, but still up until its last save is through.
+let closing = false;
 export async function openNote(path, { line } = {}) {
   // Already open, unless another note is on its way in: then this one has to win, so it opens again.
-  if (screen.path === path && !$('note-screen').hidden && !opening) {
+  if (screen.path === path && !$('note-screen').hidden && !opening && !closing) {
     if (line != null) screen.editor.goToLine(line);
     return;
   }
   // A later open (a quick Back, a second click) wins; this one stops at its next await.
   const seq = ++openSeq;
   opening = true;
+  closing = false;
   const switching = tabbed() && screen.editor && screen.path !== path;
   let offline = false;
   const draft = rawUnsaved(path);
@@ -2080,7 +2083,7 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
   // A note still loading doesn't land on top of the draft.
   const seq = ++openSeq;
   const route = location.hash;
-  opening = false;
+  opening = closing = false;
   await closeEditor();
   if (seq !== openSeq || location.hash !== route) return;
   if (validDraftId(id)) {
@@ -2460,14 +2463,19 @@ export async function closeNote() {
   // A note still loading stays shut.
   const seq = ++openSeq;
   opening = false;
+  closing = true;
   if (desk() && !tabbed() && !noteHidden()) {
     // Shrinks back into its card while it still has its words; the editor goes once it's out of sight.
     const path = screen.path;
     await flush();
-    await morph(path, hideScreen);
+    // Another note opened meanwhile takes over the screen, and closes this one itself.
+    if (seq !== openSeq) return;
+    await morph(path, () => seq === openSeq && hideScreen());
+    if (seq !== openSeq) return;
   }
   await closeEditor();
   if (seq !== openSeq) return;
+  closing = false;
   hideScreen();
   loadNotes();
 }

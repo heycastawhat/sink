@@ -135,3 +135,37 @@ s.it("moving the open note keeps when it was opened, for Recent", async () => {
   await page.locator("m3e-snackbar", { hasText: "Archived" }).waitFor({ state: "attached" });
   expect(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem("sink:opened")!)))).toEqual(["Archive/Opened.md"]);
 });
+
+s.it("a note opened while the last one is still saving on its way out shows", async () => {
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "split" } });
+  await s.sink.note("Swap/A.md", "# A\n\naaa");
+  await s.sink.note("Swap/B.md", "# B\n\nbbb");
+  const context = await s.browser.profile();
+  let lag = 0;
+  await context.routeWebSocket(/\/api\//, (ws) => {
+    ws.connectToServer().onMessage(async (m) => {
+      await Bun.sleep(lag);
+      ws.send(m);
+    });
+  });
+  const page = await s.browser.page(context);
+  await page.goto(`${s.sink.url}/#/notes/Swap`);
+  // The other note, then the same one again.
+  for (const [next, text] of [["Swap/B.md", "bbb"], ["Swap/A.md", "aaa"]] as const) {
+    lag = 0;
+    await go(page, "#/n/Swap/A.md");
+    await page.locator(editor, { hasText: "aaa" }).waitFor();
+    await page.locator("#note-status", { hasText: "Saved" }).waitFor();
+    lag = 500;
+    await page.locator(editor).click();
+    await page.keyboard.type("typed ");
+    await go(page, "#/notes/Swap");
+    await Bun.sleep(100);
+    await go(page, `#/n/${next}`);
+    await Bun.sleep(2500);
+    expect(await page.locator("#note-screen").isVisible()).toBe(true);
+    expect(await page.locator(editor).innerText()).toContain(text);
+  }
+  expect(s.sink.read("Swap/A.md")!.split("typed")).toHaveLength(3);
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
+});
