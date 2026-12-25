@@ -109,8 +109,8 @@ class EditorConflictTest {
             SaveResult.Conflict(original.copy(path = path), copy.copy(path = "Folder/${copy.path}"), closing.current)
         }
 
-        NoteSaver.save(reopened.pendingEdit()!!, reopened.queued, createCopy)
-        NoteSaver.save(closing.pendingEdit()!!, closing.queued, createCopy)
+        NoteSaver.save(reopened.pendingEdit()!!, reopened.queued, write = createCopy)
+        NoteSaver.save(closing.pendingEdit()!!, closing.queued, write = createCopy)
 
         assertEquals(1, creates)
     }
@@ -135,8 +135,8 @@ class EditorConflictTest {
                 NoteSaver.completed.filterIsInstance<QueuedSave.Conflict>().first { it.edit.key == first.key }
             }
         }
-        val fromBack = NoteSaver.save(closing.pendingEdit()!!, closing.queued, createCopy)
-        val fromReopen = NoteSaver.save(reopened.pendingEdit()!!, reopened.queued, createCopy)
+        val fromBack = NoteSaver.save(closing.pendingEdit()!!, closing.queued, write = createCopy)
+        val fromReopen = NoteSaver.save(reopened.pendingEdit()!!, reopened.queued, write = createCopy)
 
         assertEquals(1, creates)
         assertEquals(fromBack, fromReopen)
@@ -145,5 +145,18 @@ class EditorConflictTest {
         reopened.adoptConflict(outcome.result())
         assertEquals(original.hash, reopened.hash)
         assertNull(reopened.pendingEdit())
+    }
+
+    @Test fun `a rebuilt screen carries on from what the closing one saved`() = runBlocking {
+        val closing = editor().apply { path = "Rotated.md"; queued = null }
+        val edit = closing.pendingEdit()!!
+        closing.kept = edit
+        val rebuilt = editor().apply { path = edit.path; queued = edit; current = "Android edit and more" }
+        val save: suspend () -> SaveResult = { SaveResult.Saved(NoteMeta(edit.path!!, "Rotated", hash = "saved-hash")) }
+        NoteSaver.save(edit, closing.queued, kept = edit == closing.kept, save)
+
+        val result = NoteSaver.save(rebuilt.pendingEdit()!!, rebuilt.queued) { error("would be a false conflict") }
+        assertTrue(rebuilt.acknowledge((result as SaveResult.Acknowledged).outcome))
+        assertEquals("saved-hash", rebuilt.pendingEdit()!!.baseHash)
     }
 }

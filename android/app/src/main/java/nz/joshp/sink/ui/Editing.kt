@@ -18,6 +18,8 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
     /** Latest text from the editor. */
     var current: String = ""
     var queued: PendingEdit? = null
+    /** The edit last put in the store before sending it. */
+    var kept: PendingEdit? = null
     var loaded = false
     private var followsConflictCopy = false
     /** The page is editing live (web/src/live.js) and syncs every edit itself: nothing here saves it. */
@@ -34,18 +36,30 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
 
     fun needsLiveFallback(state: LiveState): Boolean = liveMode && state.pending
 
+    /** Typed text that only the page had, now that the page is gone. What a live socket took reaches the server itself. */
+    fun unsentLive(state: LiveState): Boolean = liveMode && state.pending && !(state.connected && state.bound)
+
     fun pendingEdit(): PendingEdit? {
-        if (!dirty || (path == null && current.isBlank())) return null
+        // Back at the saved text (undone) with an edit still queued: that has to go too, or the queued one brings it back.
+        if (!loaded || (current == saved && (queued?.text ?: current) == current) || (path == null && current.isBlank())) return null
         val live = retiredLive?.takeIf { it.first == path && it.second == hash }?.third
             ?: queued?.takeIf { it.path == path && it.baseHash == hash }?.live
         val edit = PendingEdit(key, path, folder, hash, current, conflictCopy = deletedLiveNote, live = live)
-        return queued?.takeIf {
+        return listOfNotNull(queued, kept).firstOrNull {
             it == edit.copy(folder = if (path == null) folder else it.folder, at = it.at)
         } ?: edit.copy(at = System.currentTimeMillis())
     }
 
     fun retireLive(path: String, baseHash: String, snapshot: LiveHandoff) {
         retiredLive = Triple(path, baseHash, snapshot)
+    }
+
+    /** The note is at [to] now. Not with an edit still queued for the old path. */
+    fun follow(from: String, to: String): Boolean {
+        if (path != from || queued != null || deletedLiveNote) return false
+        path = to
+        folder = to.substringBeforeLast('/', "")
+        return true
     }
 
     fun matchesConflict(outcome: QueuedSave.Conflict): Boolean =

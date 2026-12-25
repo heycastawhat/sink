@@ -7,6 +7,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import kotlin.concurrent.thread
 
 class NoteStoreTest {
     @get:Rule val files = TemporaryFolder()
@@ -78,5 +79,38 @@ class NoteStoreTest {
             assertEquals(listOf("from ann"), ann.allPending().map { it.key })
             ann.switchTo("ben")
         }
+    }
+
+    @Test fun `a finished save leaves text kept since, but not a new note's`() {
+        val store = NoteStore(files.root)
+        val sent = edit("Note.md").copy(text = "first", at = 1)
+        val newer = sent.copy(text = "first and more", at = 2)
+        store.putPending(newer)
+        store.clearSaved(sent)
+        assertEquals(newer, store.pending("Note.md"))
+        store.clearSaved(newer)
+        assertEquals(null, store.pending("Note.md"))
+
+        // Sent again under the draft's id, it would make a second note.
+        store.putPending(newer.copy(key = "draft:1", path = null))
+        store.clearSaved(sent.copy(key = "draft:1", path = null))
+        assertEquals(null, store.pending("draft:1"))
+    }
+
+    @Test fun `an edit counts as waiting once it has had time to be sent`() {
+        val store = NoteStore(files.root)
+        store.putPending(edit("Note.md"))
+        assertEquals(0, store.pendingCount())
+        assertEquals(1, store.pendingCount(System.currentTimeMillis() + 5_000))
+    }
+
+    @Test fun `an image still being cached for one view isn't read half written by another`() {
+        val bytes = ByteArray(64 * 1024 * 1024)
+        val api: Api? = Api(Session("http://127.0.0.1:1", "t"))
+        val writer = thread { api.cachedAttachment(files.root, "Photo.jpg") { "image/jpeg" to bytes } }
+        val seen = mutableListOf<Pair<Long, String>>()
+        while (writer.isAlive) (null as Api?).cachedAttachment(files.root, "Photo.jpg")?.let { seen += it.first.length() to it.second }
+        writer.join()
+        assertEquals(emptyList<Pair<Long, String>>(), seen.filter { it != bytes.size.toLong() to "image/jpeg" })
     }
 }

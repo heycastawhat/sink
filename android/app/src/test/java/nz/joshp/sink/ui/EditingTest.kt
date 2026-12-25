@@ -131,4 +131,46 @@ class EditingTest {
         assertNull(ack.beforeWrite(waiting.copy(baseHash = remote.hash), edit))
         assertNull(ack.beforeWrite(waiting.copy(path = "Other.md"), edit))
     }
+
+    @Test
+    fun undoingAQueuedEditSendsTheTextItWentBackTo() {
+        val editor = offlineEditor("Original text")
+        assertFalse(editor.dirty)
+        val undone = editor.pendingEdit()!!
+        assertEquals("Original text", undone.text)
+        assertEquals(edit.baseHash, undone.baseHash)
+
+        editor.queued = undone
+        assertNull(editor.pendingEdit())
+    }
+
+    @Test
+    fun aSaveAfterTheEditWasKeptSendsThatSameEdit() {
+        val editor = offlineEditor("Typed").apply { queued = null }
+        val kept = editor.pendingEdit()!!.copy(at = 7)
+        editor.kept = kept
+        assertEquals(kept, editor.pendingEdit())
+        editor.current = "Typed more"
+        assertEquals("Typed more", editor.pendingEdit()!!.text)
+    }
+
+    @Test
+    fun aDeadPageLeavesOnlyWhatItsLiveSocketDidNotTake() {
+        val editor = offlineEditor("Typed offline").apply { queued = null; liveMode = true }
+        val offline = LiveState(connected = false, bound = true, pending = true)
+        assertTrue(editor.unsentLive(offline))
+        assertTrue(editor.unsentLive(offline.copy(connected = true, bound = false)))
+        assertFalse(editor.unsentLive(offline.copy(connected = true)))
+        assertFalse(editor.unsentLive(offline.copy(pending = false)))
+    }
+
+    @Test
+    fun aNoteMovedElsewhereIsSavedWhereItWent() {
+        val editor = offlineEditor("Typed").apply { queued = null }
+        assertFalse(editor.follow("Other.md", "Archive/Other.md"))
+        assertTrue(editor.follow(path, "Archive/$path"))
+        assertEquals("Archive/$path", editor.pendingEdit()!!.path)
+        assertEquals("Archive", editor.folder)
+        assertFalse(offlineEditor("Typed").follow(path, "Archive/$path"))
+    }
 }

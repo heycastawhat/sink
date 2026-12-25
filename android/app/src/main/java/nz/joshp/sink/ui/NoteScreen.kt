@@ -138,6 +138,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -189,6 +190,7 @@ private const val SAVE_DELAY_MS = 700L
 private const val DRAFT_DELAY_MS = 3000L
 private const val POLL_MS = 30_000L
 private const val DELETED_ELSEWHERE = "Deleted elsewhere"
+private const val STILL_QUEUED = "This note has edits still on their way to the server. Try again once they're saved."
 private const val EDITOR_URL = "https://appassets.androidplatform.net/editor.html"
 
 /** The editor page's callbacks (see web/src/embed-editor.js). They arrive on a binder thread. */
@@ -308,8 +310,6 @@ fun NoteScreen(
     val store = remember { NoteStore(context) }
     val draftKey = rememberSaveable { NoteSaver.newDraftKey() }
     val main = remember { Handler(Looper.getMainLooper()) }
-    // A new note goes in the folder being browsed, unless it was opened for a specific one.
-    val ed = remember(path) { Editing(path, draftKey, if (path == null && folder.isEmpty()) vm.state.value.folder else folder) }
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
 
@@ -320,6 +320,9 @@ fun NoteScreen(
     // Where the note is now (it moves when a new one is first saved, renamed or filed), for the toolbar's name and folder.
     // Kept through a rotation, so a new note's screen carries on in its file.
     var shownPath by rememberSaveable { mutableStateOf(path) }
+    // A new note goes in the folder being browsed, unless it was opened for a specific one. One rebuilt after it was
+    // renamed or filed carries on where it went, not where it was opened.
+    val ed = remember(path) { Editing(path?.let { shownPath }, draftKey, if (path == null && folder.isEmpty()) vm.state.value.folder else folder) }
     var menu by remember { mutableStateOf(false) }
     var moving by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
@@ -487,7 +490,7 @@ fun NoteScreen(
                 status = "Signed out, will save"
                 return
             }
-            when (val result = NoteSaver.save(saveContext, api, edit, queued = ed.queued)) {
+            when (val result = NoteSaver.save(saveContext, api, edit, queued = ed.queued, kept = edit == ed.kept)) {
                 is SaveResult.Saved -> {
                     if (ed.path == null) {
                         ed.path = result.meta.path
@@ -511,6 +514,7 @@ fun NoteScreen(
                     status = "Offline, will save"
                 }
                 is SaveResult.Failed -> {
+                    ed.queued = edit
                     status = "Can't save"
                     if (!ed.closed) scope.launch { snackbar.showSnackbar(result.message) }
                 }
@@ -535,6 +539,11 @@ fun NoteScreen(
     /** Saves the latest text outside this screen's scope, so it finishes even if the screen goes. */
     fun saveInBackground() {
         saveJob?.cancel()
+        // On the phone first: the app can be killed, or this screen rebuilt, long before a bad network answers.
+        if (!ed.liveMode) ed.pendingEdit()?.let {
+            store.putPending(it)
+            ed.kept = it
+        }
         if (ed.dirty || ed.queued != null) {
             val app = context.applicationContext
             NoteSaver.scope.launch(Dispatchers.Main.immediate) {
@@ -687,6 +696,7 @@ fun NoteScreen(
         if (web === w) web = null
         (w.parent as? ViewGroup)?.removeView(w)
         destroyPage(w)
+        if (ed.unsentLive(live.state)) ed.liveMode = false
         saveInBackground()
         Toast.makeText(context, "The editor stopped, so the note was closed. Open it again to carry on.", Toast.LENGTH_LONG).show()
         if (!ed.closed) onBack()
@@ -701,7 +711,10 @@ fun NoteScreen(
         if (w == null || !ed.loaded) return then()
         w.evaluateJavascript("document.activeElement && document.activeElement.blur()", null)
         ed.flushing++
+        val key = ed.key
+        Leaving.begin(key)
         val done = {
+            Leaving.end(key)
             if (--ed.flushing == 0 && ed.closed) destroyPage(w)
             then()
         }
@@ -794,6 +807,7 @@ fun NoteScreen(
 
     // Load: the phone's copy first (works offline), then the server's.
     LaunchedEffect(path) {
+        Leaving.settle(shownPath ?: draftKey)
         if (path == null) {
             // Rebuilt (a rotation, or back from another note) after this draft was saved or queued: starting blank again
             // under the same key would write over it.
@@ -822,11 +836,13 @@ fun NoteScreen(
             for (f in sharedFiles) {
                 // Gone already: the screen was rebuilt after uploading it.
                 if (!f.isFile) continue
-                runCatching {
+                val uploaded = runCatching {
                     val bytes = withContext(Dispatchers.IO) { f.readBytes() }
                     api()!!.attach(f.name, SharedFiles.mimeOf(f), bytes)
-                }.onSuccess { embeds += it.embed }.onFailure { failed += f.name }
-                SharedFiles.discard(f)
+                }
+                // Cut off by a rotation: the files have to be there for the rebuilt screen to upload.
+                ensureActive()
+                uploaded.onSuccess { embeds += it.embed }.onFailure { failed += f.name }
             }
             status = ""
             if (failed.isNotEmpty()) {
@@ -837,10 +853,12 @@ fun NoteScreen(
                 .let { if (it.isEmpty()) it else it + "\n" }
             ed.loaded = true
             ed.current = start
+            sharedFiles.forEach(SharedFiles::discard)
             loadedNote = start
             if (start.isNotBlank()) scheduleSave()
             return@LaunchedEffect
         }
+        val path = shownPath ?: path
         vm.markOpened(path)
         val pending = store.pending(path)
         val cached = store.note(path)
@@ -976,7 +994,18 @@ fun NoteScreen(
     }
     LaunchedEffect(pageReady) {
         if (!pageReady) return@LaunchedEffect
-        vm.changes.collect { c -> if (c.path == ed.path || c.from == ed.path) refreshOpen() }
+        vm.changes.collect { c ->
+            // Moved elsewhere (the web, another phone): follow it, or the next save would hit the old path.
+            if (c.type == "note.moved" && c.from != null && c.from == ed.path) saveLock.withLock {
+                if (store.pending(c.from) == null && ed.follow(c.from, c.path)) {
+                    store.note(c.from)?.let { store.saveNote(it.copy(path = c.path)) }
+                    store.forget(c.from)
+                    vm.renameOpened(c.from, c.path)
+                    shownPath = c.path
+                }
+            }
+            if (c.path == ed.path || c.from == ed.path) refreshOpen()
+        }
     }
     LaunchedEffect(ed) {
         NoteSaver.completed.collect { outcome ->
@@ -1167,6 +1196,7 @@ fun NoteScreen(
         flush {
             scope.launch {
                 save()
+                if (store.pending(p) != null) return@launch snackbar.showSnackbar(STILL_QUEUED).let { }
                 runCatching { api()!!.moveNote(p, dest) }
                     .onSuccess {
                         store.forget(p)
@@ -1191,16 +1221,23 @@ fun NoteScreen(
     /** No "are you sure?": the notes list offers Undo, and the web's Trash page has it after that. */
     fun trash() {
         saveJob?.cancel()
-        val p = ed.path ?: return leave()
         // Saved first, so what comes back from the trash is what was on screen.
         flush {
             scope.launch {
                 save()
+                val p = ed.path
+                if (p == null) {
+                    // Never reached the server: not loaded, leaving doesn't save it after all.
+                    ed.loaded = false
+                    store.clearPending(ed.key)
+                    return@launch leave()
+                }
                 runCatching { api()!!.trashNote(p) }
                     .onSuccess { trashedTo ->
                         store.forget(p)
                         store.clearPending(p)
                         ed.saved = ed.current
+                        ed.queued = null
                         vm.trashed(p, trashedTo)
                         leave()
                     }
@@ -1445,6 +1482,8 @@ fun NoteScreen(
             save()
             val from = ed.path ?: return@launch snackbar.showSnackbar("Write something first").let { }
             if (dest == from) return@launch
+            // Queued under the old name, they'd come back as a conflict copy.
+            if (store.pending(from) != null) return@launch snackbar.showSnackbar(STILL_QUEUED).let { }
             runCatching { api()!!.moveNote(from, dest) }
                 .onSuccess {
                     store.note(from)?.let { store.saveNote(it.copy(path = dest)) }

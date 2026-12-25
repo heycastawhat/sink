@@ -6,11 +6,16 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
 
 class NoteSaveTest {
+    @get:Rule val files = TemporaryFolder()
+
     private val plainBody = buildJsonObject {
         put("content", "Edited text")
         put("base_hash", "last-seen")
@@ -53,7 +58,7 @@ class NoteSaveTest {
     private suspend fun withServer(vararg statuses: Int, check: suspend (Api, List<JsonObject>) -> Unit) {
         val requests = CopyOnWriteArrayList<JsonObject>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/api/notes/file") { exchange ->
+        server.createContext("/api/notes") { exchange ->
             val body = exchange.requestBody.bufferedReader().use { it.readText() }
             requests.add(json.decodeFromString(body))
             val status = statuses.getOrElse(requests.size - 1) { 500 }
@@ -68,5 +73,35 @@ class NoteSaveTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    @Test fun `a refused save stays on the phone and a later one clears it`() = runBlocking {
+        val store = NoteStore(files.root)
+        val edit = PendingEdit("Scratch.md", "Scratch.md", baseHash = "last-seen", text = "Edited text", at = 1)
+        withServer(404, 200) { api, _ ->
+            var queued = 0
+            assertTrue(NoteSaver.saveLocked(store, api, edit) { queued++ } is SaveResult.Failed)
+            assertEquals(1, queued)
+            assertEquals(edit, store.pending("Scratch.md"))
+
+            assertTrue(NoteSaver.saveLocked(store, api, edit) { queued++ } is SaveResult.Saved)
+            assertEquals(null, store.pending("Scratch.md"))
+        }
+    }
+
+    @Test fun `an older save that failed doesn't replace text kept since`() = runBlocking {
+        val store = NoteStore(files.root)
+        val edit = PendingEdit("Scratch.md", "Scratch.md", baseHash = "last-seen", text = "Edited text", at = 1)
+        val newer = edit.copy(text = "Edited text and more", at = 2)
+        store.putPending(newer)
+        withServer(503) { api, _ -> assertEquals(SaveResult.Offline, NoteSaver.saveLocked(store, api, edit) {}) }
+        assertEquals(newer, store.pending("Scratch.md"))
+    }
+
+    @Test fun `a new note's rebuilt screen finds the file it was saved as`() = runBlocking {
+        val store = NoteStore(files.root)
+        val draft = PendingEdit("draft:1", null, baseHash = null, text = "New note", at = 1)
+        withServer(200, 200) { api, _ -> assertTrue(NoteSaver.saveLocked(store, api, draft) {} is SaveResult.Saved) }
+        assertEquals("New note", NoteStore(files.root).run { note(takeCreated("draft:1")!!) }?.content)
     }
 }
