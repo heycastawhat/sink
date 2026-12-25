@@ -571,7 +571,8 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
         lines[at] = setDone(raw, done, today()) + cr;
         added = done && parseTask(raw, at, timeZone)?.status === "open" ? nextOccurrence(raw, today()) : null;
         // With no date to move, the next copy is the same line in the same place: a tick sent twice would tick that too.
-        if (added === raw && mtime !== undefined && mtime !== now) throw new VaultError(409, "todo changed; reload");
+        // The first one left this same done line below it; without that, it's something else in the note that changed.
+        if (added === raw && mtime !== undefined && mtime !== now && lines[at + 1] === lines[at]) throw new VaultError(409, "todo changed; reload");
         if (added) {
           lines.splice(at, 0, added + cr);
           return at + 1;

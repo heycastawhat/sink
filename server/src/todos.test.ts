@@ -253,3 +253,17 @@ test("ticking an undated repeating todo twice from the same list ticks it once",
     expect((await tick((await vault.read(path)).mtime)).status).toBe(200);
     expect((await tick()).status).toBe(200);
   }));
+
+test("undated repeating todos in one note can be ticked one after another from the same list", () =>
+  todoApi(async (vault, post) => {
+    const path = "Chores.md";
+    const chores = ["- [ ] Dishes 🔁 every day", "- [ ] Bins 🔁 every day", "- [ ] Plants 🔁 every day"];
+    const { mtime } = await vault.write(path, `${chores.join("\n")}\n`, null);
+    await Bun.sleep(5);
+    const tick = (line: number) => post("/todos/toggle", { path, line, raw: chores[line], done: true, mtime });
+    for (const line of [0, 1, 2]) expect((await tick(line)).status).toBe(200);
+    const all = (await vault.read(path)).content;
+    expect(all.match(/\[x\]/g)).toHaveLength(3);
+    for (const line of [0, 1, 2]) expect((await tick(line)).status).toBe(409);
+    expect((await vault.read(path)).content).toBe(all);
+  }));

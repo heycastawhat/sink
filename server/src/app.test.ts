@@ -1647,6 +1647,21 @@ describe("notes", () => {
     expect(await ready()).not.toContain("note.moved");
   });
 
+  test("private notes: an assistant's stream isn't told of renames from before a note was private", async () => {
+    const owner = await login();
+    const mcp = setup.auth.issueToken("assistant", "abc123", "mcp");
+    await get(owner, "/api/todos/count");
+    await send(owner, "POST", "/api/notes", { title: "Plan", content: "# Plan\n" });
+    await send(owner, "POST", "/api/notes/move", { from: "Plan.md", to: "Leaving my job.md" });
+    expect((await send(owner, "PATCH", "/api/notes/meta?path=Leaving%20my%20job.md", { private: true })).status).toBe(200);
+    expect((await get(mcp, q("Leaving my job.md"))).status).toBe(404);
+    const reader = (await get(mcp, "/api/events?since=1")).body!.getReader();
+    let seen = "";
+    while (!seen.includes("event: ready")) seen += new TextDecoder().decode((await reader.read()).value);
+    await reader.cancel();
+    expect(seen).not.toContain("Leaving");
+  });
+
   test("live events: a signed-in stream sees changes as they happen", async () => {
     const token = await login();
     expect((await setup.app.request("/api/events")).status).toBe(401);
