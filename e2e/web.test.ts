@@ -136,3 +136,33 @@ s.it("public pages follow relative links, and names with either kind of accent",
   await page.locator(".cm-wikilink").click();
   await page.waitForURL("**/Pub/Caf*");
 });
+
+s.it("a search with a note open in Tabs shows its results, and Split keeps the note beside them", async () => {
+  await s.sink.note("Find/Open.md", "# Open\n\nzebra here");
+  await s.sink.note("Find/Match.md", "# Match\n\nzebra there");
+  await s.sink.note("Find/Third.md", "# Third\n\nnothing");
+  try {
+    for (const layout of ["tabs", "split"]) {
+      await s.sink.api("/prefs", { method: "PATCH", json: { layout, layoutChosen: true } });
+      const page = await s.browser.open("#/notes/Find");
+      await page.locator("#notes", { hasText: "Third" }).waitFor();
+      await page.evaluate(() => (location.hash = "#/n/Find/Open.md"));
+      await page.locator("#note-editor .cm-content", { hasText: "zebra" }).waitFor();
+      await page.locator("#top-search").click();
+      await page.keyboard.type("zeb", { delay: 250 });
+      await page.keyboard.type("ra", { delay: 250 });
+      expect(await page.locator("#search").inputValue()).toBe("zebra");
+      const notes = page.locator("#notes");
+      await notes.locator(".note-card", { hasText: "Match" }).waitFor();
+      await eventually(async () => expect(await notes.locator(".note-card", { hasText: "Third" }).count()).toBe(0));
+      if (layout === "tabs") {
+        await page.locator("#note-screen").waitFor({ state: "hidden" });
+        // The note's tab is still there, and the words are lit up in it.
+        await page.locator('[data-tab="Find/Open.md"]').click();
+      }
+      await page.locator("#note-editor .cm-search-hit", { hasText: "zebra" }).waitFor();
+    }
+  } finally {
+    await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
+  }
+});

@@ -426,6 +426,8 @@ $('search').addEventListener('input', () => {
   searchTimer = setTimeout(() => {
     state.q = $('search').value.trim();
     if (state.q && state.view !== 'notes') showResults();
+    // In Tabs the open note covers the results: they're on the Home tab.
+    else if (state.q && $('app').dataset.layout === 'tabs' && notes.noteIsOpen()) location.hash = notes.folderHash(state.folder);
     notes.setQuery(state.q);
   }, 220);
 });
