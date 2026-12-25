@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test, beforeEach } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -719,8 +719,6 @@ describe("oauth for mcp connectors", () => {
     const refreshed = (await (await setup.app.request("/oauth/token", form({ grant_type: "refresh_token", refresh_token: tok.refresh_token, client_id: client }))).json()) as any;
     expect((await listTools(refreshed.access_token)).status).toBe(200);
     expect((await listTools(tok.access_token)).status).toBe(401);
-    expect((await setup.app.request("/oauth/token", form({ grant_type: "refresh_token", refresh_token: tok.refresh_token, client_id: client }))).status).toBe(400);
-
     await setup.app.request("/oauth/revoke", form({ token: refreshed.refresh_token }));
     expect((await listTools(refreshed.access_token)).status).toBe(401);
   });
@@ -3268,5 +3266,75 @@ describe("finishing a sign-in in the browser that started it", () => {
     const own = await victim.follow(TUNNEL + link);
     expect((await victim.follow(s.approve(own.at))).at).toBe(`${TUNNEL}/#/n/A&b.md`);
     expect(signedIn(victim, "sink.test")).toBe(true);
+  });
+});
+
+describe("oauth refresh tokens", () => {
+  /** A connected MCP client, by the refresh token it got. */
+  async function connect() {
+    const form = (body: Record<string, string>, headers: Record<string, string> = {}) => ({ method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams(body).toString() });
+    const cookie = `sink_session=${await login()}`;
+    const redirect = "https://claude.ai/cb";
+    const verifier = "v".repeat(50);
+    const reg = await setup.app.request("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [redirect] }) });
+    const client_id = ((await reg.json()) as any).client_id as string;
+    const q = new URLSearchParams({ response_type: "code", client_id, redirect_uri: redirect, code_challenge: s256(verifier), code_challenge_method: "S256" });
+    const request = (await (await setup.app.request(`/oauth/authorize?${q}`, { headers: { cookie } })).text()).match(/name="request" value="([^"]+)"/)![1]!;
+    const back = await setup.app.request("/oauth/authorize", form({ request, decision: "allow" }, { cookie }));
+    const code = new URL(back.headers.get("location")!).searchParams.get("code")!;
+    const token = async (body: Record<string, string>) => {
+      const res = await setup.app.request("/oauth/token", form({ client_id, ...body }));
+      return { status: res.status, ...((await res.json()) as { access_token: string; refresh_token: string; error?: string }) };
+    };
+    return {
+      first: await token({ grant_type: "authorization_code", code, code_verifier: verifier }),
+      refresh: (refresh_token: string) => token({ grant_type: "refresh_token", refresh_token }),
+      revoke: (value: string) => setup.app.request("/oauth/revoke", form({ token: value })),
+    };
+  }
+  const works = (access: string) => setup.auth.check(access) !== null;
+  const later = (ms: number) => setSystemTime(new Date(Date.now() + ms));
+  afterEach(() => {
+    setSystemTime();
+  });
+
+  test("one used again later ends the connection, for whoever holds its newer tokens", async () => {
+    const c = await connect();
+    const other = await connect();
+    const stolen = c.first.refresh_token;
+    const second = await c.refresh(stolen);
+    later(30 * 60_000);
+    const third = await c.refresh(second.refresh_token);
+    expect(works(third.access_token)).toBe(true);
+    expect((await c.refresh(stolen)).error).toBe("invalid_grant");
+    expect(works(third.access_token)).toBe(false);
+    expect((await c.refresh(third.refresh_token)).error).toBe("invalid_grant");
+    expect((await other.refresh(other.first.refresh_token)).status).toBe(200);
+  });
+
+  test("a client whose reply got lost can ask again, and either answer keeps working", async () => {
+    for (const keep of [0, 1]) {
+      const c = await connect();
+      const answers = [await c.refresh(c.first.refresh_token), await c.refresh(c.first.refresh_token)];
+      expect(answers.map((a) => a.status)).toEqual([200, 200]);
+      later(60 * 60_000);
+      const next = await c.refresh(answers[keep]!.refresh_token);
+      expect(next.status).toBe(200);
+      // Only one pair is left, not one more for each retry.
+      expect(works(answers[1 - keep]!.access_token)).toBe(false);
+      later(60 * 60_000);
+      expect((await c.refresh(next.refresh_token)).status).toBe(200);
+      setSystemTime();
+    }
+    expect((setup.auth.listTokens("abc123") as { scope: string }[]).filter((t) => t.scope === "mcp")).toHaveLength(2);
+  });
+
+  test("a retry can't bring back a connection that was disconnected", async () => {
+    const c = await connect();
+    await c.refresh(c.first.refresh_token);
+    const again = await c.refresh(c.first.refresh_token);
+    await c.revoke(again.access_token);
+    expect((await c.refresh(c.first.refresh_token)).error).toBe("invalid_grant");
+    expect((setup.auth.listTokens("abc123") as { scope: string }[]).filter((t) => t.scope === "mcp")).toHaveLength(0);
   });
 });

@@ -16,6 +16,10 @@ import { clientIp, rateLimit } from "./ratelimit";
 const MAX_CLIENTS = 100;
 /** OAuth access tokens expire after this; refresh tokens (rotated on use) last until revoked. */
 const ACCESS_TTL_MS = 60 * 60_000;
+/** A client whose reply got lost may use the same refresh token again for this long. */
+const REFRESH_RETRY_MS = 60_000;
+/** How long used refresh tokens are remembered. */
+const USED_KEEP_MS = 90 * 24 * 60 * 60_000;
 const CODE_TTL_MS = 5 * 60 * 1000;
 const CONSENT_TTL_MS = 10 * 60 * 1000;
 const SCOPE = "sink";
@@ -255,16 +259,22 @@ export function oauthRoutes(db: Database, auth: Auth, publicUrls: string[]) {
     return { id: String(form.client_id ?? ""), secret: typeof form.client_secret === "string" ? form.client_secret : null };
   }
 
-  function issue(clientId: string, clientName: string, subject: string) {
+  /** Ends a connection: every token it has. */
+  const revokeFamily = (family: string) => {
+    for (const t of db.query<{ token_id: string }, [string]>("SELECT token_id FROM oauth_refresh WHERE family = ?").all(family)) auth.revoke(t.token_id);
+  };
+
+  function issue(clientId: string, clientName: string, subject: string, family: string = random()) {
     // Short-lived: a leaked access token stops working within the hour; the client refreshes for a new one.
     const access = auth.issueToken(`${clientName} (MCP)`, subject, "mcp", ACCESS_TTL_MS);
     const tokenId = auth.verify(access)!;
     const refresh = `sinkr_${random()}`;
-    db.query("INSERT INTO oauth_refresh (token_hash, token_id, client_id, created_at) VALUES (?, ?, ?, ?)").run(
+    db.query("INSERT INTO oauth_refresh (token_hash, token_id, client_id, created_at, family) VALUES (?, ?, ?, ?, ?)").run(
       sha256(refresh),
       tokenId,
       clientId,
       now(),
+      family,
     );
     return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_MS / 1000, refresh_token: refresh, scope: SCOPE };
   }
@@ -294,15 +304,32 @@ export function oauthRoutes(db: Database, auth: Auth, publicUrls: string[]) {
     }
 
     if (form.grant_type === "refresh_token") {
-      const row = db
-        .query<{ token_id: string; client_id: string }, [string]>("SELECT token_id, client_id FROM oauth_refresh WHERE token_hash = ?")
-        .get(sha256(String(form.refresh_token ?? "")));
-      if (!row || row.client_id !== client.id) return tokenError(c, "invalid_grant", "unknown refresh token");
-      const subject = auth.subjectOf(row.token_id);
+      const hash = sha256(String(form.refresh_token ?? ""));
+      const live = db
+        .query<{ token_id: string; family: string }, [string, string]>("SELECT token_id, family FROM oauth_refresh WHERE token_hash = ? AND client_id = ?")
+        .get(hash, client.id);
+      if (!live) {
+        const used = db
+          .query<{ family: string; used_at: number }, [string, string]>("SELECT family, used_at FROM oauth_used WHERE token_hash = ? AND client_id = ?")
+          .get(hash, client.id);
+        const current = used && db.query<{ token_id: string }, [string]>("SELECT token_id FROM oauth_refresh WHERE family = ?").get(used.family);
+        if (!current) return tokenError(c, "invalid_grant", "unknown refresh token");
+        if (now() - used.used_at > REFRESH_RETRY_MS) {
+          // Two parties hold this connection's tokens, and there's no telling which one is the thief.
+          console.warn(`[oauth] a used refresh token came back; disconnected ${client.name}`);
+          revokeFamily(used.family);
+          return tokenError(c, "invalid_grant", "refresh token was already used; access was revoked");
+        }
+        // The tokens from the first try stay: if two requests crossed, the client may keep either pair.
+        return ok(issue(client.id, client.name, auth.subjectOf(current.token_id)!, used.family));
+      }
+      const subject = auth.subjectOf(live.token_id);
       if (subject === null) return tokenError(c, "invalid_grant", "access was revoked");
-      // Rotate: the old access token and its refresh token stop working.
-      auth.revoke(row.token_id);
-      return ok(issue(client.id, client.name, subject));
+      // Rotate: the old access token and its refresh token stop working, and any spare pair from a retry.
+      db.query("DELETE FROM oauth_used WHERE used_at < ?").run(now() - USED_KEEP_MS);
+      db.query("INSERT INTO oauth_used SELECT token_hash, family, client_id, ? FROM oauth_refresh WHERE family = ?").run(now(), live.family);
+      revokeFamily(live.family);
+      return ok(issue(client.id, client.name, subject, live.family));
     }
 
     return tokenError(c, "unsupported_grant_type", "use authorization_code or refresh_token");
@@ -312,10 +339,13 @@ export function oauthRoutes(db: Database, auth: Auth, publicUrls: string[]) {
   app.post("/oauth/revoke", async (c) => {
     const form = await c.req.parseBody();
     const token = String(form.token ?? "");
-    const refresh = db.query<{ token_id: string }, [string]>("SELECT token_id FROM oauth_refresh WHERE token_hash = ?").get(sha256(token));
     // An expired access token still names its grant: a client disconnecting after the hour means it too.
-    const tokenId = refresh?.token_id ?? auth.idOf(token);
-    if (tokenId) auth.revoke(tokenId);
+    const tokenId = auth.idOf(token);
+    const grant = db
+      .query<{ family: string }, [string, string | null]>("SELECT family FROM oauth_refresh WHERE token_hash = ? OR token_id = ?")
+      .get(sha256(token), tokenId);
+    if (grant) revokeFamily(grant.family);
+    else if (tokenId) auth.revoke(tokenId);
     return c.body(null, 200);
   });
 

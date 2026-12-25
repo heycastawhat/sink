@@ -488,6 +488,13 @@ export const migrations: string[] = [
   CREATE TABLE server (id TEXT NOT NULL);
   INSERT INTO server VALUES (lower(hex(randomblob(16))));
   `,
+  // Refresh tokens already swapped for new ones, by the connection (`family`) they belong to (see oauth.ts).
+  `
+  ALTER TABLE oauth_refresh ADD COLUMN family TEXT;
+  UPDATE oauth_refresh SET family = token_id;
+  CREATE TABLE oauth_used (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, client_id TEXT NOT NULL, used_at INTEGER NOT NULL);
+  CREATE INDEX oauth_used_family ON oauth_used(family);
+  `,
 ];
 
 export function openDb(path: string): Database {
