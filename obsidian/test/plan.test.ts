@@ -84,6 +84,15 @@ describe("plan: a vault", () => {
     const some = maps({ ...synced, extra: "1" }, Object.fromEntries(Object.keys(synced).slice(10).map((k) => [k, "h"])), synced);
     expect(massDeletes(some, 100)).toEqual({ local: 0, remote: 0 });
   });
+
+  test("a small vault losing all or nearly all its files is held too, and an ordinary deletion isn't", () => {
+    const held = (deleted: number, tracked: number) => {
+      const synced = Object.fromEntries(Array.from({ length: tracked }, (_, i) => [`n${i}.md`, "h"]));
+      return massDeletes(maps(Object.fromEntries(Object.entries(synced).slice(deleted)), synced, synced), tracked).remote;
+    };
+    for (const [deleted, tracked] of [[2, 2], [3, 3], [3, 4], [8, 9], [9, 9], [9, 12]] as const) expect(held(deleted, tracked)).toBe(deleted);
+    for (const [deleted, tracked] of [[1, 1], [1, 2], [2, 3], [3, 6], [5, 9], [9, 20]] as const) expect(held(deleted, tracked)).toBe(0);
+  });
 });
 
 describe("paths", () => {

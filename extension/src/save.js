@@ -13,6 +13,16 @@ export function titleOf(text) {
   return cut(heading ?? cut(text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, ''), 60), 200);
 }
 
+/** Fetches JSON, giving up on a server that takes the request and never answers. An answer cut short is no answer. */
+export async function fetchJson(url, opts, timeout = 60_000) {
+  const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeout) });
+  const data = await res.json().catch((err) => {
+    if (res.ok) throw err;
+    return {};
+  });
+  return { res, data };
+}
+
 /**
  * Saves a note's text over the version it was read at. After a save that landed but whose answer didn't, the server has
  * text of ours (`note.sent`), not someone else's edit: that's saved over too, instead of being called a conflict.
@@ -34,16 +44,16 @@ export async function drafts(server) {
   return Object.entries(await chrome.storage.local.get(null)).filter(([key, d]) => key.startsWith('draft') && d?.server === server);
 }
 
-/** Saves what a closing panel had no time to. A draft that can't be saved stays, for the panel to open. */
+/** Saves what a closing panel had no time to, and says if any was. A draft that can't be saved stays, for the panel to open. */
 export async function sendDrafts() {
   const { cfg } = await chrome.storage.local.get('cfg');
   if (!cfg?.token || cfg.demo) return;
   const api = async (path, { method, body }) => {
-    const res = await fetch(`${cfg.server}/api${path}`, { method, headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    const data = await res.json().catch(() => ({}));
+    const { res, data } = await fetchJson(`${cfg.server}/api${path}`, { method, headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
     if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, body: data });
     return data;
   };
+  let sent = false;
   for (const [key, { text, ...note }] of await drafts(cfg.server)) {
     try {
       if (note.path)
@@ -59,6 +69,11 @@ export async function sendDrafts() {
         await chrome.storage.local.set({ last: made.path });
       }
       await chrome.storage.local.remove(key);
-    } catch {}
+      sent = true;
+    } catch (err) {
+      // The rest would each wait as long.
+      if (err.name === 'TimeoutError') break;
+    }
   }
+  return sent;
 }

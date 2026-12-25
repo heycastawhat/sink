@@ -185,19 +185,94 @@ describe("syncing a vault with a real Sink server", () => {
     expect(d.state.renames).toEqual([]);
   });
 
-  test("a renamed note that the server changed meanwhile isn't moved over it", async () => {
+  test("a note renamed here and edited on the server is one note, with the new name and the new text", async () => {
+    const d = device(s);
+    d.local.edit("A.md", "v1");
+    d.local.edit("Index.md", "see [[A]]");
+    await d.sync();
+    d.local.rename("A.md", "B.md");
+    trackRename(d.state, "A.md", "B.md");
+    d.local.edit("Index.md", "see [[B]]");
+    await s.edit("A.md", "v2 on the server");
+    expect(await d.sync({ scan: true })).toMatchObject({ pulled: 1, conflicts: [], errors: [] });
+    expect(s.paths()).toEqual(["B.md", "Index.md"]);
+    expect(d.local.paths()).toEqual(["B.md", "Index.md"]);
+    for (const side of [s, d.local]) {
+      expect(side.read("B.md")).toBe("v2 on the server");
+      expect(side.read("Index.md")).toBe("see [[B]]");
+    }
+  });
+
+  test("a note renamed and edited here, and edited on the server, keeps both texts under the new name", async () => {
     const d = device(s);
     d.local.edit("A.md", "v1");
     await d.sync();
     d.local.rename("A.md", "B.md");
     trackRename(d.state, "A.md", "B.md");
-    await s.edit("A.md", "v2 on the server");
-    await d.sync({ scan: true });
-    // Nothing is lost: the server's edit stays at the old name, the renamed note is up at the new one.
-    expect(s.read("A.md")).toBe("v2 on the server");
-    expect(s.read("B.md")).toBe("v1");
-    expect(d.local.read("A.md")).toBe("v2 on the server");
+    d.local.edit("B.md", "mine");
+    await s.edit("A.md", "theirs");
+    expect((await d.sync({ scan: true })).conflicts).toEqual(["B (conflict 2026-11-02).md"]);
+    expect(s.paths()).toEqual(["B (conflict 2026-11-02).md", "B.md"]);
+    expect(s.read("B.md")).toBe("theirs");
+    expect(s.read("B (conflict 2026-11-02).md")).toBe("mine");
   });
+
+  test("a different note put at the old name of one renamed on both sides isn't moved over it", async () => {
+    const [d, other] = [device(s), device(s)];
+    d.local.edit("A.md", "v1");
+    await d.sync();
+    await other.sync();
+    other.local.rename("A.md", "C.md");
+    trackRename(other.state, "A.md", "C.md");
+    await other.sync();
+    other.local.edit("A.md", "another note");
+    await other.sync();
+    d.local.rename("A.md", "B.md");
+    trackRename(d.state, "A.md", "B.md");
+    await d.sync();
+    expect(s.read("A.md")).toBe("another note");
+    expect(s.read("B.md")).toBe("v1");
+    expect(s.read("C.md")).toBe("v1");
+  });
+
+  test("two devices renaming and editing at random never lose a line", async () => {
+    let seed = 1;
+    const rand = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let run = 0; run < 40; run++) {
+      s = server();
+      const devices = [device(s), device(s)];
+      const lines: string[] = [];
+      const names = () => `${["", "F/", "G/"][rand(3)]}${"abcde"[rand(5)]}.md`;
+      for (let step = 0; step < 40; step++) {
+        const d = devices[rand(2)]!;
+        const have = d.local.paths();
+        const path = have[rand(have.length || 1)];
+        const what = rand(8);
+        if (what < 3) {
+          // Typing on in a note, or starting one.
+          const at = what === 0 || !path ? names() : path;
+          lines.push(`line ${lines.length};`);
+          d.local.edit(at, `${d.local.has(at) ? d.local.read(at) : ""}${lines.at(-1)}\n`);
+        } else if (what < 5 && path) {
+          const to = names();
+          if (d.local.has(to)) continue;
+          d.local.rename(path, to);
+          trackRename(d.state, path, to);
+        } else if (what === 5 && s.paths().length) {
+          const at = s.paths()[rand(s.paths().length)]!;
+          lines.push(`line ${lines.length};`);
+          await s.edit(at, `${s.read(at)}${lines.at(-1)}\n`);
+        } else await d.sync({ scan: true });
+      }
+      for (let i = 0; i < 3; i++) for (const d of devices) expect(await d.sync({ scan: true })).toMatchObject({ errors: [], offline: false });
+      const text = s.paths().map(s.read).join("");
+      expect(lines.filter((l) => !text.includes(l))).toEqual([]);
+      for (const d of devices) {
+        expect(d.local.paths()).toEqual(s.paths());
+        for (const path of s.paths()) expect(d.local.read(path)).toBe(s.read(path));
+      }
+    }
+  }, 60_000);
 
   test("renaming a folder moves each note in it", async () => {
     const d = device(s);
@@ -274,6 +349,17 @@ describe("syncing a vault with a real Sink server", () => {
     const done = await d.sync({ confirmDeletes: true });
     expect(done).toMatchObject({ deleted: 12, blocked: null });
     expect(d.local.trashed().length).toBe(12);
+  });
+
+  test("nor can it empty a vault of a few notes, though one edited here goes back up", async () => {
+    const d = device(s);
+    for (let i = 0; i < 5; i++) d.local.edit(`n${i}.md`, `note ${i}`);
+    await d.sync();
+    for (let i = 0; i < 5; i++) await s.remove(`n${i}.md`);
+    d.local.edit("n0.md", "still writing");
+    expect((await d.sync({ scan: true })).blocked).toEqual({ local: 4, remote: 0 });
+    expect(d.local.paths().length).toBe(5);
+    expect(await d.sync({ confirmDeletes: true })).toMatchObject({ deleted: 4, blocked: null });
   });
 
   test("a note missing from the server's index but still there isn't deleted here", async () => {

@@ -56,6 +56,9 @@ class App {
   on: Record<string, (f: TAbstractFile, old: string) => void> = {};
   loadLocalStorage = (key: string) => JSON.parse(localStorage.getItem(`app-${key}`) ?? "null");
   saveLocalStorage = (key: string, data: unknown) => localStorage.setItem(`app-${key}`, JSON.stringify(data));
+  /** Whether the disk is one where A.md and a.md are one file (Windows, a Mac, Android). */
+  ignoreCase = false;
+  private taken = (path: string) => [...this.files.keys()].some((p) => p === path || (this.ignoreCase && p.toLowerCase() === path.toLowerCase()));
   signIn!: (p: { code: string }) => void;
   workspace = { onLayoutReady: (fn: () => void) => fn(), getActiveFile: () => null };
   fileManager = { trashFile: async (f: TFile) => void this.files.delete(f.path) };
@@ -67,9 +70,17 @@ class App {
     getAbstractFileByPath: (path: string) => this.files.get(path) ?? null,
     read: async (f: TFile) => new TextDecoder().decode(f.data),
     readBinary: async (f: TFile) => f.data.slice().buffer,
-    createFolder: async (path: string) => void this.files.set(normalizePath(path), new TFolder(normalizePath(path))),
+    getAllLoadedFiles: () => [...this.files.values()],
+    createFolder: async (path: string) => {
+      if (this.taken(normalizePath(path))) throw new Error("Folder already exists.");
+      this.files.set(normalizePath(path), new TFolder(normalizePath(path)));
+    },
+    rename: async (f: TAbstractFile, to: string) => {
+      if (this.taken(to) && f.path.toLowerCase() !== to.toLowerCase()) throw new Error("Destination file already exists!");
+      this.renameFolder(f.path, to);
+    },
     create: async (path: string, data: string | ArrayBuffer) => {
-      if (this.files.has(normalizePath(path))) throw new Error("File already exists.");
+      if (this.taken(normalizePath(path))) throw new Error("File already exists.");
       this.put(normalizePath(path), data);
     },
     createBinary: async (path: string, data: ArrayBuffer) => this.vault.create(path, data),
@@ -216,6 +227,37 @@ test("a device whose data.json was replaced by another's still knows what it syn
   expect(s.paths()).toEqual(["a.md"]);
 });
 
+test("a list of synced files too long for local storage is dropped, not left out of date, and data.json is still saved", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("a.md", "a");
+  await s.edit("b.md", "b");
+  const disk = settings(s);
+  // Holds two notes' worth, as a browser's holds some 30,000.
+  const storage = new (class extends Map<string, string> {
+    override set(k: string, v: string) {
+      if (v.length > 330) throw new DOMException("quota", "QuotaExceededError");
+      return super.set(k, v);
+    }
+  })();
+  const app = new App();
+  const p = await start(app, disk, storage);
+  expect(JSON.parse(storage.get("app-sink-synced")!).files).toHaveProperty(["a.md"]);
+  app.put("c.md", "c");
+  await p.syncNow();
+  expect(p.statusText()).toBe("synced");
+  expect(storage.get("app-sink-synced")).toBe("null");
+  p.onunload();
+  expect(Object.keys(JSON.parse(disk.json!).state.files).sort()).toEqual(["a.md", "b.md", "c.md"]);
+
+  // Another device's data.json arrives, and a note here is still on its way: a merge, with nothing deleted.
+  disk.json = JSON.stringify({ ...JSON.parse(disk.json!), device: "another" });
+  app.files.delete("b.md");
+  await start(app, disk, storage);
+  expect(s.paths()).toEqual(["a.md", "b.md", "c.md"]);
+  expect([...app.files.keys()].sort()).toEqual(["a.md", "b.md", "c.md"]);
+});
+
 test("a note deleted while Obsidian was closed is still deleted on the server", async () => {
   const s = server();
   http = bridge(s);
@@ -283,6 +325,50 @@ test("names Obsidian spells its own way (a Mac's accents, its screenshots) sync 
   expect(p.statusText()).toBe("synced");
 });
 
+for (const ignoreCase of [true, false])
+  test(`names whose case changed on the server change here, ${ignoreCase ? "where case doesn't matter" : "and where it does"}`, async () => {
+    const s = server();
+    http = bridge(s);
+    await s.edit("shopping.md", "milk");
+    await s.edit("work/plan.md", "plan");
+    await s.edit("work/deep/more.md", "more");
+    const app = new App();
+    app.ignoreCase = ignoreCase;
+    const p = await start(app, settings(s));
+    app.put("work/plan.md", "plan, edited here");
+    await s.vault.move("shopping.md", "Shopping.md");
+    await s.edit("Shopping.md", "milk, eggs");
+    await s.vault.move("work", "Work");
+    await p.syncNow();
+    expect(p.statusText()).toBe("synced");
+    const notes = ["Shopping.md", "Work/deep/more.md", "Work/plan.md"];
+    expect([...app.files.keys()].filter((f) => f.endsWith(".md")).sort()).toEqual(notes);
+    expect(new TextDecoder().decode((app.files.get("Shopping.md") as TFile).data)).toBe("milk, eggs");
+    expect(s.paths()).toEqual(notes);
+    expect(s.read("Work/plan.md")).toBe("plan, edited here");
+    expect(p.data.state.renames).toEqual([]);
+    expect(s.has(".trash")).toBe(false);
+    await p.syncNow();
+    expect(p.last).toMatchObject({ pulled: 0, pushed: 0, deleted: 0, errors: [] });
+  });
+
+test("a note left behind in a folder whose case changed for the rest isn't deleted", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("work/a.md", "a");
+  await s.edit("work/b.md", "b");
+  const app = new App();
+  app.ignoreCase = true;
+  const p = await start(app, settings(s));
+  await s.vault.move("work/a.md", "Work/a.md");
+  await p.syncNow();
+  await p.syncNow();
+  expect(p.statusText()).toBe("synced");
+  expect([...app.files.keys()].sort()).toEqual(["Work", "Work/a.md", "Work/b.md"]);
+  expect(s.paths()).toEqual(["Work/a.md", "Work/b.md"]);
+  expect(s.has(".trash")).toBe(false);
+});
+
 test("a server that already has both spellings of a name keeps both", async () => {
   const s = server();
   http = bridge(s);
@@ -297,4 +383,31 @@ test("a server that already has both spellings of a name keeps both", async () =
   expect(s.read("Cafe\u0301.md")).toBe("a Mac's");
   expect(s.read("Caf\u00e9.md")).toBe("the vault's");
   expect([...app.files.keys()]).toEqual(["Caf\u00e9.md"]);
+
+  // Doing as it says settles it, whichever of the two is renamed.
+  expect(p.last.errors[0].message).toContain("Rename either one");
+  await s.vault.move("Caf\u00e9.md", "Tea.md");
+  await p.syncNow();
+  expect(p.statusText()).toBe("synced");
+  const text = (path: string) => new TextDecoder().decode((app.files.get(path) as TFile).data);
+  expect([text("Caf\u00e9.md"), text("Tea.md")]).toEqual(["a Mac's", "the vault's"]);
+  expect(s.paths()).toEqual(["Cafe\u0301.md", "Tea.md"]);
 });
+
+for (const gone of ["Cafe\u0301.md", "Caf\u00e9.md"])
+  test(`the same note under both spellings is settled by deleting ${gone.length === 8 ? "the one Obsidian uses" : "the other"}`, async () => {
+    const s = server();
+    http = bridge(s);
+    await s.edit("Cafe\u0301.md", "menu");
+    await s.edit("Caf\u00e9.md", "menu");
+    const app = new App();
+    const p = await start(app, settings(s));
+    expect(p.last.errors[0].message).toContain("Delete either one");
+    expect(s.paths()).toHaveLength(2);
+    await s.vault.trash(gone);
+    await p.syncNow();
+    expect(p.statusText()).toBe("synced");
+    expect(p.last).toMatchObject({ pulled: 0, pushed: 0, deleted: 0 });
+    expect(app.files.has("Caf\u00e9.md")).toBe(true);
+    expect(s.paths()).toHaveLength(1);
+  });

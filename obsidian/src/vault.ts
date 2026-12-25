@@ -1,4 +1,4 @@
-import { TFile, type App } from "obsidian";
+import { TFile, TFolder, type App } from "obsidian";
 import type { Local, LocalFile } from "./engine";
 import { syncable } from "./paths";
 
@@ -87,6 +87,20 @@ export class ObsidianLocal implements Local {
     if (!this.exists(path) || !same(await this.readBytes(path), before)) return false;
     await this.app.vault.modifyBinary(this.file(path), bytes);
     return true;
+  }
+
+  async recase(from: string, to: string) {
+    await this.folderFor(to);
+    const dirs = this.toLocal(to).split("/").slice(0, -1);
+    for (let i = 1; i <= dirs.length; i++) {
+      const dir = dirs.slice(0, i).join("/");
+      if (this.app.vault.getAbstractFileByPath(dir)) continue;
+      // It couldn't be made because it's there under its old name.
+      const old = this.app.vault.getAllLoadedFiles().find((f) => f instanceof TFolder && f.path.toLowerCase() === dir.toLowerCase());
+      if (old) await this.app.vault.rename(old, dir);
+    }
+    // Its folder's rename can have been all there was to do.
+    if (!this.exists(to)) await this.app.vault.rename(this.file(from), this.toLocal(to));
   }
 
   async trash(path: string) {

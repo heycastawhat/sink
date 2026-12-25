@@ -11,7 +11,7 @@ import { createEditor } from '../../web/src/editor.js';
 import { decodeLink, normalizeLineEndings } from '../../web/src/util.js';
 import { demoApi } from './demo.js';
 import { grab } from './grab.js';
-import { copyOf, drafts, fileName, folderOf, putNote, sendDrafts, titleOf } from './save.js';
+import { copyOf, drafts, fetchJson, fileName, folderOf, putNote, sendDrafts, titleOf } from './save.js';
 import './panel.css';
 
 const $ = (id) => document.getElementById(id);
@@ -43,12 +43,16 @@ async function api(path, { method = 'GET', body } = {}) {
     return data;
   }
   const token = cfg.token;
-  const res = await fetch(`${cfg.server}/api${path}`, {
-    method,
-    headers: { authorization: `Bearer ${cfg.token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
+  const { res, data } = await fetchJson(
+    `${cfg.server}/api${path}`,
+    {
+      method,
+      headers: { authorization: `Bearer ${cfg.token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    },
+    // A clip can be 5 MB on its way up, and one that got through unheard would be made again.
+    path === '/clip' ? 180_000 : undefined,
+  );
   if (token !== cfg.token) throw new ApiError(401, { error: 'Signed out' });
   if (res.status === 401) {
     await signOut(true);
@@ -448,9 +452,9 @@ async function show() {
   $('signed-in').textContent = cfg.demo ? 'the demo. Its notes stay in this browser.' : cfg.server;
   $('sign-out-label').textContent = cfg.demo ? 'Leave the demo' : 'Sign out';
   $('folder').value = cfg.folder;
-  await sendDrafts();
   try {
     await loadNotes();
+    if (await sendDrafts()) await loadNotes();
   } catch (err) {
     if (err.status === 401) return;
     toast(`Can't reach ${cfg.server}: ${err.message}`);

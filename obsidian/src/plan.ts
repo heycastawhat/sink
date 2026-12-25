@@ -45,9 +45,10 @@ export function plan(local: Hashes, remote: Hashes, synced: Hashes): Plan {
 
 /**
  * Deleting a lot at once usually means one side is empty by accident (a share that didn't mount, a vault that hadn't
- * loaded), not that someone deleted everything. Returns how many deletions per side are held back until confirmed.
+ * loaded), not that someone deleted everything. Returns how many deletions per side are held back until confirmed:
+ * half of what's synced, or in a small vault (fewer than ten to delete) three quarters. One file is never a lot.
  */
 export function massDeletes(p: Plan, tracked: number): { local: number; remote: number } {
-  const big = (n: number) => (n >= 10 && n * 2 >= tracked ? n : 0);
+  const big = (n: number) => (n > 1 && n >= tracked * (n < 10 ? 0.75 : 0.5) ? n : 0);
   return { local: big(p.deleteLocal.length), remote: big(p.deleteRemote.length) };
 }

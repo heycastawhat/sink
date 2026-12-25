@@ -158,7 +158,12 @@ export default class SinkPlugin extends Plugin {
 
   async saveNow() {
     const { token, folder, state } = this.data;
-    this.app.saveLocalStorage("sink-synced", { token, folder, files: state.files });
+    // Local storage is a few MB, which some 30,000 notes fill. Cleared first, so a list that no longer fits leaves none
+    // rather than an old one: if data.json is then replaced, that means a fresh merge, which deletes nothing.
+    this.app.saveLocalStorage("sink-synced", null);
+    try {
+      this.app.saveLocalStorage("sink-synced", { token, folder, files: state.files });
+    } catch {}
     await this.saveData(this.data);
   }
 

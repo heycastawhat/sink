@@ -17,6 +17,8 @@ export interface Local {
   readBytes(path: string): Promise<ArrayBuffer>;
   writeText(path: string, text: string, before: string | null): Promise<boolean>;
   writeBytes(path: string, bytes: ArrayBuffer, before: ArrayBuffer | null): Promise<boolean>;
+  /** Changes only the case of a name, its own or a folder's. Where case doesn't matter that can't be a new file and a deletion. */
+  recase(from: string, to: string): Promise<void>;
   /** To the vault's own trash, as when the user deletes it. */
   trash(path: string): Promise<void>;
 }
@@ -118,12 +120,20 @@ export class SyncEngine {
     // A name the server lists but won't serve (put there by another sync tool) would fail on every pull.
     const listed = [...notes, ...files].filter((f) => syncable(f.path));
     this.api.learn(listed.map((f) => f.path));
+    const hashes = new Map(listed.map((f) => [f.path, f.hash]));
     const out = new Map<string, string>();
     for (const { path, hash } of listed) {
       const here = vaultPath(path);
-      if (this.api.real(here) === path) out.set(here, hash);
+      const used = this.api.real(here);
+      if (used === path) out.set(here, hash);
       else if (!this.result.errors.some((e) => e.path === path))
-        this.result.errors.push({ path, message: "another file on Sink has the same name to Obsidian; rename one of them there" });
+        this.result.errors.push({
+          path,
+          message:
+            hashes.get(used) === hash
+              ? "Sink has this file twice, with the same content and names that look the same. Delete either one in Sink; the other stays."
+              : "Sink has two different files with names that look the same, and only one can be in Obsidian. Rename either one in Sink and both will be.",
+        });
     }
     return out;
   }
@@ -171,9 +181,10 @@ export class SyncEngine {
 
   private async round(opts: { confirmDeletes?: boolean }): Promise<boolean> {
     this.again = false;
-    const files = await this.local.list();
-    const stats = new Map(files.map((f) => [f.path, f]));
+    let files = await this.local.list();
     let remote = await this.remote();
+    if (await this.recase(files, remote)) files = await this.local.list();
+    const stats = new Map(files.map((f) => [f.path, f]));
     // A save that landed though its answer was lost is ours, not an edit made there. (No mtime: the file may have changed since.)
     for (const [path, hash] of Object.entries(this.state.sent)) {
       if (remote.get(path) === hash) this.state.files[path] = { hash, mtime: -1, size: -1 };
@@ -226,6 +237,31 @@ export class SyncEngine {
     return this.again;
   }
 
+  /** Follows names whose case was changed on the server. */
+  private async recase(files: LocalFile[], remote: Map<string, string>): Promise<boolean> {
+    const gone = files.filter((f) => this.state.files[f.path] && !remote.has(f.path));
+    if (!gone.length) return false;
+    const here = new Set(files.map((f) => f.path));
+    const added = new Map([...remote.keys()].filter((p) => !here.has(p) && !this.state.files[p]).map((p) => [p.toLowerCase(), p]));
+    let changed = false;
+    for (const { path: from } of gone) {
+      const to = added.get(from.toLowerCase());
+      if (!to) continue;
+      try {
+        await this.local.recase(from, to);
+      } catch {
+        continue;
+      }
+      added.delete(from.toLowerCase());
+      this.state.files[to] = this.state.files[from]!;
+      delete this.state.files[from];
+      // The vault reports it like any rename, but this one came from the server.
+      this.state.renames = this.state.renames.filter((r) => r.from !== from || r.to !== to);
+      changed = true;
+    }
+    return changed;
+  }
+
   /** A move rewrites links in other notes there. Edits waiting here go up first, or both sides would have changed those notes. */
   private async pushEdits(files: LocalFile[], stats: Map<string, LocalFile>, remote: Map<string, string>) {
     for (const [path, hash] of await this.hashes(files)) {
@@ -241,19 +277,25 @@ export class SyncEngine {
     }
   }
 
-  /** Moves on the server what was renamed here, when the server's copy is untouched; otherwise the plan handles it. */
+  /**
+   * Moves on the server what was renamed here. If its copy has changed since, that comes along: the plan then sees an
+   * ordinary edit there, to pull or keep beside one made here.
+   */
   private async applyRenames(local: Map<string, LocalFile>, remote: Map<string, string>): Promise<boolean> {
     let moved = false;
+    // Renamed there too, with another note at its old name since? That one isn't what was renamed here.
+    const elsewhere = new Set([...remote].filter(([path]) => !this.state.files[path] && !local.has(path)).map(([, hash]) => hash));
     while (this.state.renames.length) {
       const { from, to } = this.state.renames[0]!;
       const s = this.state.files[from];
-      if (s && remote.get(from) === s.hash && !remote.has(to) && !this.state.files[to] && !local.has(from) && local.has(to)) {
+      const there = remote.get(from);
+      if (s && there && (there === s.hash || !elsewhere.has(s.hash)) && !remote.has(to) && !this.state.files[to] && !local.has(from) && local.has(to)) {
         try {
           await this.api.move(from, to);
           this.state.files[to] = s;
           delete this.state.files[from];
           remote.delete(from);
-          remote.set(to, s.hash);
+          remote.set(to, there);
           moved = true;
         } catch (err) {
           if (err instanceof OfflineError || err instanceof AuthError) throw err;
