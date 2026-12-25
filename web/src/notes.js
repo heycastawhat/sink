@@ -3,7 +3,7 @@
 // (Obsidian, the phone) are never silently overwritten.
 
 import { Compartment } from '@codemirror/state';
-import { copyText, decodeLink, esc, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
+import { copyText, decodeLink, esc, fitMenu, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
 import { backlinksHtml, mentionsHtml, onLinkMention } from './backlinks.js';
 import { api, ApiError, Unauthorized } from './api.js';
 import { createEditor } from './editor.js';
@@ -2659,6 +2659,7 @@ function wireScreen() {
     const r = $('note-more').getBoundingClientRect();
     Object.assign(menu.style, { left: 'auto', right: `${innerWidth - r.right}px`, top: `${r.bottom + 4}px` });
     menu.hidden = false;
+    fitMenu(menu);
     $('note-more').setAttribute('aria-expanded', 'true');
     menu.querySelector('button')?.focus();
   });

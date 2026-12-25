@@ -22,7 +22,7 @@ import { loadPlugins } from './plugin-api.js';
 import { bundledPlugins } from './plugins/index.js';
 import { askConfirm, showQr } from './dialogs.js';
 import { hapticsEnabled, setHaptics } from './haptics.js';
-import { copyText, decodeLink, esc } from './util.js';
+import { copyText, decodeLink, esc, fitMenu } from './util.js';
 import { acceptInvite, inviteName, passkeysWork, signInWithPasskey } from './passkey.js';
 
 // ---------- helpers ----------
@@ -1162,6 +1162,7 @@ function openNewMenu(anchor) {
   // Under the button, kept on screen when the button is near the right edge.
   Object.assign($('new-menu').style, { left: `${Math.min(r.left, innerWidth - 240)}px`, top: `${r.bottom + 6}px` });
   $('new-menu').hidden = false;
+  fitMenu($('new-menu'));
   anchor.setAttribute('aria-expanded', 'true');
   $('new-menu').querySelector('button')?.focus();
 }

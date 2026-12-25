@@ -70,3 +70,26 @@ s.it("a copy button says when the browser has no clipboard, as on plain http", a
   await page.locator("#connect-url-copy").click();
   await page.locator("m3e-snackbar", { hasText: "Couldn't copy" }).waitFor({ state: "attached" });
 });
+
+s.it("a menu's last items can be reached in a short window", async () => {
+  await s.sink.note("Short.md", "# Short\n");
+  const page = await s.browser.open("#/n/Short.md");
+  await page.setViewportSize({ width: 740, height: 360 });
+  const bottom = (sel: string) => page.locator(sel).evaluate((el) => (el.scrollIntoView({ block: "nearest" }), el.getBoundingClientRect().bottom));
+  await page.locator("#note-more").click();
+  expect(await bottom("#note-delete")).toBeLessThanOrEqual(360);
+  await page.setViewportSize({ width: 1024, height: 360 });
+  await page.goto(`${s.sink.url}/#/notes`);
+  await page.locator("#add-btn").click();
+  expect(await bottom('#new-menu [data-new="template"]')).toBeLessThanOrEqual(360);
+});
+
+s.it("a public page's long titles stay on a phone's screen", async () => {
+  await s.sink.api("/publish", { method: "PUT", json: { handle: "sam" } });
+  await s.sink.note("Public.md", `---\npublish: true\n---\n# ${"Longword".repeat(12)}\n`);
+  const page = await s.browser.page(await s.browser.profile(false));
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto(`${s.sink.url}/public/sam`);
+  await page.locator("#public-list a").waitFor();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
+});

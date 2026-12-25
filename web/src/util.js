@@ -63,6 +63,9 @@ export function tableCells(line) {
 /** Copies text, rejecting where there's no clipboard at all (a page on plain http) as it does when the browser refuses. */
 export const copyText = async (text) => navigator.clipboard.writeText(text);
 
+/** Keeps an open menu's last items reachable in a short window (a phone on its side): it scrolls there. */
+export const fitMenu = (menu) => (menu.style.maxHeight = `${innerHeight - menu.getBoundingClientRect().top - 8}px`);
+
 /** A link's %-escapes decoded, or the link as written when they don't decode (`50%off.png`). */
 export function decodeLink(href) {
   try {
