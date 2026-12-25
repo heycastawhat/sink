@@ -2918,6 +2918,9 @@ describe("calendar repeats", () => {
   test("a reminder before the due date doesn't repeat on the due date", () => {
     expect(feed("- [ ] Bins 🔁 every Tuesday 📅 2026-12-29 (@2026-12-28 18:00)")).toEqual(["DTSTART:20261228T180000Z"]);
   });
+  test("a date no month has is left out rather than breaking the feed", () => {
+    expect(feed("- [ ] Rent 📅 2026-02-31")).toBeNull();
+  });
   test("a yearly todo late in a month still repeats", () => {
     expect(feed("- [ ] Birthday 🔁 every year 📅 2026-12-31")).toEqual(["DTSTART;VALUE=DATE:20261231", "RRULE:FREQ=YEARLY"]);
     expect(feed("- [ ] Leap 🔁 every year 📅 2028-02-29")).toEqual(["DTSTART;VALUE=DATE:20280229"]);

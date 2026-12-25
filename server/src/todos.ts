@@ -285,7 +285,7 @@ const fromDayNumber = (n: number) => new Date(n * DAY_MS).toISOString().slice(0,
 const addDays = (d: string, n: number) => fromDayNumber(dayNumber(d) + n);
 
 /** Whether a YYYY-MM-DD is a day the calendar has: 2026-02-31 matches the pattern but would roll over to March. */
-function realDate(d: string): boolean {
+export function realDate(d: string): boolean {
   const [y, m, day] = d.split("-").map(Number) as [number, number, number];
   const t = new Date(Date.UTC(y, m - 1, day));
   return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === day;

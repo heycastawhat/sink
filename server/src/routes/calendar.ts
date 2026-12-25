@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { Auth } from "../auth";
 import type { Space } from "../users";
 import { localIso } from "../time";
-import { REMINDER, parseRule, repeatRule } from "../todos";
+import { REMINDER, parseRule, realDate, repeatRule } from "../todos";
 
 type Row = { path: string; raw: string; text: string; due: string | null; remind_at: number | null; note_title: string; mtime: number };
 
@@ -66,6 +66,8 @@ export function icsFeed(rows: Row[], timeZone: string): string {
     seen.set(key, n + 1);
     const reminder = REMINDER.exec(t.raw);
     const timed = !!reminder?.[2] && t.remind_at !== null;
+    // A day no month has, typed by hand (2026-02-31), would make the whole feed invalid.
+    if (!timed && !realDate(t.due!)) continue;
     lines.push(
       "BEGIN:VEVENT",
       `UID:${key}${n ? `-${n}` : ""}@sink`,
