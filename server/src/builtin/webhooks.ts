@@ -41,8 +41,10 @@ export function webhooksPlugin(fetchImpl: typeof fetch = fetch, retryDelays = [1
                   res = await fetchImpl(to, { method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(10_000) });
                   // Left to follow a 301 or 302 itself (http to https, say), fetch sends an empty GET and calls it delivered.
                   const moved = [301, 302, 307, 308].includes(res.status) && res.headers.get("location");
-                  if (!moved || hops === 5) break;
-                  to = new URL(moved, to).href;
+                  const next = moved && new URL(moved, to).href;
+                  // Bun's fetch also takes file: and s3: addresses, which it never follows a redirect to.
+                  if (!next || hops === 5 || !/^https?:/.test(next)) break;
+                  to = next;
                 }
                 if (res.ok || res.status === 303 || (res.status >= 400 && res.status < 500 && res.status !== 429)) return;
                 throw new Error(`HTTP ${res.status}`);
