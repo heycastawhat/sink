@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { migrations, openDb } from "./db";
-import { assistantWrites, inlineTags, parseNote, parseSearch, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
+import { assistantWrites, inlineTags, parseNote, parseSearch, readFrontmatter, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
 
 const day = 86_400_000;
 let dir: string;
@@ -533,4 +533,31 @@ test("notes with names as long as the disk allows are trashed, restored and copi
   await vault.trash(board);
   await vault.write(board, "y", null);
   expect((await vault.trash(board)).trashed_to).toEndWith(" 1.excalidraw.md");
+});
+
+test("frontmatter tags and aliases in every way YAML writes a list", () => {
+  const fm = (yaml: string) => readFrontmatter(yaml.replace(/^\n/, ""));
+  for (const yaml of [
+    "tags: [a, b] # c",
+    "tags: [a, b]",
+    "tags: a, b # c",
+    "tags: a b",
+    "tags: ['a', \"#b\"]   ",
+    "tags: #a #b",
+    "tags:\n- a\n- b",
+    "tags: # c\n  - a # c\n  - b",
+    "tags:\n\n  - a\n  # c\n\n  - 'b' # c",
+    "tags:\n  -   a\n  -\n  - b\ntitle: x",
+    "tags: [\n  a, # c\n  b\n]",
+    "tags: [a,\n  b]\ntitle: x",
+    "tags: \n  [a, b]",
+  ])
+    expect([yaml, fm(yaml).tags]).toEqual([yaml, ["a", "b"]]);
+  expect(fm("tags:\ntitle: x")).toMatchObject({ tags: [], title: "x" });
+  expect(fm("tags: []\ntitle: x")).toMatchObject({ tags: [], title: "x" });
+  // Never closed: only its own line, not the rest of the properties.
+  expect(fm("tags: [a, b\ntitle: x\npinned: true")).toMatchObject({ tags: ["a", "b"], title: "x", pinned: true });
+  expect(fm("tags: [c#, f]").tags).toEqual(["c#", "f"]);
+  for (const yaml of ["aliases: [Soil mix, C#] # c", "aliases:\n  - Soil mix # c\n\n  - C#", "aliases: [\n  Soil mix,\n  C#\n]", "alias: Soil mix, C#"])
+    expect([yaml, fm(yaml).aliases]).toEqual([yaml, ["Soil mix", "C#"]]);
 });

@@ -186,7 +186,8 @@ export function splitFrontmatter(content: string): { yaml: string | null; body: 
 }
 
 /**
- * Just enough YAML for the keys Sink reads: `title: x`, `tags: [a, b]`, `tags: a, b`, and block lists.
+ * Just enough YAML for the keys Sink reads: `title: x`, `tags: [a, b]` (over several lines too), `tags: a, b`, and
+ * block lists.
  * Anything fancier is left alone (it's still in the file; Sink only indexes it).
  */
 export function readFrontmatter(yaml: string): {
@@ -204,7 +205,36 @@ export function readFrontmatter(yaml: string): {
   const word = (s: string) => unquote(s.replace(/\s#.*$/, "")).toLowerCase();
   const out: ReturnType<typeof readFrontmatter> = { tags: [], aliases: [] };
   const lines = yaml.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
+  // `#` with no space after it isn't a comment here: people write `tags: #a #b`.
+  const uncomment = (s: string) => s.replace(/(^|\s)#(\s.*)?$/, "").trim();
+  let i = 0;
+  /** The list at line `i`, whose key has `value` after it; moves `i` to its last line. */
+  const list = (value: string, separator: RegExp): string[] => {
+    let text = uncomment(value);
+    const items: string[] = [];
+    for (let j = i + 1; !text && j < lines.length; j++) {
+      const line = lines[j]!;
+      if (!line.trim() || /^\s*#/.test(line)) continue;
+      const item = /^\s*-(?:\s+(.*))?$/.exec(line);
+      if (item) items.push(unquote(uncomment(item[1] ?? "")));
+      else if (!items.length && /^\s+\[/.test(line)) text = uncomment(line);
+      else break;
+      i = j;
+    }
+    if (!text) return items;
+    if (text.startsWith("[") && !text.endsWith("]")) {
+      let whole = text;
+      for (let j = i + 1; j < lines.length && !/^\w[\w-]*:/.test(lines[j]!); j++) {
+        whole += ` ${uncomment(lines[j]!)}`;
+        if (!whole.endsWith("]")) continue;
+        text = whole;
+        i = j;
+        break;
+      }
+    }
+    return text.replace(/^\[|\]$/g, "").split(separator).map(unquote);
+  };
+  for (; i < lines.length; i++) {
     const m = /^(\w[\w-]*):\s*(.*)$/.exec(lines[i]!);
     if (!m) continue;
     const [, key, value] = m;
@@ -214,21 +244,9 @@ export function readFrontmatter(yaml: string): {
     if (key === "searchable") out.searchable = /^(true|yes|1)$/.test(word(value!));
     if (key === "private") out.private = /^(true|yes|1)$/.test(word(value!));
     if (key === "color" && COLORS.includes(word(value!))) out.color = word(value!);
-    if (key === "tags" || key === "tag") {
-      if (value) {
-        out.tags.push(...value.replace(/^\[|\]$/g, "").split(/[,\s]+/).map(unquote));
-      } else {
-        while (i + 1 < lines.length && /^\s*-\s+/.test(lines[i + 1]!)) out.tags.push(unquote(lines[++i]!.replace(/^\s*-\s+/, "")));
-      }
-    }
+    if (key === "tags" || key === "tag") out.tags.push(...list(value!, /[,\s]+/));
     // Unlike tags, aliases may hold spaces: only commas separate them.
-    if (key === "aliases" || key === "alias") {
-      if (value) {
-        out.aliases.push(...value.replace(/^\[|\]$/g, "").split(",").map(unquote));
-      } else {
-        while (i + 1 < lines.length && /^\s*-\s+/.test(lines[i + 1]!)) out.aliases.push(unquote(lines[++i]!.replace(/^\s*-\s+/, "")));
-      }
-    }
+    if (key === "aliases" || key === "alias") out.aliases.push(...list(value!, /,/));
   }
   out.tags = out.tags.map((t) => t.replace(/^#/, "").normalize()).filter(Boolean);
   out.aliases = out.aliases.filter(Boolean);

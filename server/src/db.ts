@@ -488,6 +488,10 @@ export const migrations: string[] = [
   CREATE TABLE moves (old TEXT PRIMARY KEY, path TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE INDEX moves_path ON moves(path);
   `,
+  // Tag lists over several lines, or with a comment after them, are read right now; mtime 0 re-reads every note.
+  `
+  UPDATE notes SET mtime = 0;
+  `,
 ];
 
 export function openDb(path: string): Database {
