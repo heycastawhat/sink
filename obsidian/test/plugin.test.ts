@@ -54,6 +54,8 @@ mock.module("obsidian", () => ({
 class App {
   files = new Map<string, TAbstractFile>();
   on: Record<string, (f: TAbstractFile, old: string) => void> = {};
+  loadLocalStorage = (key: string) => JSON.parse(localStorage.getItem(`app-${key}`) ?? "null");
+  saveLocalStorage = (key: string, data: unknown) => localStorage.setItem(`app-${key}`, JSON.stringify(data));
   signIn!: (p: { code: string }) => void;
   workspace = { onLayoutReady: (fn: () => void) => fn(), getActiveFile: () => null };
   fileManager = { trashFile: async (f: TFile) => void this.files.delete(f.path) };
@@ -184,6 +186,34 @@ test("the plugin's data reaching another device before the notes do doesn't dele
   await start(phone, disk);
   expect(s.paths()).toEqual(["a.md", "b.md"]);
   expect([...phone.files.keys()].sort()).toEqual(["a.md", "b.md"]);
+});
+
+test("a device whose data.json was replaced by another's still knows what it synced itself", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("a.md", "a");
+  await s.edit("b.md", "b");
+  // .obsidian/ is shared by a sync tool; what the notes hold on the phone lags behind.
+  const disk = settings(s);
+  const [laptop, phone] = [{ app: new App(), storage: new Map() }, { app: new App(), storage: new Map() }];
+  (await start(phone.app, disk, phone.storage)).onunload();
+  const p = await start(laptop.app, disk, laptop.storage);
+  laptop.app.put("a.md", "a, edited on the laptop");
+  laptop.app.files.delete("b.md");
+  await p.syncNow();
+  p.onunload();
+  expect(s.paths()).toEqual(["a.md"]);
+  await start(phone.app, disk, phone.storage);
+  expect([...phone.app.files.keys()]).toEqual(["a.md"]);
+  expect(s.paths()).toEqual(["a.md"]);
+  expect(s.read("a.md")).toBe("a, edited on the laptop");
+
+  // The vault made again on the phone, its notes still on their way: they aren't deletions.
+  const again = new App();
+  (await start(new App(), disk, laptop.storage)).onunload();
+  await start(again, disk, phone.storage);
+  expect([...again.files.keys()]).toEqual(["a.md"]);
+  expect(s.paths()).toEqual(["a.md"]);
 });
 
 test("a note deleted while Obsidian was closed is still deleted on the server", async () => {

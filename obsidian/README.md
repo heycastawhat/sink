@@ -49,9 +49,9 @@ that differs on both sides keeps both (see below). Nothing is deleted on a first
   "Sync now", because it usually means a side is empty by mistake, not that you deleted everything.
 - Never synced: `.obsidian/`, `.trash/`, or anything starting with a dot, `node_modules`, and names Sink can't store
   (`: * ? " < > |`, or spaces at the ends). Empty folders aren't synced; a folder exists once a note is in it.
-- Signing out, signing in again, changing the folder, or starting with a `data.json` from another device starts the
-  merge afresh (nothing is lost; notes that differ get conflict copies). Renaming the synced folder in Obsidian is
-  followed; if it's missing when Obsidian starts, syncing stops and says so.
+- Signing out, signing in again, or changing the folder starts the merge afresh (nothing is lost; notes that differ
+  get conflict copies). So does a `data.json` from another device, on a device that hasn't synced before. Renaming
+  the synced folder in Obsidian is followed; if it's missing when Obsidian starts, syncing stops and says so.
 
 The status bar (desktop) shows `synced`, `syncing`, `offline`, `N conflicts` or `N problems`; click it to sync and
 see problems.

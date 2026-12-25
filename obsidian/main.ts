@@ -48,16 +48,22 @@ export default class SinkPlugin extends Plugin {
   private failure = "";
   private retryMs = 15_000;
   private ready = false;
+  /** data.json was another device's when Obsidian started. */
+  private replaced = false;
   saveSoon = debounce(() => void this.saveNow(), 2000, true);
 
   async onload() {
     const saved = (await this.loadData()) as Partial<Data> | null;
     this.data = { server: "", token: "", folder: "", login: null, device: "", ...saved, state: { ...emptyState(), ...saved?.state } };
     // data.json can come from another device (a synced .obsidian/) before the notes it lists do. Trusting what was synced
-    // there would make every note still on its way look deleted here.
+    // there would make every note still on its way look deleted here. What this device last synced itself still holds.
     const device = localStorage.getItem("sink-device") ?? randomString(8);
     localStorage.setItem("sink-device", device);
-    if (this.data.device && this.data.device !== device) this.data.state = emptyState();
+    if (this.data.device && this.data.device !== device) {
+      const own = this.app.loadLocalStorage("sink-synced") as Pick<Data, "token" | "folder"> & Pick<SyncState, "files"> | null;
+      this.data.state = { ...emptyState(), ...(own?.token === this.data.token && own.folder === this.data.folder && { files: own.files }) };
+      this.replaced = true;
+    }
     this.data.device = device;
 
     this.statusEl = this.addStatusBarItem();
@@ -89,6 +95,9 @@ export default class SinkPlugin extends Plugin {
   private begin() {
     this.ready = true;
     const v = this.app.vault;
+    // A note missing here may be one that hasn't arrived, not one that was deleted: get it again.
+    const { files } = this.data.state;
+    if (this.replaced) for (const path of Object.keys(files)) if (!this.local().exists(path)) delete files[path];
     this.registerEvent(v.on("create", (f) => this.touched(f)));
     this.registerEvent(v.on("modify", (f) => this.touched(f)));
     this.registerEvent(v.on("delete", (f) => this.touched(f)));
@@ -148,6 +157,8 @@ export default class SinkPlugin extends Plugin {
   }
 
   async saveNow() {
+    const { token, folder, state } = this.data;
+    this.app.saveLocalStorage("sink-synced", { token, folder, files: state.files });
     await this.saveData(this.data);
   }
 

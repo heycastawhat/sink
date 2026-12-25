@@ -34,7 +34,7 @@ export class ObsidianLocal implements Local {
     return f;
   }
 
-  private exists(path: string) {
+  exists(path: string) {
     return this.app.vault.getAbstractFileByPath(this.toLocal(path)) instanceof TFile;
   }
 
