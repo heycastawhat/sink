@@ -472,9 +472,11 @@ $('setup').addEventListener('submit', (e) => {
   $('setup-error').hidden = true;
   let origin;
   try {
-    origin = new URL($('server').value.trim()).origin;
+    // `notes.example.com:8443` parses too, as a scheme of its own.
+    ({ origin } = new URL($('server').value.trim()));
+    if (!/^https?:/.test(origin)) throw new Error();
   } catch {
-    $('setup-error').textContent = "That isn't a web address.";
+    $('setup-error').textContent = "That isn't a web address. Start it with https://";
     $('setup-error').hidden = false;
     return;
   }

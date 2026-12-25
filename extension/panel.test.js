@@ -363,3 +363,11 @@ test('a title is never cut through the middle of an emoji', async () => {
   expect(titleOf(`# ${'a'.repeat(199)}🐴`)).toBe('a'.repeat(199));
   expect(titleOf('- [ ] 🐴 feed')).toBe('🐴 feed');
 });
+
+test('a server address with no https:// says so instead of doing nothing', async () => {
+  await openPanel({ local: { cfg: { server: '', token: '', folder: 'Inbox', demo: false } }, api: () => Response.json({}) });
+  element('server').value = 'notes.example.com:8443';
+  element('setup').submit({ preventDefault() {} });
+  expect(element('setup-error').hidden).toBe(false);
+  expect(element('setup-error').textContent).toContain('https://');
+});
