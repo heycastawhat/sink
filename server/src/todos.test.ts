@@ -194,3 +194,46 @@ test("quick add leaves a repeat it can't write as typed", () => {
   expect(parseQuick("bins every other friday", "2026-12-23")).toEqual({ text: "bins every other friday" });
   expect(parseQuick("bins every 2nd tuesday", "2026-12-23")).toEqual({ text: "bins every 2nd tuesday" });
 });
+
+async function todoApi(run: (vault: Vault, post: (url: string, body: object) => Promise<{ status: number; body: any }>) => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(), "sink-todos-"));
+  const db = openDb(":memory:");
+  try {
+    const vault = new Vault(db, dir);
+    const app = todoRoutes(db, vault, "UTC");
+    await run(vault, async (url, body) => {
+      const res = await app.request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      return { status: res.status, body: await res.json() };
+    });
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a reminder time with no date to go on is refused, not dropped", () =>
+  todoApi(async (vault, post) => {
+    const path = "Tasks.md";
+    // The day it was done or added isn't one to remind on.
+    const text = "- [ ] milk\n- [ ] eggs ➕ 2026-01-01\n- [ ] tea ⏳ 2026-01-01\n";
+    await vault.write(path, text, null);
+    const edit = (line: number, raw: string, change: object) => post("/todos/edit", { path, line, raw, ...change });
+    for (const [line, raw, change] of [
+      [0, "- [ ] milk", { time: "17:00" }],
+      [0, "- [ ] milk", { time: "17:00", due: null }],
+      [1, "- [ ] eggs ➕ 2026-01-01", { time: "17:00" }],
+    ] as const) {
+      const out = await edit(line, raw, change);
+      expect([out.status, out.body.error]).toEqual([400, "a reminder time needs a due date"]);
+    }
+    expect((await vault.read(path)).content).toBe(text);
+    expect((await edit(0, "- [ ] milk", { time: null })).status).toBe(200);
+    expect((await edit(2, "- [ ] tea ⏳ 2026-01-01", { time: "17:00" })).body.raw).toBe("- [ ] tea ⏳ 2026-01-01 (@2026-01-01 17:00)");
+
+    expect((await post("/todos", { path, text: "bread", time: "17:00" })).status).toBe(400);
+    expect((await post("/todos", { path, text: "bread", time: "17:00", natural: true })).status).toBe(400);
+    expect((await vault.read(path)).content).not.toContain("bread");
+    // The date can be in the text.
+    const added = await post("/todos", { path, text: "bread tomorrow", time: "17:00", natural: true, today: "2026-01-01" });
+    expect(added.body).toMatchObject({ raw: "- [ ] bread 📅 2026-01-02 (@2026-01-02 17:00)", time: "17:00" });
+  }));

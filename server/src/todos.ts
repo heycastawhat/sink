@@ -168,6 +168,7 @@ export function todoLine(text: string, due?: string, time?: string, every?: stri
 }
 
 export const REMINDER = new RegExp(String.raw`\s*\(@(${DATE})(?:[ T](\d{1,2}:\d{2}))?\)`);
+const NO_DAY = "a reminder time needs a due date";
 const DUE = new RegExp(String.raw`\s*📅\uFE0F?\s*(${DATE})`, "u");
 const SCHEDULED = new RegExp(String.raw`\s*⏳\uFE0F?\s*(${DATE})`, "u");
 
@@ -190,6 +191,7 @@ export function editTodo(raw: string, change: { text?: string; due?: string | nu
     const reminder = REMINDER.exec(rest);
     const due = change.due === undefined ? (DUE.exec(rest)?.[1] ?? SCHEDULED.exec(rest)?.[1] ?? reminder?.[1] ?? null) : change.due;
     const time = change.time === undefined ? (reminder?.[2] ?? null) : change.time;
+    if (change.time && !due) throw new VaultError(400, NO_DAY);
     // A todo dated only by its scheduled date (⏳) is moved by that, so it stays scheduled rather than becoming due.
     const mark = !DUE.test(rest) && SCHEDULED.test(rest) ? "⏳" : "📅";
     rest = rest.replace(DUE, "").replace(SCHEDULED, mark === "⏳" ? "" : "$&").replace(REMINDER, "");
@@ -608,8 +610,10 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
     const body = addBody.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid body" }, 400);
     const { path = TODO_FILE, natural, client_id, today: typedOn, ...given } = body.data;
-    const { text, due, time, every }: { text: string; due?: string; time?: string; every?: string } =
+    const { text, due, every, ...read }: { text: string; due?: string; time?: string; every?: string } =
       natural && !given.due ? parseQuick(given.text, typedOn ?? today()) : given;
+    const time = given.time ?? read.time;
+    if (time && !due) return c.json({ error: NO_DAY }, 400);
     const line = todoLine(text, due, time, every);
     const add = async () => {
       for (let attempt = 0; ; attempt++) {

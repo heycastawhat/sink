@@ -427,7 +427,6 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     safe(async (args) => {
-      if (args.time && !(args.due === undefined ? /\d{4}-\d{2}-\d{2}/.test(args.raw) : args.due)) throw new ToolError("A reminder time needs a due date: give due too");
       const out = await json<{ raw: string }>(
         await api("/api/todos/edit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args) }),
       );
