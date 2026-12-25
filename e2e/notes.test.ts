@@ -83,3 +83,17 @@ s.it("a change elsewhere redraws the cards without moving the page or taking foc
   expect(await focusedCard(page)).toBe("Focus/Note 2.md");
   expect(await scroll()).toBe(before);
 });
+
+s.it("Tabs forgets a trashed note's tab, the last note's too", async () => {
+  await layout("tabs");
+  const { notes } = (await s.sink.api("/notes")) as { notes: { path: string }[] };
+  for (const { path } of notes) await s.sink.api(`/notes/file?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+  await s.sink.note("Bin.md", "# Bin");
+  const page = await s.browser.open("#/n/Bin.md");
+  await page.locator('[data-tab="Bin.md"]').waitFor();
+  await page.locator("#note-status", { hasText: /Saved|Edited/ }).waitFor();
+  await page.evaluate(() => document.getElementById("note-delete")!.click());
+  await page.locator('[data-tab="Bin.md"]').waitFor({ state: "detached" });
+  await eventually(async () => expect(await page.evaluate(() => localStorage.getItem("sink:tabs"))).toBe("[]"));
+  await layout("classic");
+});

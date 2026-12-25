@@ -1788,6 +1788,7 @@ export const openNoteInfo = () => ({
   text: screen.editor?.getText() ?? '',
 });
 export const allNotes = () => state.notes;
+export const notesLoaded = () => state.loaded;
 const CONFLICT = / \(conflict [^)]+\)( \d+)?(?=(\.excalidraw)?\.md$)/i;
 /** Copies kept when a note had changed elsewhere, each with the note it was a version of (null if that's gone). */
 export const conflictNotes = () =>
