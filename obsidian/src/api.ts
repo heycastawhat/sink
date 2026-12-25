@@ -42,6 +42,8 @@ export class SinkApi {
     private http: Http,
     /** The server's own name for each file and folder, by the name Obsidian has for it. */
     private names = new Map<string, string>(),
+    /** requestUrl waits forever, and one sync runs at a time. Long, so a big vault's scan isn't given up on. */
+    private timeoutMs = 5 * 60_000,
   ) {}
 
   /** Takes the names in a listing. Where two are one to Obsidian, the one spelled its way is the file it means. */
@@ -65,16 +67,22 @@ export class SinkApi {
   private async call(method: string, path: string, init: { query?: Record<string, string>; json?: unknown; body?: ArrayBuffer } = {}) {
     const query = init.query ? "?" + new URLSearchParams(init.query) : "";
     let res;
+    let timer: ReturnType<typeof setTimeout>;
     try {
-      res = await this.http({
+      const request = this.http({
         url: `${this.base}/api${path}${query}`,
         method,
         headers: this.token ? { authorization: `Bearer ${this.token}` } : {},
         contentType: init.json !== undefined ? "application/json" : init.body ? "application/octet-stream" : undefined,
         body: init.json !== undefined ? JSON.stringify(init.json) : init.body,
       });
+      // A big file on a slow connection is still on its way long after a note would be.
+      const wait = path === "/notes/attachment" ? this.timeoutMs * 6 : this.timeoutMs;
+      res = await Promise.race([request, new Promise<never>((_, reject) => (timer = setTimeout(reject, wait)))]);
     } catch {
       throw new OfflineError("can't reach the server");
+    } finally {
+      clearTimeout(timer!);
     }
     if (res.status === 401 && this.token) throw new AuthError("signed out");
     if (res.status >= 502) throw new OfflineError(`server unavailable (${res.status})`);
