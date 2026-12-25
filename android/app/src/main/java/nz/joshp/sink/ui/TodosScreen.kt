@@ -65,6 +65,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -106,6 +108,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.rememberSwipeToDismissBoxState
+import nz.joshp.sink.data.json
 import nz.joshp.sink.data.reminderTime
 import java.time.DayOfWeek
 import java.time.temporal.TemporalAdjusters
@@ -119,6 +122,13 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
     val haptics = rememberHaptics()
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(Unit) { vm.loadTodos() }
+    LaunchedEffect(Unit) {
+        vm.todoMessage.collect { msg ->
+            if (msg == null) return@collect
+            vm.todoMessage.value = null
+            snackbar.showSnackbar(msg)
+        }
+    }
 
     val today = state.today
     // Not started yet (🛫 later): out of the way until their start date.
@@ -131,7 +141,9 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
         "Starts later" to later.sortedBy { it.start },
     ).filter { it.second.isNotEmpty() }
 
-    var editing by remember { mutableStateOf<Todo?>(null) }
+    var editing by rememberSaveable(stateSaver = TodoSaver) { mutableStateOf<Todo?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var editError by remember { mutableStateOf<String?>(null) }
     val toggle = { t: Todo, done: Boolean ->
         // A tick is a small win; un-ticking is just a switch flipping back.
         if (done) haptics.confirm() else haptics.toggle(false)
@@ -161,7 +173,7 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
         }
         Unit
     }
-    val actions = TodoActions(toggle, onEdit = { editing = it }, onReschedule = { t, d -> reschedule(t, d, null) }, onOpenNote)
+    val actions = TodoActions(toggle, onEdit = { editing = it; editError = null }, onReschedule = { t, d -> reschedule(t, d, null) }, onOpenNote)
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerLowest)) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -215,11 +227,9 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
                 .then(if (keyboardUp) Modifier.imePadding() else Modifier.navigationBarsPadding().padding(bottom = TOOLBAR_BOTTOM + TOOLBAR_HEIGHT + 4.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainerLowest),
         ) {
-            AddTodo { text, due, time ->
+            AddTodo(vm.todoDraft, onChange = { vm.todoDraft = it }) {
                 haptics.confirm()
-                val added = vm.tryAddTodo(text, due, time)
-                scope.launch { added.fold({ it }, { it.message })?.let { snackbar.showSnackbar(it) } }
-                added.isSuccess
+                vm.sendTodoDraft()
             }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = toolbarClearance(extra = 76.dp)))
@@ -231,12 +241,14 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
             today,
             onSave = { text, due, time ->
                 haptics.confirm()
-                editing = null
                 val dateChanged = due?.toString() != t.due || time != reminderTime(t.raw)
-                if (text != t.text || dateChanged) {
-                    scope.launch {
-                        vm.editTodo(t, text.takeIf { it != t.text }, dateChanged, due?.toString(), time)?.let { snackbar.showSnackbar(it) }
-                    }
+                if (text == t.text && !dateChanged) editing = null
+                else scope.launch {
+                    // Open until it's saved: a failure still has what was typed.
+                    saving = true
+                    editError = vm.editTodo(t, text.takeIf { it != t.text }, dateChanged, due?.toString(), time)
+                    saving = false
+                    if (editError == null) editing = null
                 }
             },
             onCancelTodo = {
@@ -245,9 +257,13 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
                 scope.launch { snackbar.showSnackbar(vm.cancelTodo(t)) }
             },
             onDismiss = { editing = null },
+            busy = saving,
+            error = editError,
         )
     }
 }
+
+private val TodoSaver = Saver<Todo?, String>(save = { t -> t?.let { json.encodeToString(Todo.serializer(), it) } }, restore = { json.decodeFromString(Todo.serializer(), it) })
 
 @Composable
 private fun EmptyHint() {
@@ -389,6 +405,7 @@ private fun TodoRow(t: Todo, today: String, actions: TodoActions, modifier: Modi
                     ticked = it
                     actions.toggle(t, it)
                 },
+                modifier = Modifier.semantics { contentDescription = t.text.ifEmpty { "Empty task" } },
             )
             Column(Modifier.weight(1f).padding(top = 12.dp).then(if (done) Modifier else Modifier.clickable { actions.onEdit(t) })) {
                 StrikeText(t.text.ifEmpty { "(empty)" }, ticked, MaterialTheme.typography.bodyLarge)
@@ -478,18 +495,23 @@ private fun EditTodoDialog(
     onSave: (String, LocalDate?, String?) -> Unit,
     onCancelTodo: () -> Unit,
     onDismiss: () -> Unit,
+    busy: Boolean,
+    error: String?,
 ) {
     var pickDate by remember { mutableStateOf(false) }
     var pickTime by remember { mutableStateOf(false) }
-    var text by remember { mutableStateOf(t.text) }
-    var due by remember { mutableStateOf(t.due?.let { runCatching { LocalDate.parse(it) }.getOrNull() }) }
-    var time by remember { mutableStateOf(reminderTime(t.raw)?.let { LocalTime.parse(it) }) }
+    var text by rememberSaveable { mutableStateOf(t.text) }
+    var due by rememberSaveable { mutableStateOf(t.due?.let { runCatching { LocalDate.parse(it) }.getOrNull() }) }
+    var time by rememberSaveable { mutableStateOf(reminderTime(t.raw)?.let { LocalTime.parse(it) }) }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("Edit todo") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(text, { text = it }, label = { Text("Todo") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    text, { text = it }, label = { Text("Todo") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    isError = error != null, supportingText = error?.let { { Text(it) } },
+                )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for ((label, date) in quickDates(today)) {
                         FilterChip(
@@ -517,13 +539,13 @@ private fun EditTodoDialog(
         confirmButton = {
             TextButton(
                 onClick = { onSave(text.trim(), due, time?.let { "%02d:%02d".format(java.util.Locale.ROOT, it.hour, it.minute) }) },
-                enabled = text.isNotBlank(),
+                enabled = text.isNotBlank() && !busy,
             ) { Text("Save") }
         },
         dismissButton = {
             Row {
-                TextButton(onClick = onCancelTodo) { Text("Cancel todo", color = MaterialTheme.colorScheme.error) }
-                TextButton(onClick = onDismiss) { Text("Close") }
+                TextButton(onClick = onCancelTodo, enabled = !busy) { Text("Cancel todo", color = MaterialTheme.colorScheme.error) }
+                TextButton(onClick = onDismiss, enabled = !busy) { Text("Close") }
             }
         },
     )
@@ -569,39 +591,18 @@ private fun dueLabel(t: Todo, today: String): String {
 /** Text, and optionally a date and a reminder time. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun AddTodo(onAdd: suspend (String, String?, String?) -> Boolean) {
+private fun AddTodo(draft: TodoDraft, onChange: (TodoDraft) -> Unit, onAdd: () -> Unit) {
     val motion = MaterialTheme.motionScheme
-    val scope = rememberCoroutineScope()
     var pickDate by remember { mutableStateOf(false) }
     var pickTime by remember { mutableStateOf(false) }
-    var text by remember { mutableStateOf("") }
-    var due by remember { mutableStateOf<LocalDate?>(null) }
-    var time by remember { mutableStateOf<LocalTime?>(null) }
-    val submit = {
-        val t = text.trim()
-        if (t.isNotEmpty()) {
-            val d = due
-            val tm = time
-            text = ""
-            due = null
-            time = null
-            scope.launch {
-                val added = onAdd(t, d?.toString(), tm?.let { "%02d:%02d".format(java.util.Locale.ROOT, it.hour, it.minute) })
-                // Back in the field to try again, unless something else is being typed there.
-                if (!added && text.isEmpty()) {
-                    text = t
-                    due = d
-                    time = tm
-                }
-            }
-        }
-    }
+    val (text, due, time) = draft
+    val submit = { if (text.isNotBlank()) onAdd() }
     Column(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
     ) {
         TextField(
             value = text,
-            onValueChange = { text = it },
+            onValueChange = { onChange(draft.copy(text = it)) },
             placeholder = { Text("Add a todo") },
             leadingIcon = { Icon(Icons.Outlined.AddTask, null) },
             trailingIcon = {
@@ -622,13 +623,12 @@ private fun AddTodo(onAdd: suspend (String, String?, String?) -> Boolean) {
             ),
             modifier = Modifier.fillMaxWidth(),
         )
-        if (pickDate) SinkDatePickerDialog(due ?: LocalDate.now(), onPick = { due = it; pickDate = false }, onDismiss = { pickDate = false })
+        if (pickDate) SinkDatePickerDialog(due ?: LocalDate.now(), onPick = { onChange(draft.copy(due = it)); pickDate = false }, onDismiss = { pickDate = false })
         if (pickTime) {
             SinkTimePickerDialog(
                 time ?: LocalTime.of(9, 0),
                 onPick = {
-                    time = it
-                    if (due == null) due = LocalDate.now().plusDays(if (it.isAfter(LocalTime.now())) 0 else 1)
+                    onChange(draft.copy(time = it, due = due ?: LocalDate.now().plusDays(if (it.isAfter(LocalTime.now())) 0 else 1)))
                     pickTime = false
                 },
                 onDismiss = { pickTime = false },
@@ -649,10 +649,7 @@ private fun AddTodo(onAdd: suspend (String, String?, String?) -> Boolean) {
             Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 InputChip(
                     selected = true,
-                    onClick = {
-                        due = null
-                        time = null
-                    },
+                    onClick = { onChange(draft.copy(due = null, time = null)) },
                     label = { Text(lastChipText[0]) },
                     leadingIcon = { Icon(Icons.Outlined.Event, null, Modifier.size(16.dp)) },
                 )

@@ -11,9 +11,15 @@ import nz.joshp.sink.data.attachmentBytes
 import nz.joshp.sink.data.cachedAttachment
 import nz.joshp.sink.data.pdfThumbnailBytes
 import java.io.File
+import java.time.LocalDate
+import java.time.LocalTime
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import nz.joshp.sink.data.Change
@@ -81,7 +87,16 @@ data class TodosState(
     val loaded: Boolean = false,
     val refreshing: Boolean = false,
     val error: String? = null,
-)
+) {
+    /** [t] shown as ticked or not while the server is asked. */
+    fun ticked(t: Todo, done: Boolean) = copy(open = open.map { if (it === t) it.copy(status = if (done) "done" else "open") else it })
+
+    /** Back to [t] as it was, after a [ticked] that didn't reach the server. */
+    fun untick(t: Todo) = copy(open = open.map { if (it.path == t.path && it.line == t.line && it.raw == t.raw) t else it })
+}
+
+/** What's typed in the Todos screen's add field. */
+data class TodoDraft(val text: String = "", val due: LocalDate? = null, val time: LocalTime? = null)
 
 /** The Notes grid and the Todos list. Notes are files on the NAS; this keeps the phone's copy of the list. */
 class NotesViewModel(app: Application) : AndroidViewModel(app) {
@@ -160,9 +175,7 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         if (!type.startsWith("image/") || type == "image/svg+xml") return@withContext null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, bounds)
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= 600) sample *= 2
-        BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+        BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = cardSample(bounds.outWidth, bounds.outHeight) })?.asImageBitmap()
     }?.also { cardImages.put(key, it) }
 
     val hideFoldered: StateFlow<Boolean> = sinkApp.settings.hideFoldered.stateIn(viewModelScope, SharingStarted.Eagerly, false)
@@ -445,7 +458,7 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val open = api.todos("open")
                 val done = if (_todos.value.done != null) api.todos("done").todos else null
-                _todos.update { it.copy(open = open.todos, done = done, today = open.today, loaded = true, error = null) }
+                _todos.update { it.copy(open = open.todos, done = if (it.done == null) null else done ?: it.done, today = open.today, loaded = true, error = null) }
                 loadTodoBadge()
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
@@ -472,17 +485,17 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
      * Ticks straight away on screen, then on the server; a 409 means the line changed, so reload. Returns where the
      * line ended up (for Undo) or an error message.
      */
-    suspend fun toggle(t: Todo, done: Boolean): Result<Toggled> {
-        _todos.update { s ->
-            s.copy(open = s.open.map { if (it === t) it.copy(status = if (done) "done" else "open") else it })
-        }
-        val api = api() ?: return Result.failure(Exception("Signed out"))
+    suspend fun toggle(t: Todo, done: Boolean): Result<Toggled> = viewModelScope.async {
+        // Not in the caller's scope: leaving the screen would skip the reminder sync, and the todo's alarm would still go off.
+        _todos.update { it.ticked(t, done) }
+        val api = api() ?: return@async Result.failure(Exception("Signed out"))
         val result = runCatching { api.toggleTodo(t, done) }
+        if (result.isFailure) _todos.update { it.untick(t) }
         delay(350)
         loadTodos()
         ReminderSync.now(getApplication())
-        return result.recoverCatching { throw Exception(todoError(it)) }
-    }
+        result.recoverCatching { throw Exception(todoError(it)) }
+    }.await()
 
     /** Unticks what [toggle] ticked, taking out the next copy a recurring todo added. */
     suspend fun undoToggle(t: Todo, ticked: Toggled): String? {
@@ -516,17 +529,36 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
     private fun todoError(e: Throwable) =
         if (e is ApiException && e.code == 409) "That todo changed; reloaded" else e.message ?: "Couldn't save"
 
-    /**
-     * Adds a todo; the server reads a date off the end of the text when none is picked ("call mum tomorrow 6pm").
-     * Returns what to tell the user: an error, "Added for Sat 31 Oct, 18:00" when a date was read, else null.
-     */
-    suspend fun addTodo(text: String, due: String?, time: String?): String? =
-        tryAddTodo(text, due, time).fold({ it }, { it.message })
+    /** The add field's text lives here, not on the screen, so a rotation or a look at another tab doesn't clear it. */
+    var todoDraft by mutableStateOf(TodoDraft())
+
+    /** How [sendTodoDraft] went, for the Todos screen's snackbar: now, or when it's next opened. */
+    val todoMessage = MutableStateFlow<String?>(null)
+
+    /** Adds what's in the add field and clears it. If that fails it goes back in to try again, even with the screen gone. */
+    fun sendTodoDraft() {
+        val sent = todoDraft.copy(text = todoDraft.text.trim())
+        if (sent.text.isEmpty()) return
+        todoDraft = TodoDraft()
+        viewModelScope.launch {
+            val added = tryAddTodo(sent.text, sent.due?.toString(), sent.time?.let { "%02d:%02d".format(java.util.Locale.ROOT, it.hour, it.minute) })
+            todoMessage.value = added.fold({ it }, {
+                // Unless something else is being typed there: then the message is the only place left for it.
+                if (todoDraft.text.isEmpty()) {
+                    todoDraft = sent
+                    it.message
+                } else "Couldn't add “${sent.text}”: ${it.message}"
+            })
+        }
+    }
 
     /** The last todo that failed, and its id: trying it again mustn't add it twice if only the answer was lost. */
     private var unsentTodo: Pair<Triple<String, String?, String?>, String>? = null
 
-    /** [addTodo] with failure told apart from success: the error, or the note to show (null when there's nothing to add to "Added"). */
+    /**
+     * Adds a todo; the server reads a date off the end of the text when none is picked ("call mum tomorrow 6pm").
+     * Returns the error, or what to tell the user: "Added for Sat 31 Oct, 18:00" when a date was read, else null.
+     */
     suspend fun tryAddTodo(text: String, due: String?, time: String?): Result<String?> {
         val api = api() ?: return Result.failure(Exception("Signed out"))
         val todo = Triple(text, due, time)
@@ -538,7 +570,7 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         return added.fold(
             { a ->
                 Result.success(a.due?.takeIf { due == null }?.let { d ->
-                    val day = runCatching { java.time.LocalDate.parse(d).format(java.time.format.DateTimeFormatter.ofPattern("EEE d MMM")) }.getOrDefault(d)
+                    val day = runCatching { LocalDate.parse(d).format(java.time.format.DateTimeFormatter.ofPattern("EEE d MMM")) }.getOrDefault(d)
                     "Added for $day" + (a.time?.let { ", $it" } ?: "")
                 })
             },
@@ -581,6 +613,16 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
         return made.fold({ it.path to null }, { null to (if (it is ApiException) it.message ?: "Couldn't make a board" else "You're offline. Boards need the server.") })
     }
+}
+
+/**
+ * How much to scale an image down for its card: to about card width, and to 4 million pixels however tall it is.
+ * Android throws when asked to draw a bitmap over 100 MB, which a long scrolling screenshot is at full size.
+ */
+internal fun cardSample(width: Int, height: Int): Int {
+    var sample = 1
+    while (width / (sample * 2) >= 600 || (width / sample).toLong() * (height / sample) > 4_000_000) sample *= 2
+    return sample
 }
 
 /** What the web app writes for a new board (web/src/board.js): the Obsidian Excalidraw plugin's file, empty. */

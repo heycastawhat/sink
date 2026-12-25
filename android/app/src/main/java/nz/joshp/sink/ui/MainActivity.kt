@@ -1,6 +1,7 @@
 package nz.joshp.sink.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -17,6 +18,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.graphics.Color
@@ -86,7 +88,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -147,7 +151,22 @@ private val NoteTargetSaver = listSaver<NoteTarget?, String>(
     },
 )
 
+/**
+ * What was asked for from outside the app: a note to open, the new-todo dialog, a sign-in to finish. In a view model so
+ * that a rotation neither forgets it nor stops the work that leads to it (copying a shared file, clipping a link).
+ */
+internal class Asked : ViewModel() {
+    val openNote = mutableStateOf<NoteTarget?>(null)
+    val addingTodo = mutableStateOf(false)
+    val addTodoBusy = mutableStateOf(false)
+    val addTodoError = mutableStateOf<String?>(null)
+    val signingIn = mutableStateOf(false)
+    val signInError = mutableStateOf<String?>(null)
+}
+
 class MainActivity : ComponentActivity() {
+    private val asked: Asked by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -160,8 +179,8 @@ class MainActivity : ComponentActivity() {
         // Only once: a rotation recreates the activity, and Recents relaunches it, with the same intent.
         val fresh = savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
         if (fresh) openNote.value = noteTarget(intent)
-        addingTodo.value = fresh && intent.getBooleanExtra(EXTRA_NEW_TODO, false)
         if (fresh) {
+            addingTodo.value = intent.getBooleanExtra(EXTRA_NEW_TODO, false)
             handleSharedFiles(intent)
             handleSharedLink(intent)
         }
@@ -229,16 +248,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val signingIn = mutableStateOf(false)
-    private val signInError = mutableStateOf<String?>(null)
+    private val signingIn get() = asked.signingIn
+    private val signInError get() = asked.signInError
 
     // A note route from a todo reminder, the Take a note tile or widget, or text and files shared from another app.
-    private val openNote = mutableStateOf<NoteTarget?>(null)
+    private val openNote get() = asked.openNote
 
-    // The new-todo dialog, asked for by the Add todo tile or widget.
-    private val addingTodo = mutableStateOf(false)
-    private val addTodoBusy = mutableStateOf(false)
-    private val addTodoError = mutableStateOf<String?>(null)
+    // The new-todo dialog, asked for by the Add todo tile or widget, or the New menu.
+    private val addingTodo get() = asked.addingTodo
+    private val addTodoBusy get() = asked.addTodoBusy
+    private val addTodoError get() = asked.addTodoError
 
     /**
      * Sends the new todo. The dialog stays up until the server has it, and on failure keeps its text and says why. It runs in
@@ -252,8 +271,8 @@ class MainActivity : ComponentActivity() {
         app.appScope.launch {
             val result = vm.tryAddTodo(text, due, null)
             addTodoBusy.value = false
-            // The activity was recreated meanwhile (so the dialog has gone): a toast is the only place left to say so.
-            val gone = isDestroyed || isFinishing
+            // The app was closed meanwhile (and the dialog with it): a toast is the only place left to say so.
+            val gone = isFinishing
             result.onSuccess {
                 addingTodo.value = false
                 android.widget.Toast.makeText(app, it ?: "Added to Todo.md", android.widget.Toast.LENGTH_SHORT).show()
@@ -302,27 +321,28 @@ class MainActivity : ComponentActivity() {
     /** Text shared from another app that is nothing but a web address. */
     private fun sharedLink(intent: Intent): String? =
         if (intent.action != Intent.ACTION_SEND) null
-        else intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { Regex("https?://\\S+").matches(it) }
+        else intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()?.takeIf { Regex("https?://\\S+").matches(it) }
 
     /** A shared link is clipped on the server and the note opens; if that fails it becomes a plain note holding the link. */
     private fun handleSharedLink(intent: Intent) {
         val url = sharedLink(intent) ?: return
         val fallback = sharedText(intent)
         android.widget.Toast.makeText(this, "Clipping…", android.widget.Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val session = (application as SinkApp).settings.session.first()
+        val app = application as SinkApp
+        asked.viewModelScope.launch {
+            val session = app.settings.session.first()
             val result = if (session == null) Result.failure(Exception("Signed out")) else runCatching { Api(session).clipUrl(url) }
             result.onSuccess { openNote.value = NoteTarget(it.path) }.onFailure {
-                android.widget.Toast.makeText(this@MainActivity, "Couldn't clip: ${it.message}", android.widget.Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(app, "Couldn't clip: ${it.message}", android.widget.Toast.LENGTH_LONG).show()
                 openNote.value = NoteTarget(null, text = fallback)
             }
         }
     }
 
-    /** Shared text: the subject (a page title, say) as its heading. */
+    /** Shared text: the subject (a page title, say) as its heading. Styled text isn't a String, and reads as null when asked for as one. */
     private fun sharedText(intent: Intent): String {
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
-        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty().trim()
+        val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.trim().orEmpty()
         return if (subject.isNotEmpty() && subject != text) "# $subject\n\n$text\n" else if (text.isNotEmpty()) "$text\n" else ""
     }
 
@@ -331,8 +351,14 @@ class MainActivity : ComponentActivity() {
         val uris = SharedFiles.uris(intent)
         if (uris.isEmpty()) return
         val text = sharedText(intent)
-        lifecycleScope.launch {
-            val files = withContext(Dispatchers.IO) { SharedFiles.copy(applicationContext, uris) }
+        val app = application
+        asked.viewModelScope.launch {
+            val files = withContext(Dispatchers.IO) { SharedFiles.copy(app, uris) }
+            val missed = uris.size - files.size
+            if (missed > 0) {
+                val what = if (uris.size == 1) "the file" else "$missed of ${uris.size} files"
+                android.widget.Toast.makeText(app, "Couldn't read $what", android.widget.Toast.LENGTH_LONG).show()
+            }
             if (files.isNotEmpty() || text.isNotEmpty()) openNote.value = NoteTarget(null, text = text, files = files)
         }
     }
@@ -351,10 +377,12 @@ class MainActivity : ComponentActivity() {
     private fun handleSignIn(intent: Intent) {
         val uri = intent.data
         if (!SignIn.isCallback(uri)) return
-        lifecycleScope.launch {
-            val settings = (application as SinkApp).settings
+        val settings = (application as SinkApp).settings
+        asked.viewModelScope.launch {
             // Signed in another way since: an old browser tab mustn't swap the account.
             if (settings.session() != null) return@launch
+            // The same intent again after a rotation.
+            if (signingIn.value) return@launch
             signingIn.value = true
             signInError.value = null
             signInError.value = SignIn.complete(settings, uri!!)
@@ -431,6 +459,10 @@ class MainActivity : ComponentActivity() {
         // A note (unless beside the list) and Settings are full-screen pages; the tabs keep the bar.
         val showBar = TABS.any { it.route == route }
         val openNoteAt = { path: String, line: Int? -> open(NoteTarget(path, line)) }
+        // A page still takes taps while it animates away, so the second of a double tap lands on one already left:
+        // only the first may open a note, or go back (past the last page is a blank screen).
+        val on = { route: String -> nav.currentDestination?.route == route }
+        val backFrom = { e: androidx.navigation.NavBackStackEntry -> if (nav.currentBackStackEntry?.id == e.id) nav.popBackStack() }
         // A predictive back gesture out of a note: a tick as it passes halfway, past which the note is mostly gone.
         val haptics = rememberHaptics()
         // And the tabs come back as soon as the gesture heads for a screen that has them, so they're there as the page
@@ -477,7 +509,11 @@ class MainActivity : ComponentActivity() {
                 u,
                 onDownload = {
                     update = null
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl)))
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl)))
+                    } catch (_: ActivityNotFoundException) {
+                        android.widget.Toast.makeText(this, "No browser to download it with", android.widget.Toast.LENGTH_LONG).show()
+                    }
                 },
                 onSkip = {
                     update = null
@@ -554,8 +590,9 @@ class MainActivity : ComponentActivity() {
                     val list = @Composable {
                         NotesScreen(
                             notesVm,
-                            onOpen = { if (it != beside?.path) open(NoteTarget(it, from = morph.take())) },
-                            onNew = { text -> open(NoteTarget(null, folder = notesVm.state.value.folder, text = text)) },
+                            onOpen = { if (on("notes") && it != beside?.path) open(NoteTarget(it, from = morph.take())) },
+                            onNew = { text -> if (on("notes")) open(NoteTarget(null, folder = notesVm.state.value.folder, text = text)) },
+                            onNewTodo = { addingTodo.value = true },
                             onSettings = { flusher.flush { nav.navigate("settings") } },
                         )
                     }
@@ -584,7 +621,7 @@ class MainActivity : ComponentActivity() {
                     }
                   }
                 }
-                composable("todos") { TodosScreen(notesVm, onOpenNote = { p, l -> openNoteAt(p, l) }) }
+                composable("todos") { TodosScreen(notesVm, onOpenNote = { p, l -> if (on("todos")) openNoteAt(p, l) }) }
                 composable(
                     "note?path={path}&line={line}&folder={folder}&text={text}&files={files}&from={from}",
                     arguments = listOf(
@@ -603,7 +640,7 @@ class MainActivity : ComponentActivity() {
                         path = path,
                         line = e.arguments?.getInt("line")?.takeIf { it >= 0 },
                         folder = e.arguments?.getString("folder").orEmpty(),
-                        onBack = { nav.popBackStack() },
+                        onBack = { backFrom(e) },
                         onOpenNote = { openNoteAt(it, null) },
                         onSwitch = { switching.value = true },
                         initialText = e.arguments?.getString("text").orEmpty(),
@@ -614,9 +651,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 composable("pdf?path={path}", arguments = listOf(navArgument("path") { type = NavType.StringType; defaultValue = "" })) { e ->
-                    PdfScreen(notesVm, e.arguments?.getString("path").orEmpty(), onBack = { nav.popBackStack() })
+                    PdfScreen(notesVm, e.arguments?.getString("path").orEmpty(), onBack = { backFrom(e) })
                 }
-                composable("settings") { SettingsScreen(settings, notesVm, session.serverUrl, onBack = { nav.popBackStack() }, onCheckForUpdates = checkForUpdates) }
+                composable("settings") { e -> SettingsScreen(settings, notesVm, session.serverUrl, onBack = { backFrom(e) }, onCheckForUpdates = checkForUpdates) }
             }
             }
             }
@@ -662,10 +699,11 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        // Outside the sheet: it closes before the note is made, and would take the request's answer with it.
+        val scope = androidx.compose.runtime.rememberCoroutineScope()
         if (switching.value) {
             val state by notesVm.state.collectAsState()
             val opened by notesVm.opened.collectAsState()
-            val scope = androidx.compose.runtime.rememberCoroutineScope()
             QuickSwitcherSheet(
                 state.notes,
                 opened,
