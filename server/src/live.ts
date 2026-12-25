@@ -586,6 +586,10 @@ export class Room {
       this.savedState = Y.encodeStateAsUpdate(fork);
       fork.destroy();
       Y.applyUpdate(this.doc, update, FILE);
+      // Lines added at the end (a todo, a daily note's entry) can land right after words typed there meanwhile.
+      const added = /(^|\n)$/.test(this.savedText) && theirs.startsWith(this.savedText) ? theirs.slice(this.savedText.length) : "";
+      const at = this.str.length - added.length;
+      if (added && at && this.str.endsWith(added) && this.str[at - 1] !== "\n") this.doc.transact(() => textOf(this.doc).insert(at, "\n"), FILE);
     }
     this.savedText = theirs;
     this.savedHash = current.hash;
@@ -796,7 +800,12 @@ export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, 
 
 /** Signed in: `/api/live?path=…`. Full-scope tokens only (see app.ts). */
 export async function signedInSocket(c: Context, vault: Vault, subject: string, name: string, publicUrls: string[], active: () => boolean) {
-  if (c.req.header("upgrade")?.toLowerCase() !== "websocket") return c.json({ error: "live editing needs a WebSocket" }, 426);
+  if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
+    // A browser can't see why its socket was refused, so a note deleted meanwhile has to answer 404 here.
+    const err = await vault.read(c.req.query("path") ?? "").then(() => null, (err) => err);
+    if (err && !(err instanceof VaultError)) throw err;
+    return err ? c.json({ error: err.message }, err.status) : c.json({ error: "live editing needs a WebSocket" }, 426);
+  }
   // The browser sends the session cookie with a socket from any page, so it must come from Sink's own.
   const origin = c.req.header("origin");
   if (!c.req.header("authorization") && !(origin && publicUrls.includes(origin))) return c.json({ error: "cross-origin request refused" }, 403);

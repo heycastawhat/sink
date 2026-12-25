@@ -348,6 +348,27 @@ describe("live editing", () => {
     expect(a.text).toBe(`---\ntags: [b]\n---\ntyped ${prose("new")}`);
   });
 
+  test("a todo added while someone types at the end of the note keeps a line of its own", async () => {
+    // Which of the two comes first is up to Yjs, so a few rounds.
+    for (let i = 0; i < 10; i++) {
+      const path = `Append ${i}.md`;
+      await put(path, "bring\n");
+      const a = await open(path);
+      a.insert(6, "typing");
+      await until(() => a.acks > 0, "ack");
+      const res = await s.app.request("/api/todos", {
+        method: "POST",
+        headers: { authorization: `Bearer ${s.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ text: "cake", path }),
+      });
+      expect(res.status).toBe(201);
+      await until(() => a.text.includes("cake"), "the todo");
+      await save(a);
+      expect(["bring\ntyping\n- [ ] cake\n", "bring\n- [ ] cake\ntyping"]).toContain(file(path));
+      expect(a.text).toBe(file(path));
+    }
+  });
+
   test("offline typing syncs on reconnect, also after the server restarts, without doubling anything", async () => {
     await put("Back.md", "abc\n");
     const a = await open("Back.md");
@@ -430,6 +451,7 @@ describe("live editing", () => {
     expect((await fetch(`http://localhost:${s.server.port}/api/live?path=Mine.md`, { headers: { ...upgrade, cookie, origin: "https://evil.test" } })).status).toBe(403);
     // A plain GET (a client asking whether live editing is here, after its socket failed) sends no Origin.
     expect((await fetch(`http://localhost:${s.server.port}/api/live?path=Mine.md`, { headers: { cookie } })).status).toBe(426);
+    expect((await fetch(`http://localhost:${s.server.port}/api/live?path=Gone.md`, { headers: { cookie } })).status).toBe(404);
   });
 
   test("share links: the body only, edits keep the frontmatter, no new properties or images, and editing can be turned off", async () => {

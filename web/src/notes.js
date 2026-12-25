@@ -2389,10 +2389,12 @@ function startPolling() {
  */
 let changeTimer;
 let changes = null;
+let lastChange = '';
 /** Starts listening, once signed in (a signed-out stream is refused and the browser gives up on it). */
 export function listenForChanges(again = false) {
   if ((changes && !again) || typeof EventSource === 'undefined') return;
-  const source = (changes = new EventSource('/api/events'));
+  // The browser says where it got to when it reconnects by itself, but not in a stream opened anew.
+  const source = (changes = new EventSource(`/api/events${lastChange && `?since=${lastChange}`}`));
   const status = (state) => document.dispatchEvent(new CustomEvent('sink:sync', { detail: state }));
   source.addEventListener('error', () => {
     status('reconnecting');
@@ -2401,6 +2403,7 @@ export function listenForChanges(again = false) {
   });
   if (!again) window.addEventListener('online', retryPendingMeta);
   source.addEventListener('change', (e) => {
+    lastChange = e.lastEventId;
     let change;
     try {
       change = JSON.parse(e.data);
@@ -2408,13 +2411,23 @@ export function listenForChanges(again = false) {
       return;
     }
     if (change.type === 'note.deleted') recentRevisions.delete(change.path);
-    if (change.type === 'note.moved') repathRevision(change.from, change.path);
+    if (change.type === 'note.moved') {
+      repathRevision(change.from, change.path);
+      moveUnsaved(change.from, change.path);
+    }
     // Moved elsewhere (another tab, the phone, Obsidian): follow it, or the next save would hit the old path.
     if (screen.path && change.type === 'note.moved' && change.from === screen.path) {
       opened.rename(screen.path, change.path);
       Object.assign(screen, { path: change.path, folder: folderOf(change.path) });
       history.replaceState(history.state, '', noteHash(change.path));
       applyLook();
+      // Back from a dropped connection, the live session can look at the old path, and call it deleted, before this.
+      if (screen.deletedGuid && screen.editor) {
+        screen.live = startLive({ expectedGuid: screen.deletedGuid });
+        // The draft here is this tab's own: it can go once it's sent.
+        if (rawUnsaved(screen.path) === screen.stashed) screen.restoredLiveDraft = screen.stashed;
+        screen.editor.view.dispatch({ effects: liveExtension.reconfigure(screen.live.extension) });
+      }
     }
     if (screen.path && (change.path === screen.path || change.from === screen.path)) refreshOpenNote();
     else if (screen.editor && change.path) screen.editor.refreshEmbed?.(change.from ?? change.path);
@@ -2423,7 +2436,8 @@ export function listenForChanges(again = false) {
   // Every connection starts with "ready". After the first, the stream dropped and came back, and whatever changed
   // in between was never sent: catch up on everything shown.
   let connected = again;
-  source.addEventListener('ready', () => {
+  source.addEventListener('ready', (e) => {
+    lastChange = e.lastEventId;
     status('online');
     retryPendingMeta();
     replayOutbox();

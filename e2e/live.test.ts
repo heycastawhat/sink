@@ -43,3 +43,32 @@ s.it("changes made elsewhere show up again after a proxy answers for a server th
   await s.sink.note("Live/After.md", "# Appeared later\n");
   await eventually(async () => expect(await page.locator("body").innerText()).toContain("Appeared later"));
 });
+
+s.it("an open note deleted while the browser was offline says so, and keeps what was typed", async () => {
+  await s.sink.note("Live/Dropped.md", "# Dropped\n\nStart");
+  const context = await s.browser.profile();
+  const page = await s.browser.page(context);
+  let cut = false;
+  const sockets = new Set<WebSocketRoute>();
+  await context.route("**/api/**", (route) => (cut ? route.abort() : route.continue()));
+  await context.routeWebSocket(/\/api\/live/, (ws) => {
+    if (cut) return void ws.close();
+    ws.connectToServer();
+    sockets.add(ws);
+  });
+  await page.goto(`${s.sink.url}/#/n/Live/Dropped.md`);
+  await page.locator("#note-people .avatar, #note-status", { hasText: "Saved" }).first().waitFor();
+  cut = true;
+  for (const ws of sockets) await ws.close();
+  await page.locator("#note-editor .cm-content").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" MORE");
+  await s.sink.api("/notes/file?path=Live/Dropped.md", { method: "DELETE" });
+  cut = false;
+  await eventually(async () => expect(await page.locator("#note-status").innerText()).toBe("Deleted elsewhere"));
+  await page.keyboard.type(" AND");
+  await eventually(() => {
+    const kept = s.sink.files().filter((f) => f.startsWith("Live/Dropped"));
+    expect(kept.map((f) => s.sink.read(f))).toEqual(["# Dropped\n\nStart MORE AND"]);
+  });
+});
