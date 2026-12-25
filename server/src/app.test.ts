@@ -3226,3 +3226,21 @@ test("an app's conflict copy of a note with a long name is saved, and still name
   }
   expect(fileNameFor("t".repeat(300))).toBe("t".repeat(100));
 });
+
+test("a token's last use is written once a minute, not on every request", async () => {
+  const token = await login();
+  // The first request sets up the account.
+  await get(token, "/api/notes");
+  const lastUsed = async () => ((await (await get(token, "/api/auth/tokens")).json()) as any).tokens[0].last_used_at;
+  const first = await lastUsed();
+  expect(Date.now() - first).toBeLessThan(5000);
+  const writes = () => setup.db.query<{ n: number }, []>("SELECT total_changes() AS n").get()!.n;
+  const before = writes();
+  for (let i = 0; i < 20; i++) expect((await get(token, "/api/notes")).status).toBe(200);
+  expect(writes()).toBe(before);
+  // A clock put right since doesn't leave a time in the future standing.
+  for (const at of [Date.now() - 61_000, Date.now() + 3_600_000]) {
+    setup.db.query("UPDATE tokens SET last_used_at = ?").run(at);
+    expect(Math.abs(Date.now() - (await lastUsed()))).toBeLessThan(5000);
+  }
+});

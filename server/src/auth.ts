@@ -51,22 +51,27 @@ export class Auth {
    */
   check(token: string): { id: string; scope: Scope; subject: string } | null {
     const row = this.db
-      .query<{ id: string; scope: Scope; subject: string }, [string, number]>(
-        "SELECT id, scope, COALESCE(subject, '') AS subject FROM tokens WHERE token_hash = ? AND scope != 'calendar' AND (expires_at IS NULL OR expires_at > ?)",
+      .query<{ id: string; scope: Scope; subject: string; last_used_at: number | null }, [string, number]>(
+        "SELECT id, scope, COALESCE(subject, '') AS subject, last_used_at FROM tokens WHERE token_hash = ? AND scope != 'calendar' AND (expires_at IS NULL OR expires_at > ?)",
       )
       .get(sha256(token), now());
     if (!row) return null;
-    this.db.query("UPDATE tokens SET last_used_at = ? WHERE id = ?").run(now(), row.id);
+    this.used(row);
     return row;
+  }
+
+  /** For Settings, which shows it to the minute: written on every request, each would wait for the disk. */
+  private used(row: { id: string; last_used_at: number | null }) {
+    if (Math.abs(now() - (row.last_used_at ?? 0)) >= 60_000) this.db.query("UPDATE tokens SET last_used_at = ? WHERE id = ?").run(now(), row.id);
   }
 
   /** The account behind a calendar-feed token, or null. One feed link per account: a new one replaces the old. */
   calendarSubject(token: string): string | null {
     const row = this.db
-      .query<{ id: string; subject: string }, [string]>("SELECT id, COALESCE(subject, '') AS subject FROM tokens WHERE token_hash = ? AND scope = 'calendar'")
+      .query<{ id: string; subject: string; last_used_at: number | null }, [string]>("SELECT id, COALESCE(subject, '') AS subject, last_used_at FROM tokens WHERE token_hash = ? AND scope = 'calendar'")
       .get(sha256(token));
     if (!row) return null;
-    this.db.query("UPDATE tokens SET last_used_at = ? WHERE id = ?").run(now(), row.id);
+    this.used(row);
     return row.subject;
   }
 
