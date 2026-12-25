@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach, setSystemTime } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -292,6 +292,23 @@ describe("live editing", () => {
     c.insert(1, "b");
     await until(() => file("Auto.md") === "ab\n", "the write", 3000);
     expect((await c.next("saved")).dirty).toBe(false);
+  });
+
+  test("typing that never pauses is still written", async () => {
+    await put("Nonstop.md", "a\n");
+    const c = await open("Nonstop.md");
+    try {
+      c.insert(1, "b");
+      await until(() => c.messages.some((m) => m.t === "dirty"), "the edit");
+      setSystemTime(new Date(Date.now() + 10_000));
+      for (let i = 0; i < 8 && file("Nonstop.md") === "a\n"; i++) {
+        c.insert(1, "c");
+        await Bun.sleep(100);
+      }
+      expect(file("Nonstop.md")).toContain("cb");
+    } finally {
+      setSystemTime();
+    }
   });
 
   test("a change made elsewhere is merged in, even over unsaved typing", async () => {

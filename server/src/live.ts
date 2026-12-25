@@ -25,6 +25,8 @@ import { assistantWrites, cleanPath, isBoard, MAX_NOTE_BYTES, splitFrontmatter, 
 
 /** How long typing has to pause before the room writes the file. */
 const SAVE_DELAY_MS = 1000;
+/** How long typing that never pauses can keep the room from writing. */
+const MAX_SAVE_WAIT_MS = 10_000;
 /** How long a room with nobody in it stays open, so a quick reload picks up where it was. */
 const IDLE_CLOSE_MS = 30_000;
 const MAX_PEERS = 50;
@@ -127,6 +129,7 @@ export class Room {
   dirty = false;
   private saving: Promise<void> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveBy = 0;
   private failures = 0;
   /** An outside change turned up while a write was out: look at the file again once it's done. */
   private recheck = false;
@@ -354,8 +357,10 @@ export class Room {
   }
 
   private scheduleSave(ms: number) {
+    const now = Date.now();
     if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => void this.save(), ms);
+    else this.saveBy = now + Math.max(ms, MAX_SAVE_WAIT_MS);
+    this.saveTimer = setTimeout(() => void this.save(), Math.max(0, Math.min(ms, this.saveBy - now)));
   }
 
   /** Writes the file now if it's behind. Resolves once it's written (or couldn't be). */
