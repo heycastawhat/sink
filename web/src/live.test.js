@@ -16,3 +16,9 @@ test('a long note rewritten elsewhere is taken in without freezing the page', ()
   // A cursor in the line both have stays in it.
   expect(changes.mapPos(a.indexOf('😀 line'))).toBe(b.indexOf('😀 line'));
 });
+
+test('what was typed at the start of the text stays out of the properties when the whole note was rewritten', () => {
+  const prose = (word) => Array.from({ length: 1000 }, (_, i) => `${word}${i % 7}`).join(' ') + `\n\n---\n\n${word}\n`;
+  const [a, b] = [`---\ntags: [a]\n---\n${prose('old')}`, `---\ntags: [b]\n---\n${prose('new')}`];
+  expect(diffChanges(a, b).mapPos(a.indexOf('old0'), -1)).toBe(b.indexOf('new0'));
+});

@@ -337,6 +337,17 @@ describe("live editing", () => {
     expect(file("Merge.md")).toBe("# ONE\ntwo\nthree\nfour\nfive\n");
   });
 
+  test("typing at the start of the text stays out of the properties when the whole note is rewritten elsewhere", async () => {
+    const prose = (word: string) => Array.from({ length: 1000 }, (_, i) => `${word}${i % 7}`).join(" ") + `\n\n---\n\n${word}\n`;
+    const note = await put("Rewrite.md", `---\ntags: [a]\n---\n${prose("old")}`);
+    const a = await open("Rewrite.md");
+    a.insert(a.text.indexOf("old0"), "typed ");
+    await until(() => a.messages.some((m) => m.t === "dirty"), "the typing");
+    expect((await write("Rewrite.md", `---\ntags: [b]\n---\n${prose("new")}`, note.hash)).status).toBe(200);
+    await until(() => a.text.includes("new"), "the rewrite");
+    expect(a.text).toBe(`---\ntags: [b]\n---\ntyped ${prose("new")}`);
+  });
+
   test("offline typing syncs on reconnect, also after the server restarts, without doubling anything", async () => {
     await put("Back.md", "abc\n");
     const a = await open("Back.md");

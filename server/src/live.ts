@@ -175,7 +175,10 @@ function landmarks(a: string, b: string, piece: RegExp): [number, number, number
 
 /** The steps that turn `a` into `b`, touching only what differs (a character diff, so edits around it survive). */
 export function diffDelta(a: string, b: string): Delta {
-  return diffText(a, b).map(([op, text]) => (op === diff.EQUAL ? { retain: text.length } : op === diff.DELETE ? { delete: text.length } : { insert: text }));
+  // Properties and body apart: a rewrite of both mustn't replace the line between them, which keeps typing out of the properties.
+  const [x, y] = [frontmatterLength(a), frontmatterLength(b)];
+  const steps = x && y ? [...diffText(a.slice(0, x), b.slice(0, y)), ...diffText(a.slice(x), b.slice(y))] : diffText(a, b);
+  return steps.map(([op, text]) => (op === diff.EQUAL ? { retain: text.length } : op === diff.DELETE ? { delete: text.length } : { insert: text }));
 }
 
 /** `delta` moved `by` characters along (its leading retain grown or shrunk). */

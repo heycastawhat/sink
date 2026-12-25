@@ -100,11 +100,16 @@ function landmarks(a, b, piece) {
   return out.reverse();
 }
 
+const frontmatterLength = (text) => /^\uFEFF?---\n[^]*?\n---[ \t]*(?:\n|$)/.exec(text)?.[0].length ?? 0;
+
 /** `a` → `b` as changes to just the parts that differ. */
 export function diffChanges(a, b) {
   const specs = [];
   let pos = 0;
-  for (const [op, text] of diffText(a, b)) {
+  // Properties and body apart: a rewrite of both mustn't replace the line between them, which keeps typing out of the properties.
+  const [x, y] = [frontmatterLength(a), frontmatterLength(b)];
+  const steps = x && y ? [...diffText(a.slice(0, x), b.slice(0, y)), ...diffText(a.slice(x), b.slice(y))] : diffText(a, b);
+  for (const [op, text] of steps) {
     if (op === diff.EQUAL) pos += text.length;
     else if (op === diff.DELETE) {
       specs.push({ from: pos, to: pos + text.length });
