@@ -1474,7 +1474,7 @@ function startLive({ expectedGuid, restored, resume } = {}) {
 function mountEditor(text, resume, liveDoc) {
   loadingText = deferredEditorText();
   screen.live?.destroy();
-  screen.editor?.destroy();
+  screen.editor?.destroy({ path: screen.path, folder: screen.folder });
   $('note-editor').innerHTML = '';
   $('note-screen').classList.remove('board');
   screen.live = startLive({ resume: liveDoc });
@@ -1518,10 +1518,24 @@ function mountEditor(text, resume, liveDoc) {
       const { embed } = await api.attach(file);
       return embed;
     },
+    onLateEmbed: addLateEmbed,
     onError: (err) => toast(`Upload failed: ${err.message}`),
     // /template: a filled-in template at the cursor.
     pickTemplate: () => chooseTemplate(screen.path ? fileName(screen.path) : '', { inline: true }),
   });
+}
+
+/** Puts an image that was still uploading when its note was left into the note: where it was pasted, or at the end if the text changed since. */
+async function addLateEmbed(note, embed, before, after) {
+  if (!note.path) {
+    // Nothing else had been written, or it's a draft this tab still holds and will send itself.
+    const content = blank(before) ? after : `${embed}\n`;
+    note.path = (await api.createNote({ folder: note.folder, title: draftTitle(content), content })).path;
+    return;
+  }
+  const { content, hash } = await api.note(note.path);
+  const now = normalizeLineEndings(content);
+  await api.saveNote(note.path, now === before ? after : `${now.trimEnd()}\n\n${embed}\n`, hash);
 }
 
 // Keep a new note in this tab until there is a server path for it.
@@ -2559,6 +2573,7 @@ async function closeEditor() {
   await flush();
   // Another open or close finished it while the save was out.
   if (!screen.editor) return;
+  let trashed = false;
   if (dirty() && screen.path) {
     stashUnsaved(true);
     const revision = recentRevisions.get(screen.path);
@@ -2579,14 +2594,17 @@ async function closeEditor() {
     } else toast('Couldn’t save the draft in this browser.');
   }
   // A note started here and emptied again before leaving isn't one: don't leave an empty "Untitled" behind.
-  else if (screen.fresh && screen.path && blank(screen.editor.getText())) await api.trashNote(screen.path).catch(() => {});
+  else if (screen.fresh && screen.path && blank(screen.editor.getText())) {
+    trashed = true;
+    await api.trashNote(screen.path).catch(() => {});
+  }
   rememberTab();
   clearTimeout(screen.timer);
   screen.live?.destroy();
   screen.live = null;
   screen.deletedGuid = null;
   renderPeople($('note-people'), []);
-  screen.editor.destroy();
+  screen.editor.destroy({ path: trashed ? null : screen.path, folder: screen.folder });
   screen.editor = null;
   const { path } = screen;
   screen.path = null;

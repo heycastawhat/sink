@@ -38,7 +38,9 @@ export function inlineHtml(s, whole = false) {
     .replace(/~~([^~]+)~~/g, '<s>$1</s>')
     .replace(/==(?=\S)([^=]*[^=\s])==/g, '<mark>$1</mark>')
     .replace(/(^|\s)(#[\p{L}_][\p{L}\p{N}_/-]*)/gu, '$1<span class="ln-tag">$2</span>')
-    .replace(/\u0001([^\u0002]*)\u0002/g, '<span class="ln-link">$1</span>');
+    .replace(/\u0001([^\u0002]*)\u0002/g, '<span class="ln-link">$1</span>')
+    // Left by a picture inside a link.
+    .replace(/[\u0001\u0002]/g, '');
   return html
     .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${code[i]}</code>`)
     .replace(/[\ue021-\ue07e]/g, (c) => esc(String.fromCharCode(c.charCodeAt(0) - 0xe000)));

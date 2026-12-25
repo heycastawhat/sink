@@ -375,11 +375,18 @@ const toolbar = StateField.define({
   provide: (f) => showTooltip.from(f),
 });
 
+/** Whether the line ending at `pos` is a table's `--- | ---` still being typed: it reads as a table from its first dashes. */
+export function unfinished(state, pos) {
+  const table = tableNode(state, pos);
+  return table?.to === pos && table.lastChild.name === 'TableDelimiter' && !/\|\s*$/.test(state.doc.lineAt(pos).text);
+}
+
 /** The line breaks text at the caret needs first, when the caret is right under a table (or at its very end). */
 function gapUnder(state) {
   const { head, empty } = state.selection.main;
   const line = state.doc.lineAt(head);
   if (!empty || head !== line.to || state.readOnly || state.field(activeCell)) return '';
+  if (unfinished(state, head)) return '';
   const end = line.length ? head : line.from - 1;
   return end > 0 && tableNode(state, end)?.to === end ? (line.length ? '\n\n' : '\n') : '';
 }

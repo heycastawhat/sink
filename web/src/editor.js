@@ -23,7 +23,7 @@ import { buzz } from './haptics.js';
 import { pasteHtmlImage } from './paste-image.js';
 import { inlineHtml, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
-import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode } from './table-edit.js';
+import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode, unfinished } from './table-edit.js';
 
 const highlight = HighlightStyle.define([
   { tag: t.heading1, class: 'cm-h1' },
@@ -378,7 +378,8 @@ function tablesDeco(state) {
       if (state.sliceDoc(from, node.from).trim()) return false;
       const to = state.doc.lineAt(node.to).to;
       const active = sel.some((r) => r.head >= from && r.head <= to) && state.field(activeCell);
-      if (active || !sel.some((r) => r.to >= from && r.from < to)) {
+      const typing = sel.some((r) => r.head === to) && unfinished(state, to);
+      if (active || !(typing || sel.some((r) => r.to >= from && r.from < to))) {
         // At the very end of the note an empty line stays under it: without one the caret has nowhere to be, and what's
         // typed is lost.
         const inclusiveEnd = state.readOnly || to < state.doc.length;
@@ -716,10 +717,20 @@ function newNoteHint() {
 
 // A note's first line is its title: typing into an empty note starts a heading, unless what's typed starts
 // other markup (a list, quote, table, embed, slash command…).
-const titleFirst = EditorState.transactionFilter.of((tr) => {
-  if (tr.startState.doc.length || !tr.isUserEvent('input.type') || !/^[^\s#\-*+>|`!\[/%=<~_\d]/u.test(tr.newDoc.sliceString(0, 1))) return tr;
-  return [tr, { changes: { from: 0, insert: '# ' }, sequential: true }];
-});
+const TITLE_START = /^[^\s#\-*+>|`!\[/%=<~_\d]/u;
+const titleFirst = [
+  EditorState.transactionFilter.of((tr) => {
+    if (tr.startState.doc.length || !tr.isUserEvent('input.type') || !TITLE_START.test(tr.newDoc.sliceString(0, 1))) return tr;
+    return [tr, { changes: { from: 0, insert: '# ' }, sequential: true }];
+  }),
+  // Before an input method's first letter lands: moving the text it's composing would leave that letter in twice.
+  EditorView.domEventHandlers({
+    beforeinput(e, view) {
+      if (e.inputType !== 'insertCompositionText' || view.state.doc.length || view.state.readOnly || !TITLE_START.test(e.data ?? '')) return;
+      view.dispatch({ changes: { from: 0, insert: '# ' }, selection: { anchor: 2 }, userEvent: 'input' });
+    },
+  }),
+];
 
 /** Enter after a new note's title leaves a blank line under it, the gap a saved note shows between title and text. */
 function enterAfterTitle(view) {
@@ -1060,6 +1071,7 @@ function pasteLink(e, view) {
  *  path                          this note's path (so an embed never shows it inside itself)
  *  linkTargets() -> [{label, detail}]  for [[ completion
  *  uploadFile(file) -> Promise<string>  pasted/dropped file; returns the text to insert
+ *  onLateEmbed(note, embed, before, after) -> Promise  a file finished uploading after destroy(note): the text without and with it
  */
 export function createEditor(opts) {
   const embedCache = opts.embedCache ?? new Map();
@@ -1137,6 +1149,15 @@ export function createEditor(opts) {
     view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length } });
   };
 
+  // A file's embed, once it's uploaded. The note may have closed meanwhile: its text still takes the embed, but only
+  // the page can save that.
+  let left = null;
+  const insertUploaded = async (view, text, pos) => {
+    const before = view.state.doc.toString();
+    insertEmbed(view, text, pos);
+    if (left) await opts.onLateEmbed?.(left, text, before, view.state.doc.toString());
+  };
+
   // Where dropped files go, kept in step with edits made while they upload (and each one goes after the last).
   const drops = new Set();
   const insertFiles = async (view, files, pos) => {
@@ -1146,7 +1167,7 @@ export function createEditor(opts) {
     for (const file of files) {
       try {
         const text = await opts.uploadFile(file);
-        insertEmbed(view, text, drop.pos);
+        await insertUploaded(view, text, drop.pos);
       } catch (err) {
         opts.onError?.(err);
       }
@@ -1248,7 +1269,8 @@ export function createEditor(opts) {
               // From the text, not the element: a highlighted search word splits an address into several.
               let node = syntaxTree(view.state).resolveInner(view.posAtDOM(href), 1);
               while (node.parent && node.name !== 'URL') node = node.parent;
-              const url = href.dataset.href ?? view.state.sliceDoc(node.from, node.to);
+              // A `[text][ref]` link has none of its own.
+              const url = href.dataset.href ?? (node.name === 'URL' ? view.state.sliceDoc(node.from, node.to) : '');
               if (/^(https?:|mailto:)/i.test(url)) {
                 e.preventDefault();
                 opts.onOpenLink?.(url, { external: true });
@@ -1262,7 +1284,7 @@ export function createEditor(opts) {
             // Without an uploader (an older Android app) leave the paste to the browser rather than swallow the image.
             if (!files.length || !opts.uploadFile) {
               // An image copied from a web page arrives as HTML with no file: fetch it and upload it like a pasted one.
-              if (pasteHtmlImage(e, { uploadFile: opts.uploadFile, insert: (text) => insertEmbed(view, text), onError: opts.onError })) return true;
+              if (pasteHtmlImage(e, { uploadFile: opts.uploadFile, insert: (text) => insertUploaded(view, text).catch((err) => opts.onError?.(err)), onError: opts.onError })) return true;
               return pasteLink(e, view);
             }
             e.preventDefault();
@@ -1349,6 +1371,10 @@ export function createEditor(opts) {
     insertEmbed: (text) => insertEmbed(view, text),
     /** Uploads files and puts their embeds at the cursor, as a paste or drop does. */
     insertFiles: (files) => insertFiles(view, files),
-    destroy: () => view.destroy(),
+    /** `note`: whatever onLateEmbed needs to find the note again. */
+    destroy(note) {
+      left = note;
+      view.destroy();
+    },
   };
 }
