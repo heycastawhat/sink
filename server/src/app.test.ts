@@ -3122,3 +3122,90 @@ test("MCP search_notes finds a match in a folder behind 100 better matches elsew
   const { results } = JSON.parse(((await res.json()) as any).result.content[0].text);
   expect(results.map((r: any) => r.path)).toEqual(["Projects/Plan.md"]);
 });
+
+describe("moved_to", () => {
+  const send = async (method: string, path: string, body?: unknown, token?: string) => {
+    const res = await setup.app.request(path, {
+      method,
+      headers: { authorization: `Bearer ${token ?? (await login())}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, ...((await res.json()) as any) };
+  };
+  const at = (path: string, token?: string) => send("GET", `/api/notes/file?path=${encodeURIComponent(path)}`, undefined, token);
+  const move = (from: string, to: string) => send("POST", "/api/notes/move", { from, to });
+
+  test("every route that takes a note says where it went, through a chain, a folder move and a restart", async () => {
+    const made = await setup.vault.write("Work/Plan.md", "- [ ] Call\n", null);
+    expect((await at("Nowhere.md")).moved_to).toBeUndefined();
+    await move("Work/Plan.md", "Work/Plan B.md");
+    await move("Work", "Old/Job");
+    const gone = async () => {
+      const url = `file?path=${encodeURIComponent("Work/Plan.md")}`;
+      const todo = { path: "Work/Plan.md", line: 0, raw: "- [ ] Call" };
+      return [
+        await at("Work/Plan.md"),
+        await send("PUT", `/api/notes/${url}`, { content: "x", base_hash: made.hash }),
+        await send("PATCH", `/api/notes/${url.replace("file", "meta")}`, { pinned: true }),
+        await send("POST", "/api/todos/toggle", { ...todo, done: true }),
+        await send("POST", "/api/todos/edit", { ...todo, text: "Ring" }),
+      ].map((r) => [r.status, r.moved_to]);
+    };
+    const all = [404, 409, 404, 404, 404].map((status) => [status, "Old/Job/Plan B.md"]);
+    expect(await gone()).toEqual(all);
+    expect((await at("Work/Plan B.md")).moved_to).toBe("Old/Job/Plan B.md");
+    setup.vault = new Vault(setup.db, setup.vaultDir);
+    await setup.vault.scan();
+    expect(await gone()).toEqual(all);
+    // A conflict where the note still is has nothing to follow.
+    expect((await send("PUT", "/api/notes/file?path=Old/Job/Plan%20B.md", { content: "x", base_hash: "0" })).moved_to).toBeUndefined();
+  });
+
+  test("a note moved there and back is just there", async () => {
+    await setup.vault.write("A.md", "a", null);
+    await move("A.md", "B.md");
+    await move("B.md", "A.md");
+    expect((await at("A.md")).content).toBe("a");
+    expect((await at("B.md")).moved_to).toBe("A.md");
+  });
+
+  test("dropped once another note has been at the old path, or takes the new one", async () => {
+    await setup.vault.write("A.md", "a", null);
+    await move("A.md", "B.md");
+    const other = await setup.vault.write("A.md", "another", null);
+    await setup.vault.trash("A.md", other.hash);
+    expect((await at("A.md")).moved_to).toBeUndefined();
+
+    await setup.vault.write("C.md", "c", null);
+    await move("C.md", "D.md");
+    const { trashed_to } = await setup.vault.trash("D.md");
+    expect((await at("C.md")).moved_to).toBeUndefined();
+    await setup.vault.write("D.md", "not c", null);
+    expect((await at("C.md")).moved_to).toBeUndefined();
+    await setup.vault.restore(trashed_to);
+    expect((await at("C.md")).moved_to).toBe("D 1.md");
+
+    // Deleted outside Sink, and its place taken by another note.
+    rmSync(join(setup.vaultDir, "D 1.md"));
+    await setup.vault.write("D 1.md", "not c", null);
+    expect((await at("C.md")).moved_to).toBeUndefined();
+  });
+
+  test("a limited token isn't told about a private note", async () => {
+    const mcp = setup.auth.issueToken("assistant", "abc123", "mcp");
+    await setup.vault.write("A.md", "a", null);
+    await move("A.md", "Secret plan.md");
+    expect((await at("A.md", mcp)).moved_to).toBe("Secret plan.md");
+    await setup.vault.setMeta("Secret plan.md", { private: true });
+    expect((await at("A.md", mcp)).moved_to).toBeUndefined();
+    expect((await at("A.md")).moved_to).toBe("Secret plan.md");
+  });
+
+  test("forgotten after a while", async () => {
+    for (const name of ["A", "B"]) await setup.vault.write(`${name}.md`, "a", null);
+    await move("A.md", "A2.md");
+    setup.db.query("UPDATE moves SET at = at - ?").run(91 * 86_400_000);
+    await move("B.md", "B2.md");
+    expect(setup.db.query("SELECT old FROM moves").all()).toEqual([{ old: "B.md" }]);
+  });
+});

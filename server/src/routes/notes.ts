@@ -90,13 +90,17 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
   };
   const app = new Hono<AuthEnv>();
 
-  /** Vault errors become their status; the 409 on a stale save carries the file as it is now. */
-  const run = async (c: Context<AuthEnv>, fn: () => Promise<Response>) => {
+  /**
+   * Vault errors become their status; the 409 on a stale save carries the file as it is now. One about `note` (a path)
+   * says where it is now if it moved.
+   */
+  const run = async (c: Context<AuthEnv>, fn: () => Promise<Response>, note?: string) => {
     try {
       return await fn();
     } catch (err) {
       if (!(err instanceof VaultError)) throw err;
-      return c.json({ error: err.message, ...(err.current && { current: err.current }) }, err.status);
+      const moved = note && !err.current && (await vault.movedTo(note));
+      return c.json({ error: err.message, ...(err.current && { current: err.current }), ...(moved && { moved_to: moved }) }, err.status);
     }
   };
 
@@ -126,7 +130,7 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
       const q = pathQuery.safeParse(c.req.query());
       if (!q.success) return c.json({ error: "invalid query" }, 400);
       return c.json(await vault.read(q.data.path));
-    }),
+    }, c.req.query("path")),
   );
 
   // Version history: the list, and one version's text. Restoring is a normal save of that text.
@@ -193,7 +197,7 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
         return c.json(await room.saveFallback(path, content, base_hash, live.guid, Buffer.from(live.update, "base64"), keep_version));
       }
       return c.json(await vault.write(q.data.path, content, base_hash, { keepVersion: keep_version }));
-    }),
+    }, c.req.query("path")),
   );
 
   // Keep-style pin and colour; stored as frontmatter so the file stays the truth.
@@ -218,7 +222,7 @@ export function noteRoutes(vault: Vault, maxUploadBytes: number, trashDays = 0) 
       if (c.get("scope") !== "full" && (body.data.publish !== undefined || body.data.searchable !== undefined || body.data.private !== undefined))
         return c.json({ error: "not allowed with this token" }, 403);
       return c.json(await vault.setMeta(q.data.path, changes));
-    }),
+    }, c.req.query("path")),
   );
 
   app.post("/notes", (c) =>

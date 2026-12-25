@@ -483,6 +483,11 @@ export const migrations: string[] = [
   ALTER TABLE live_docs ADD COLUMN body_guid TEXT;
   ALTER TABLE live_docs ADD COLUMN body_state BLOB;
   `,
+  // Where notes that were at `old` are now, for apps that still know them by it (Vault.movedTo).
+  `
+  CREATE TABLE moves (old TEXT PRIMARY KEY, path TEXT NOT NULL, at INTEGER NOT NULL);
+  CREATE INDEX moves_path ON moves(path);
+  `,
 ];
 
 export function openDb(path: string): Database {

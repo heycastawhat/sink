@@ -24,6 +24,8 @@ const SKIP_DIRS = new Set(["node_modules"]);
 const VERSION_GAP_MS = 10 * 60_000;
 const SITTING_GAP_MS = 2 * 60_000;
 const MAX_VERSIONS = 50;
+/** How long a note's old paths lead to it (movedTo). */
+const MOVES_KEPT_MS = 90 * 24 * 60 * 60_000;
 
 export type NoteMeta = {
   path: string;
@@ -562,6 +564,7 @@ export class Vault {
            private = excluded.private`,
       )
       .run(path, title, JSON.stringify(tags), body, hash, size, mtime, now(), pinned ? 1 : 0, color, publish ? 1 : 0, searchable ? 1 : 0, secret ? 1 : 0);
+    this.db.query("DELETE FROM moves WHERE old = ?").run(path);
     this.db.query("DELETE FROM todos WHERE path = ?").run(path);
     if (!isBoard(path)) {
       const insert = this.db.query(
@@ -1075,6 +1078,18 @@ export class Vault {
     }
   }
 
+  /**
+   * Where the note that was at `path` is now, null if it didn't move or there's nothing the caller may see there. Waits
+   * for a move under way: its file is renamed before that's recorded.
+   */
+  async movedTo(path: string): Promise<string | null> {
+    path = path.trim().replace(/^\/+|\/+$/g, "");
+    await this.locked(path, async () => {});
+    const to = this.db.query<{ path: string }, [string]>("SELECT path FROM moves WHERE old = ?").get(path)?.path;
+    // One in the trash is no path `read` takes.
+    return to ? this.read(to).then((n) => n.path, () => null) : null;
+  }
+
   // ---- version history
 
   /**
@@ -1266,8 +1281,8 @@ export class Vault {
       await atomicWrite(abs, content);
       const st = await stat(abs);
       const m = this.index(path, content, st.size, Math.floor(st.mtimeMs));
-      // A share left by a note that went from here outside Sink isn't this new note's.
-      if (current === null) this.db.query("DELETE FROM shares WHERE path = ?").run(path);
+      // A share (or old path) left by a note that went from here outside Sink isn't this new note's.
+      if (current === null) for (const table of ["shares", "moves"]) this.db.query(`DELETE FROM ${table} WHERE path = ?`).run(path);
       this.emit({ type: current === null ? "note.created" : "note.updated", path, source: "sink" });
       return m;
     } catch (err) {
@@ -1346,7 +1361,14 @@ export class Vault {
           // Nothing was at `to` on disk, so a row there is left from a file deleted outside Sink. OR REPLACE would skip
           // the trigger that takes its words out of the search index.
           this.db.query("DELETE FROM notes WHERE path = ? OR substr(path, 1, ?) = ?").run(to, chars(to) + 1, to + "/");
-          this.repath(from, to, !isNote, ["notes", "versions", "shares"]);
+          this.repath(from, to, !isNote, ["notes", "versions", "shares", "moves"]);
+          const at = now();
+          this.db.query("DELETE FROM moves WHERE at < ?").run(at - MOVES_KEPT_MS);
+          for (const old of moved) {
+            const path = to + old.slice(from.length);
+            this.db.query("DELETE FROM moves WHERE old = ?").run(path);
+            this.db.query("INSERT OR REPLACE INTO moves (old, path, at) VALUES (?, ?, ?)").run(old, path, at);
+          }
           // Reminders already sent stay sent under the new name (push.ts keys start with the path and a newline).
           for (const { key } of this.db.query<{ key: string }, []>("SELECT key FROM push_sent").all()) {
             const old = key.slice(0, key.indexOf("\n"));
@@ -1398,9 +1420,11 @@ export class Vault {
    * identity lets offline editors sync into the restored copy, without giving it to a new note at the old path.
    * OR REPLACE: stale state left at the destination gives way.
    */
-  private repath(from: string, to: string, folder: boolean, tables = ["versions", "shares", "live_docs"]) {
-    // Nothing was at `to`, so a share there is a stale one: what arrives mustn't be public through it.
-    this.db.query("DELETE FROM shares WHERE path = ? OR substr(path, 1, ?) = ?").run(to, chars(to) + 1, to + "/");
+  private repath(from: string, to: string, folder: boolean, tables = ["versions", "shares", "live_docs", "moves"]) {
+    // Nothing was at `to`, so a share there is a stale one: what arrives mustn't be public through it. Nor is it the
+    // note old paths lead to.
+    for (const table of ["shares", "moves"])
+      this.db.query(`DELETE FROM ${table} WHERE path = ? OR substr(path, 1, ?) = ?`).run(to, chars(to) + 1, to + "/");
     for (const table of tables) {
       if (!folder) this.db.query(`UPDATE OR REPLACE ${table} SET path = ? WHERE path = ?`).run(to, from);
       else
@@ -1412,7 +1436,7 @@ export class Vault {
 
   /** History, share links and live state of something deleted for good. */
   private forget(path: string) {
-    for (const table of ["versions", "shares", "live_docs"])
+    for (const table of ["versions", "shares", "live_docs", "moves"])
       this.db.query(`DELETE FROM ${table} WHERE path = ? OR substr(path, 1, ?) = ?`).run(path, chars(path) + 1, path + "/");
   }
 

@@ -554,9 +554,10 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
     }
   }
 
-  const fail = (c: Context<AuthEnv>, err: unknown) => {
-    if (err instanceof VaultError) return c.json({ error: err.message }, err.status);
-    throw err;
+  const fail = async (c: Context<AuthEnv>, err: unknown, path: string) => {
+    if (!(err instanceof VaultError)) throw err;
+    const moved = await vault.movedTo(path);
+    return c.json({ error: err.message, ...(moved && { moved_to: moved }) }, err.status);
   };
 
   // Ticks one line. Ticking a recurring todo adds its next copy above it, as Tasks does.
@@ -587,7 +588,7 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
       vault.emit({ type: done ? "todo.done" : "todo.undone", path, text, source: "sink" });
       return c.json({ ok: true, line: out.at, raw: out.raw, ...(added ? { next: added } : {}) });
     } catch (err) {
-      return fail(c, err);
+      return fail(c, err, path);
     }
   });
 
@@ -606,7 +607,7 @@ export function todoRoutes(db: Database, vault: Vault, timeZone: string) {
       });
       return c.json({ ok: true, line: out.at, raw: out.raw });
     } catch (err) {
-      return fail(c, err);
+      return fail(c, err, path);
     }
   });
 
