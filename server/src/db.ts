@@ -520,6 +520,8 @@ export function openDb(path: string): Database {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true, strict: true });
   db.exec("PRAGMA journal_mode = WAL;");
+  // Every commit reaches the disk: live editing counts on what it kept being there after a power cut.
+  db.exec("PRAGMA synchronous = FULL;");
   db.exec("PRAGMA busy_timeout = 5000;");
 
   // Foreign keys stay off while migrating so a table rebuild doesn't cascade-delete its children.

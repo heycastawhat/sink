@@ -21,14 +21,16 @@ import { assistantWrites, cleanPath, isBoard, MAX_NOTE_BYTES, splitFrontmatter, 
  * Share links see the body only (frontmatter can hold things not meant for readers), so they get a second document
  * holding just the body, kept in step with the first both ways. A share client's change is checked like an editable
  * share's PUT: it can't add properties or embeds, and one that tries is undone. The two documents hold the same typing
- * under different identities, so what goes from one to the other is kept in the database before anyone is told of it: after a
- * crash both come back with it, and clients sending theirs again add nothing.
+ * under different identities, so what goes from one to the other is on disk, in the database, before anyone is told of it: after a
+ * crash or a power cut both come back with it, and clients sending theirs again add nothing.
  */
 
 /** How long typing has to pause before the room writes the file. */
 const SAVE_DELAY_MS = 1000;
 /** How long typing that never pauses can keep the room from writing. */
 const MAX_SAVE_WAIT_MS = 10_000;
+/** How often a shared note's changes are put on disk, and so passed on, at most: each time waits for the disk. */
+const LOG_EVERY_MS = 50;
 /** How long a room with nobody in it stays open, so a quick reload picks up where it was. */
 const IDLE_CLOSE_MS = 30_000;
 const MAX_PEERS = 50;
@@ -273,6 +275,11 @@ export class Room {
   /** Changes not passed on yet, and the last one kept in the database (see publish). */
   private outgoing: { view: LiveView; update: Uint8Array; origin: unknown }[] = [];
   private logged = 0;
+  /** Whose changes haven't been confirmed yet, one entry each, and whether cursors are to follow them. */
+  private unconfirmed: Peer[] = [];
+  private presenceDue = false;
+  private publishTimer: ReturnType<typeof setTimeout> | null = null;
+  private publishAfter = 0;
   /** Who changed the note since the last write, and who did before: someone new means the old text is kept as a version. */
   private editors = new Set<string>();
   private lastEditors = new Set<string>();
@@ -386,10 +393,15 @@ export class Room {
     this.savedBody = this.bodyNow();
     this.store();
     // What the note's document took in before there was a second one to keep it in step with.
-    if (this.dirty) this.logged = this.hub.log(this.doc.guid, Y.encodeStateAsUpdate(this.doc, Y.encodeStateVectorFromUpdate(this.savedState)), null);
+    if (this.dirty) this.logged = this.hub.log(this.doc.guid, this.unsaved(), null);
     textOf(body).observe((e, tr) => this.bodyChanged(e.delta as Delta, tr.origin));
     body.on("update", (update: Uint8Array, origin: unknown) => this.relay("body", update, origin));
     return body;
+  }
+
+  /** What the document has that the file didn't when it was last written. */
+  private unsaved() {
+    return Y.encodeStateAsUpdate(this.doc, Y.encodeStateVectorFromUpdate(this.savedState));
   }
 
   private bodyNow(): Saved | null {
@@ -459,12 +471,14 @@ export class Room {
     if (typeof data === "string") return this.control(peer, data);
     const doc = this.docOf(peer.view);
     try {
-      if (data[0] === SYNC_STEP1) peer.send(frame(SYNC_STEP2, Y.encodeStateAsUpdate(doc, data.subarray(1))));
-      else if (data[0] === SYNC_STEP2 || data[0] === UPDATE) {
+      if (data[0] === SYNC_STEP1) {
+        this.publish();
+        peer.send(frame(SYNC_STEP2, Y.encodeStateAsUpdate(doc, data.subarray(1))));
+      } else if (data[0] === SYNC_STEP2 || data[0] === UPDATE) {
         // A reader's copy has nothing of its own to give; anything it sends is ignored.
         if (peer.editor) Y.applyUpdate(doc, data.subarray(1), peer);
-        this.publish();
-        peer.send(ACK);
+        this.unconfirmed.push(peer);
+        this.publishSoon();
       }
     } catch {
       peer.send(JSON.stringify({ t: "status", error: "couldn't read that change" }));
@@ -562,15 +576,24 @@ export class Room {
 
   /** A change to one view's document, to everyone else on it, once what it changed in the other is in too. */
   private relay(view: LiveView, update: Uint8Array, origin: unknown) {
-    if (this.outgoing.push({ view, update, origin }) === 1) queueMicrotask(() => this.publish());
+    if (this.outgoing.push({ view, update, origin }) === 1) queueMicrotask(() => this.publishSoon());
+  }
+
+  /** Publishes now, or in a moment if a change was only just put on disk: typing comes faster than that should be done. */
+  private publishSoon() {
+    const wait = this.body && this.outgoing.length ? this.publishAfter - performance.now() : 0;
+    if (wait <= 0) this.publish();
+    else this.publishTimer ??= setTimeout(() => this.publish(), wait);
   }
 
   /** Passes on the changes made, kept in the database first if there are two documents to come back in step. */
   private publish() {
+    if (this.publishTimer) clearTimeout(this.publishTimer);
+    this.publishTimer = null;
     const out = this.outgoing;
-    if (!out.length) return;
     this.outgoing = [];
-    if (this.body) {
+    if (this.body && out.length) {
+      const started = performance.now();
       const of = (view: LiveView) => {
         const updates = out.filter((u) => u.view === view).map((u) => u.update);
         return updates.length ? Y.mergeUpdates(updates) : null;
@@ -580,11 +603,16 @@ export class Room {
       } catch (err) {
         console.warn(`[live] couldn't keep a change: ${(err as Error).message}`);
       }
+      // A slow disk gets longer: the server does nothing else while it waits for it.
+      const now = performance.now();
+      this.publishAfter = now + Math.max(LOG_EVERY_MS, 5 * (now - started));
     }
     for (const { view, update, origin } of out) {
       const msg = frame(UPDATE, update);
       for (const peer of this.peers.values()) if (peer.view === view && peer !== origin) peer.send(msg);
     }
+    for (const peer of this.unconfirmed.splice(0)) peer.send(ACK);
+    if (this.presenceDue) this.sendPresence();
   }
 
   /** Someone's cursor as a position in `view`'s document. */
@@ -610,6 +638,9 @@ export class Room {
 
   /** Who is here and where their cursors are, to everyone (each in their own view). */
   sendPresence() {
+    // A cursor can be in text the others haven't been sent yet.
+    this.presenceDue = this.outgoing.length > 0;
+    if (this.presenceDue) return;
     for (const peer of this.peers.values()) {
       const people = [...this.peers.values()]
         .filter((p) => p.editor || p.view === "full")
@@ -716,6 +747,8 @@ export class Room {
 
   private async write(): Promise<void> {
     this.publish();
+    // Known before the file has it, or a crash in between makes the file's text an edit from elsewhere: there twice.
+    if (!this.body && this.str !== this.savedText) this.logged = this.hub.log(this.doc.guid, this.unsaved(), null);
     const written = this.logged;
     const path = this.path;
     const text = this.str;
@@ -859,6 +892,7 @@ export class Room {
     this.closed = true;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.publishTimer) clearTimeout(this.publishTimer);
     this.peers.clear();
     this.hub.forget(this);
     this.doc.destroy();
@@ -912,15 +946,9 @@ export class LiveHub {
     })();
   }
 
-  /** Keeps a change until the file has it. Not waiting for the disk: it's for the server dying, and this is every keystroke. */
+  /** Keeps a change until the file has it. */
   log(guid: string, state: Uint8Array | null, body: Uint8Array | null): number {
-    const { db } = this.vault;
-    db.exec("PRAGMA synchronous = NORMAL");
-    try {
-      return Number(db.query("INSERT INTO live_updates (guid, state, body_state) VALUES (?, ?, ?)").run(guid, state, body).lastInsertRowid);
-    } finally {
-      db.exec("PRAGMA synchronous = FULL");
-    }
+    return Number(this.vault.db.query("INSERT INTO live_updates (guid, state, body_state) VALUES (?, ?, ?)").run(guid, state, body).lastInsertRowid);
   }
 
   private unwritten(guid: string): Logged[] {

@@ -753,6 +753,51 @@ describe("live editing", () => {
     expect(file("Between.md")).toBe("two one abc\n");
   });
 
+  test("a crash between writing the file and noting it doesn't double the text of a note that isn't shared either", async () => {
+    await put("Alone.md", "abc\n");
+    const owner = await open("Alone.md");
+    owner.insert(0, "one ");
+    await until(() => owner.acks > 1, "ack");
+    const room = liveFor(s.vault).room("Alone.md") as any;
+    room.store = () => {};
+    await room.save();
+    expect(file("Alone.md")).toBe("one abc\n");
+    await crash("Alone.md");
+    const back = await open("Alone.md", owner.doc);
+    await save(back);
+    expect(back.text).toBe("one abc\n");
+    expect(file("Alone.md")).toBe("one abc\n");
+  });
+
+  test("a shared note's typing is on disk before anyone else has it or it's confirmed, without a wait for the disk each key", async () => {
+    await put("Disk.md", "abc\n");
+    const { id } = await share("Disk.md");
+    const owner = await open("Disk.md");
+    const kim = await openShare(id, "Kim");
+    const { synchronous } = s.db.query("PRAGMA synchronous").get() as { synchronous: number };
+    expect(synchronous).toBe(2);
+    const hub = liveFor(s.vault);
+    const log = hub.log.bind(hub);
+    const kept = new Y.Doc();
+    Y.applyUpdate(kept, Y.encodeStateAsUpdate(owner.doc));
+    let writes = 0;
+    hub.log = (guid, state, body) => {
+      writes++;
+      if (state) Y.applyUpdate(kept, state);
+      return log(guid, state, body);
+    };
+    const early: string[] = [];
+    owner.doc.on("update", () => owner.text.length > kept.getText("t").length && early.push(owner.text));
+    const before = kim.acks;
+    for (let i = 0; i < 100; i++) {
+      kim.insert(i, "x");
+      await Bun.sleep(2);
+    }
+    await until(() => owner.text === "x".repeat(100) + "abc\n" && kim.acks === before + 100, "all of it");
+    expect(early).toEqual([]);
+    expect(writes).toBeLessThan(25);
+  });
+
   describe("properties stay out of a share link while their block is broken", () => {
     const PROPS = "---\nsecret: hunter2\ntags: [a]\n---\n";
     const setup = async (path: string, body = "abc\n") => {
