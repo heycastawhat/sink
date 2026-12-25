@@ -21,7 +21,7 @@ import { tags as t } from '@lezer/highlight';
 import './editor.css';
 import { buzz } from './haptics.js';
 import { pasteHtmlImage } from './paste-image.js';
-import { inlineHtml, tableCells } from './util.js';
+import { inlineHtml, noteLink, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
 import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode, typedRow, unfinished } from './table-edit.js';
 
@@ -505,6 +505,7 @@ class NoteEmbedWidget extends WidgetType {
         embedCache: cache,
         embedDepth: depth + 1,
         embedTrail: [...trail, note.path],
+        path: note.path,
       });
       view.requestMeasure();
     });
@@ -1062,7 +1063,7 @@ function pasteLink(e, view) {
  * Builds an editor in `parent`.
  *  doc            initial text
  *  onChange(text) every edit
- *  onOpenLink(target, {newTab})  [[wikilink]] or url clicked
+ *  onOpenLink(target, {newTab, path})  [[wikilink]] or url clicked; `path`: the note a relative link points at, if it's there
  *  readOnly                      a page to read (a shared note), not edit
  *  resolveEmbed(name) -> url     for ![[image.png]]; or a Promise of one, the same object for the same name
  *  resolveImage(src) -> url      for ![](relative/path.png); likewise
@@ -1270,10 +1271,17 @@ export function createEditor(opts) {
               let node = syntaxTree(view.state).resolveInner(view.posAtDOM(href), 1);
               while (node.parent && node.name !== 'URL') node = node.parent;
               // A `[text][ref]` link has none of its own.
-              const url = href.dataset.href ?? (node.name === 'URL' ? view.state.sliceDoc(node.from, node.to) : '');
+              const url = (href.dataset.href ?? (node.name === 'URL' ? view.state.sliceDoc(node.from, node.to) : '')).replace(/^<(.*)>$/, '$1');
               if (/^(https?:|mailto:)/i.test(url)) {
                 e.preventDefault();
                 opts.onOpenLink?.(url, { external: true });
+                return true;
+              }
+              const note = noteLink(url, opts.path);
+              if (note) {
+                e.preventDefault();
+                buzz('tick');
+                opts.onOpenLink?.(note.target, { newTab: e.shiftKey, path: note.path });
                 return true;
               }
             }

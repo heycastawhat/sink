@@ -75,3 +75,30 @@ s.it("plain text pasted under a table stays out of it, and pasted rows go in", a
   await paste(page, "x\ty\n1\t2");
   expect(await text(page)).toBe(`${TABLE}\n\n| x   | y   |\n| --- | --- |\n| 1   | 2   |\n`);
 });
+
+s.it("a relative markdown link opens the note it points at", async () => {
+  await s.sink.note("Other.md", "# Top other");
+  await s.sink.note("Links/Other.md", "# Near other");
+  await s.sink.note("Links/Deep/My note.md", "# Mine");
+  await s.sink.note("Links/From.md", "# From\n\n[near](Other.md)\n\n[up](../Other.md)\n\n[deep](<Deep/My note.md>)\n\n[enc](Deep/My%20note.md#Part)\n\n[file](data.csv)\n\nend");
+  for (const [name, path] of [["near", "Links/Other"], ["up", "Other"], ["deep", "Links/Deep/My%20note"], ["enc", "Links/Deep/My%20note"]]) {
+    const page = await s.browser.open("#/n/Links/From.md");
+    await page.locator("#note-editor .cm-link-text", { hasText: name }).click();
+    await eventually(async () => expect(await page.evaluate(() => location.hash)).toContain(`#/n/${path}`));
+  }
+  const files = s.sink.files();
+  const page = await s.browser.open("#/n/Links/From.md");
+  await page.locator("#note-editor .cm-link-text", { hasText: "file" }).click();
+  await page.waitForTimeout(500);
+  expect(s.sink.files()).toEqual(files);
+});
+
+s.it("a relative markdown link in the phone's editor opens its note, or the heading", async () => {
+  const links = [{ label: "Other", detail: "" }, { label: "Other", detail: "Links" }];
+  const page = await editor("[near](Other.md)\n\n[gone](sub/Gone.md)\n\n[web](https://x.nz)\n\n[pdf](a.pdf)\n\n[part](#Part)\n\n## Part\n\nend", { path: "Links/A.md", links });
+  for (const name of ["near", "gone", "web", "pdf", "part"]) {
+    await page.locator(".cm-link-text", { hasText: name }).click();
+    await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  }
+  expect(await page.evaluate(() => (window as any).opened)).toEqual(["Links/Other.md", "sub/Gone.md", "https://x.nz"]);
+});

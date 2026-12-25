@@ -69,9 +69,9 @@ async function showNote(handle, notes, path) {
     doc: shown(note.content),
     readOnly: true,
     path: note.path,
-    onOpenLink: (target) => {
+    onOpenLink: (target, { path } = {}) => {
       if (/^https?:/i.test(target)) return window.open(target, '_blank', 'noopener,noreferrer');
-      const to = findNote(notes, target);
+      const to = notes.find((n) => n.path === path) ?? findNote(notes, target);
       if (to) location.href = noteUrl(handle, to.path);
     },
     ...attachments(note.path),
