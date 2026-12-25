@@ -63,6 +63,7 @@ const mockLive = () => ({
     session.extension.push(liveExtension.of(session.extension.at(-1)));
     return session;
   },
+  sendDraftDoc: async () => false,
   renderPeople() {},
 });
 

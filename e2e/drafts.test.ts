@@ -1,0 +1,163 @@
+import { expect } from "bun:test";
+import type { Page } from "playwright-core";
+import { eventually, suite } from "./harness";
+
+const s = suite();
+const editor = ".cm-content";
+const count = (text: string | null, word: string) => (text ?? "").split(word).length - 1;
+const texts = (folder: string) => s.sink.files().filter((f) => f.startsWith(`${folder}/`)).map((f) => s.sink.read(f)).sort();
+const append = async (page: Page, text: string) => {
+  await page.locator(editor).click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(text);
+};
+const saved = (page: Page) => page.locator("#note-status", { hasText: "Saved" }).waitFor();
+const draftKey = (path: string) => `sink:account-unsaved:${JSON.stringify(["e2e-user", path])}`;
+const hashOf = async (path: string) => ((await s.sink.api(`/notes/file?path=${encodeURIComponent(path)}`)) as { hash: string }).hash;
+
+/** A profile whose live socket can stop hearing the server (`deaf`) or lose both ways (`dead`), without closing. */
+async function profile() {
+  const context = await s.browser.profile();
+  const link = { deaf: false, dead: false, cut: false };
+  await context.route("**/api/**", (route) => (link.cut ? route.abort() : route.fallback()));
+  await context.routeWebSocket(/\/api\/live/, (ws) => {
+    if (link.cut) return void ws.close();
+    const server = ws.connectToServer();
+    ws.onMessage((m) => void (link.dead || server.send(m)));
+    server.onMessage((m) => void (link.dead || link.deaf || ws.send(m)));
+  });
+  return {
+    context,
+    link,
+    async open(hash: string) {
+      const page = await s.browser.page(context);
+      await page.goto(`${s.sink.url}/${hash}`);
+      return page;
+    },
+  };
+}
+
+for (const how of ["reopening the note", "another tab's outbox"]) {
+  s.it(`typing the server got but never confirmed, while someone else types, isn't doubled by ${how}`, async () => {
+    const path = `Doubled ${how.length}/Note.md`;
+    await s.sink.note(path, "# N\n\nStart\n\nEnd");
+    const mine = await profile();
+    const a = await mine.open(`#/n/${path}`);
+    await saved(a);
+    const b = await s.browser.open(`#/n/${path}`);
+    await saved(b);
+    // Someone else typing without a pause, so the server doesn't write the file yet.
+    await b.locator(editor).click();
+    await b.keyboard.press("Control+Home");
+    await b.keyboard.press("End");
+    let typing = true;
+    const other = (async () => {
+      while (typing) {
+        await b.keyboard.type("x");
+        await Bun.sleep(150);
+      }
+    })();
+    await Bun.sleep(300);
+    mine.link.deaf = true;
+    await append(a, " MORE");
+    await b.locator(editor, { hasText: "MORE" }).waitFor();
+    expect(s.sink.read(path)).not.toContain("MORE");
+    await a.goto("about:blank");
+    mine.link.deaf = false;
+    const again = await mine.open(how === "reopening the note" ? `#/n/${path}` : "#/notes");
+    await Bun.sleep(3000);
+    typing = false;
+    await other;
+    await Bun.sleep(2500);
+    expect(count(s.sink.read(path), "MORE")).toBe(1);
+    expect(count(await b.locator(editor).innerText(), "MORE")).toBe(1);
+    expect(s.sink.read(path)).toMatch(/^# Nx+\n\nStart\n\nEnd MORE$/);
+    expect(texts(path.split("/")[0]!)).toHaveLength(1);
+    expect(await again.evaluate((k) => localStorage.getItem(k), draftKey(path))).toBeNull();
+  }, 60_000);
+
+  for (const others of [false, true]) {
+    s.it(`a network that dies mid-word ${others ? "makes a conflict copy only if someone else changed the note" : "doesn't make a conflict copy of your own note"} (${how})`, async () => {
+      const path = `Died ${how.length} ${others}/Note.md`;
+      await s.sink.note(path, "# N\n\nStart");
+      const mine = await profile();
+      const a = await mine.open(`#/n/${path}`);
+      await saved(a);
+      mine.link.deaf = true;
+      await append(a, " one t");
+      await eventually(() => expect(s.sink.read(path)).toBe("# N\n\nStart one t"));
+      mine.link.dead = true;
+      await a.keyboard.type("wo");
+      await a.goto("about:blank");
+      if (others) {
+        await s.sink.api(`/notes/file?path=${encodeURIComponent(path)}`, { method: "PUT", json: { content: "# New\n\nStart one t", base_hash: await hashOf(path) } });
+      }
+      mine.link.deaf = mine.link.dead = false;
+      await mine.open(how === "reopening the note" ? `#/n/${path}` : "#/notes");
+      const expected = others ? ["# N\n\nStart one two", "# New\n\nStart one t"] : ["# N\n\nStart one two"];
+      await eventually(() => expect(texts(path.split("/")[0]!)).toEqual(expected));
+      await Bun.sleep(1000);
+      expect(texts(path.split("/")[0]!)).toEqual(expected);
+    });
+  }
+}
+
+s.it("edits synced after a dropped connection aren't added again when the page goes before the file is written", async () => {
+  const path = "Synced/Note.md";
+  await s.sink.note(path, "# N\n\nStart");
+  const mine = await profile();
+  const sockets: { close(): Promise<void> }[] = [];
+  await mine.context.routeWebSocket(/\/api\/live/, (ws) => {
+    if (mine.link.cut) return void ws.close();
+    ws.connectToServer();
+    sockets.push(ws);
+  });
+  const a = await mine.open(`#/n/${path}`);
+  await saved(a);
+  const b = await s.browser.open(`#/n/${path}`);
+  await saved(b);
+  mine.link.cut = true;
+  for (const ws of sockets) await ws.close();
+  await append(a, " MORE");
+  await b.locator(editor).click();
+  await b.keyboard.press("Control+Home");
+  await b.keyboard.press("End");
+  let typing = true;
+  const other = (async () => {
+    while (typing) {
+      await b.keyboard.type("x");
+      await Bun.sleep(150);
+    }
+  })();
+  mine.link.cut = false;
+  await b.locator(editor, { hasText: "MORE" }).waitFor({ timeout: 15_000 });
+  await a.goto("about:blank");
+  await mine.open("#/notes");
+  await Bun.sleep(3000);
+  typing = false;
+  await other;
+  await Bun.sleep(2500);
+  expect(s.sink.read(path)).toMatch(/^# Nx+\n\nStart MORE$/);
+  expect(texts("Synced")).toHaveLength(1);
+}, 60_000);
+
+s.it("a full browser store still keeps the draft, without its document", async () => {
+  const path = "Full/Note.md";
+  await s.sink.note(path, "# N\n\nStart");
+  const mine = await profile();
+  const a = await mine.open(`#/n/${path}`);
+  await saved(a);
+  mine.link.dead = true;
+  await a.evaluate(() => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k: string, v: string) {
+      if (v.length > 200) throw new DOMException("full", "QuotaExceededError");
+      set.call(this, k, v);
+    };
+  });
+  await append(a, " MORE");
+  await a.goto("about:blank");
+  mine.link.dead = false;
+  await mine.open("#/notes");
+  await eventually(() => expect(texts("Full")).toEqual(["# N\n\nStart MORE"]));
+});
