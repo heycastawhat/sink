@@ -26,11 +26,85 @@ const frame = (type, payload) => {
   return out;
 };
 
+/** How much a comparison may cost, in squared characters (under 100 ms): beyond it a changed stretch is replaced whole. */
+const DIFF_BUDGET = 4_000_000;
+/** What a long text is lined up by before its letters are compared: the lines both have, then the words. */
+const LANDMARKS = [/[^\n]+/g, /[\p{L}\p{N}]+/gu];
+
+/**
+ * A character diff of `a` and `b`, in time that stays reasonable however different they are: fast-diff's grows with the
+ * square of what changed, and the page is frozen meanwhile. A long change is split at the lines, then the words, that
+ * appear once in both, and only the stretches between them are compared letter by letter. (server/src/live.ts has the same.)
+ */
+function diffText(a, b) {
+  const out = [];
+  let budget = DIFF_BUDGET;
+  const push = (op, text) => {
+    if (text) out.push([op, text]);
+  };
+  const compare = (a, b, level) => {
+    let start = 0;
+    let end = 0;
+    const shorter = Math.min(a.length, b.length);
+    while (start < shorter && a[start] === b[start]) start++;
+    if (/[\ud800-\udbff]/.test(a[start - 1] ?? '')) start--;
+    while (end < shorter - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+    if (end && /[\udc00-\udfff]/.test(a[a.length - end])) end--;
+    push(diff.EQUAL, a.slice(0, start));
+    const [from, to] = [a.slice(start, a.length - end), b.slice(start, b.length - end)];
+    const cost = (from.length + to.length) ** 2;
+    if (from && to && cost <= budget) {
+      budget -= cost;
+      out.push(...diff(from, to));
+    } else if (from && to && level < LANDMARKS.length) {
+      let [i, j] = [0, 0];
+      for (const [x, y, length] of landmarks(from, to, LANDMARKS[level])) {
+        compare(from.slice(i, x), to.slice(j, y), level + 1);
+        push(diff.EQUAL, from.slice(x, x + length));
+        [i, j] = [x + length, y + length];
+      }
+      compare(from.slice(i), to.slice(j), level + 1);
+    } else {
+      push(diff.DELETE, from);
+      push(diff.INSERT, to);
+    }
+    push(diff.EQUAL, a.slice(a.length - end));
+  };
+  compare(a, b, 0);
+  return out;
+}
+
+/** The pieces found exactly once in both texts, as many as come in the same order: [where in `a`, where in `b`, length]. */
+function landmarks(a, b, piece) {
+  const once = (text) => {
+    const at = new Map();
+    for (const m of text.matchAll(piece)) at.set(m[0], at.has(m[0]) ? -1 : m.index);
+    return at;
+  };
+  const inB = once(b);
+  // The longest run in order: `ends[n]` is the one of n + 1 pieces that finishes earliest in `b`.
+  const ends = [];
+  for (const [text, x] of once(a)) {
+    const y = inB.get(text) ?? -1;
+    if (x < 0 || y < 0) continue;
+    let [low, high] = [0, ends.length];
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (ends[mid].y < y) low = mid + 1;
+      else high = mid;
+    }
+    ends[low] = { x, y, length: text.length, before: ends[low - 1] };
+  }
+  const out = [];
+  for (let link = ends.at(-1); link; link = link.before) out.push([link.x, link.y, link.length]);
+  return out.reverse();
+}
+
 /** `a` → `b` as changes to just the parts that differ. */
-function diffChanges(a, b) {
+export function diffChanges(a, b) {
   const specs = [];
   let pos = 0;
-  for (const [op, text] of diff(a, b)) {
+  for (const [op, text] of diffText(a, b)) {
     if (op === diff.EQUAL) pos += text.length;
     else if (op === diff.DELETE) {
       specs.push({ from: pos, to: pos + text.length });

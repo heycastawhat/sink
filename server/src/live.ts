@@ -98,9 +98,84 @@ export function frontmatterLength(s: string): number {
   return s.length - splitFrontmatter(s).body.length;
 }
 
+/** How much a comparison may cost, in squared characters (under 100 ms): beyond it a changed stretch is replaced whole. */
+const DIFF_BUDGET = 4_000_000;
+/** What a long text is lined up by before its letters are compared: the lines both have, then the words. */
+const LANDMARKS = [/[^\n]+/g, /[\p{L}\p{N}]+/gu];
+
+/**
+ * A character diff of `a` and `b`, in time that stays reasonable however different they are: fast-diff's grows with the
+ * square of what changed, and the server does nothing else meanwhile. A long change is split at the lines, then the words, that
+ * appear once in both, and only the stretches between them are compared letter by letter. (web/src/live.js has the same.)
+ */
+function diffText(a: string, b: string): [number, string][] {
+  const out: [number, string][] = [];
+  let budget = DIFF_BUDGET;
+  const push = (op: number, text: string) => {
+    if (text) out.push([op, text]);
+  };
+  const compare = (a: string, b: string, level: number) => {
+    let start = 0;
+    let end = 0;
+    const shorter = Math.min(a.length, b.length);
+    while (start < shorter && a[start] === b[start]) start++;
+    if (/[\ud800-\udbff]/.test(a[start - 1] ?? "")) start--;
+    while (end < shorter - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+    if (end && /[\udc00-\udfff]/.test(a[a.length - end]!)) end--;
+    push(diff.EQUAL, a.slice(0, start));
+    const [from, to] = [a.slice(start, a.length - end), b.slice(start, b.length - end)];
+    const cost = (from.length + to.length) ** 2;
+    if (from && to && cost <= budget) {
+      budget -= cost;
+      out.push(...diff(from, to));
+    } else if (from && to && level < LANDMARKS.length) {
+      let [i, j] = [0, 0];
+      for (const [x, y, length] of landmarks(from, to, LANDMARKS[level]!)) {
+        compare(from.slice(i, x), to.slice(j, y), level + 1);
+        push(diff.EQUAL, from.slice(x, x + length));
+        [i, j] = [x + length, y + length];
+      }
+      compare(from.slice(i), to.slice(j), level + 1);
+    } else {
+      push(diff.DELETE, from);
+      push(diff.INSERT, to);
+    }
+    push(diff.EQUAL, a.slice(a.length - end));
+  };
+  compare(a, b, 0);
+  return out;
+}
+
+/** The pieces found exactly once in both texts, as many as come in the same order: [where in `a`, where in `b`, length]. */
+function landmarks(a: string, b: string, piece: RegExp): [number, number, number][] {
+  const once = (text: string) => {
+    const at = new Map<string, number>();
+    for (const m of text.matchAll(piece)) at.set(m[0], at.has(m[0]) ? -1 : m.index);
+    return at;
+  };
+  const inB = once(b);
+  type Link = { x: number; y: number; length: number; before?: Link };
+  // The longest run in order: `ends[n]` is the one of n + 1 pieces that finishes earliest in `b`.
+  const ends: Link[] = [];
+  for (const [text, x] of once(a)) {
+    const y = inB.get(text) ?? -1;
+    if (x < 0 || y < 0) continue;
+    let [low, high] = [0, ends.length];
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (ends[mid]!.y < y) low = mid + 1;
+      else high = mid;
+    }
+    ends[low] = { x, y, length: text.length, before: ends[low - 1] };
+  }
+  const out: [number, number, number][] = [];
+  for (let link = ends.at(-1); link; link = link.before) out.push([link.x, link.y, link.length]);
+  return out.reverse();
+}
+
 /** The steps that turn `a` into `b`, touching only what differs (a character diff, so edits around it survive). */
 export function diffDelta(a: string, b: string): Delta {
-  return diff(a, b).map(([op, text]) => (op === diff.EQUAL ? { retain: text.length } : op === diff.DELETE ? { delete: text.length } : { insert: text }));
+  return diffText(a, b).map(([op, text]) => (op === diff.EQUAL ? { retain: text.length } : op === diff.DELETE ? { delete: text.length } : { insert: text }));
 }
 
 /** `delta` moved `by` characters along (its leading retain grown or shrunk). */

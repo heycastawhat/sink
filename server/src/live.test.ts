@@ -669,3 +669,33 @@ test("diffDelta turns one text into the other", () => {
     expect(doc.getText("t").toString()).toBe(b);
   }
 });
+
+test("diffDelta takes a rewrite of a long text without stalling, and still keeps what the two share", () => {
+  let seed = 1;
+  const random = (n: number) => (seed = (seed * 1664525 + 1013904223) >>> 0) % n;
+  const words = "the quick brown fox jumps over a lazy dog while seven boats drift past".split(" ");
+  const line = () => Array.from({ length: 12 }, () => words[random(words.length)]).join(" ");
+  const prose = () => Array.from({ length: 400 }, line).join("\n");
+  const apply = (a: string, delta: ReturnType<typeof diffDelta>) => {
+    const doc = new Y.Doc();
+    doc.getText("t").insert(0, a);
+    doc.getText("t").applyDelta(delta);
+    return doc.getText("t").toString();
+  };
+  const [a, b] = [`${prose()}\nKept 😀 line\n${prose()}`, `${prose()}\nKept 😀 line\n${prose()}`];
+  const start = performance.now();
+  const delta = diffDelta(a, b);
+  expect(performance.now() - start).toBeLessThan(1000);
+  expect(apply(a, delta)).toBe(b);
+  let at = 0;
+  const kept = delta.some((d) => {
+    const from = at;
+    if (!("insert" in d)) at += "retain" in d ? d.retain : d.delete;
+    return "retain" in d && a.slice(from, at).includes("Kept 😀 line");
+  });
+  expect(kept).toBe(true);
+
+  // Edits far apart in a long text stay separate.
+  const c = a.replace("Kept 😀", "Kept 😃");
+  expect(diffDelta(a, `new 😀 start\n${c}\nnew end`).reduce((n, d) => n + ("insert" in d ? d.insert.length : "delete" in d ? d.delete : 0), 0)).toBe(25);
+});
