@@ -97,15 +97,16 @@ object TodoReminders {
         synchronized(this) {
             val before = waiting(context)
             val due = dueReminders(todos.filter { it.remindAt != null }.associateBy { "${id(it)}" }, before, System.currentTimeMillis()) { it.remindAt!! }
+            // First, so the new ones fit under Android's limit. ("scheduled" is what older versions set.)
+            for (gone in before + prefs(context).getStringSet("scheduled", emptySet())!! - due.keys) cancel(context, am, gone)
             due.values.forEachIndexed { i, t ->
                 am.setWindow(AlarmManager.RTC_WAKEUP, t.remindAt!!, WINDOW_MS, fireIntent(context, t, TodoReminderReceiver.ACTION_FIRE))
                 // Doze holds that one back, and lets this one through, which can be late otherwise. The first to go off
                 // shows the reminder (see [alarm]).
                 if (i < MAX_IDLE) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t.remindAt!!, fireIntent(context, t, TodoReminderReceiver.ACTION_FIRE_IDLE))
             }
-            for (gone in before - due.keys) cancel(context, am, gone)
             setWaiting(context, due.keys)
-            prefs(context).edit().putString(SYNCED, json.encodeToString(due.values.toList())).apply()
+            prefs(context).edit().remove("scheduled").putString(SYNCED, json.encodeToString(due.values.toList())).apply()
         }
     }
 

@@ -59,6 +59,17 @@ class NoteStoreTest {
         assertEquals(listOf("from ben"), again.switchTo("ben").allPending().map { it.key })
     }
 
+    @Test fun `work still going for the last account stays with it`() {
+        val ann = NoteStore(files.root).switchTo("ann")
+        assertTrue(ann.current)
+        val ben = NoteStore(files.root).switchTo("ben")
+        assertTrue(ben.current && !ann.current)
+        ann.putPending(edit("late"))
+        assertEquals(emptyList<PendingEdit>(), NoteStore(files.root).allPending())
+        assertEquals(listOf("late"), ben.switchTo("ann").allPending().map { it.key })
+        assertTrue(ann.current && !ben.current)
+    }
+
     @Test fun `the same subject on two servers is two accounts`() {
         val home = NoteStore(files.root).switchTo("home\nann")
         home.putPending(edit("at home"))
@@ -103,7 +114,7 @@ class NoteStoreTest {
         }
     }
 
-    @Test fun `a finished save leaves text kept since, but not a new note's`() {
+    @Test fun `a finished save leaves text kept since, a new note's in its file`() {
         val store = NoteStore(files.root)
         val sent = edit("Note.md").copy(text = "first", at = 1)
         val newer = sent.copy(text = "first and more", at = 2)
@@ -115,8 +126,10 @@ class NoteStoreTest {
 
         // Sent again under the draft's id, it would make a second note.
         store.putPending(newer.copy(key = "draft:1", path = null))
-        store.clearSaved(sent.copy(key = "draft:1", path = null))
-        assertEquals(null, store.pending("draft:1"))
+        store.clearSaved(sent.copy(key = "draft:1", path = null), "New.md", "h1")
+        assertEquals(listOf(newer.copy(key = "New.md", path = "New.md", baseHash = "h1")), store.allPending())
+        store.clearSaved(newer.copy(key = "New.md"), "New.md", "h2")
+        assertEquals(emptyList<PendingEdit>(), store.allPending())
     }
 
     @Test fun `an edit counts as waiting once it has had time to be sent`() {

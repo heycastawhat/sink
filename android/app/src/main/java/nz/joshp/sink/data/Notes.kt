@@ -542,7 +542,7 @@ private const val DEFAULT_PLUGINS =
 class NoteStore internal constructor(private val filesDir: File) {
     constructor(context: Context) : this(context.filesDir)
 
-    private val dir = File(filesDir, "notes").apply { mkdirs() }
+    private val dir = folder(filesDir).apply { mkdirs() }
     private val notesDir = File(dir, "content").apply { mkdirs() }
     private val pendingDir = File(dir, "pending").apply { mkdirs() }
     // Older versions kept these by token, so signing in again lost them.
@@ -579,28 +579,22 @@ class NoteStore internal constructor(private val filesDir: File) {
     internal fun setAccount(account: String) = atomic(accountFile, account)
 
     /**
-     * The store for [account]. Another account's notes and unsent edits are set aside until it signs in again. Notes
-     * from before the store said whose they were go to whoever signs in, unless they have some set aside already.
+     * The store for [account], in use from now on. Each account's notes and unsent edits stay in a folder of their own,
+     * so work still going for the last one can't reach the next one's. Notes from before the store said whose they
+     * were go to whoever signs in, unless they have some already.
      */
-    internal fun switchTo(account: String): NoteStore {
-        val current = account()
-        if (current == account) return this
+    internal fun switchTo(account: String): NoteStore = synchronized(LOCK) {
         // From before servers had ids, the subject is all that was recorded: it's this server's then.
         val subject = account.substringAfter('\n')
-        val mine = setAside(account).takeIf { it.exists() || current == subject } ?: setAside(subject)
-        if (current == subject && !mine.exists()) return this.also { it.setAccount(account) }
-        if (current != null || mine.exists()) {
-            move(dir, setAside(current ?: "unknown-${UUID.randomUUID()}"))
-            if (mine.exists()) move(mine, dir)
-        }
-        return NoteStore(filesDir).also { it.setAccount(account) }
+        val stores = filesDir.listFiles().orEmpty().filter { it.isDirectory && (it.name == "notes" || it.name.startsWith("notes-")) }
+            .associateBy { runCatching { File(it, "account").readText() }.getOrNull() }
+        val mine = stores[account] ?: stores[subject] ?: File(filesDir, "notes").takeIf { !File(it, "account").exists() } ?: File(filesDir, "notes-" + id(account))
+        atomic(inUse(filesDir), mine.name)
+        NoteStore(filesDir).also { it.setAccount(account) }
     }
 
-    private fun setAside(account: String) = File(filesDir, "notes-" + id(account))
-
-    private fun move(from: File, to: File) {
-        if (!from.renameTo(to)) throw IOException("Couldn't set aside the other account's notes")
-    }
+    /** False once another account has signed in: nothing may be sent from here with its session. */
+    internal val current get() = folder(filesDir) == dir
 
     private fun id(s: String) = MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 
@@ -737,11 +731,19 @@ class NoteStore internal constructor(private val filesDir: File) {
         else -> "This note has edits still on their way to the server. Try again once they're saved."
     }
 
-    /** [edit] is on the server. Text kept since by the same note stays; a new note's goes, as its next save has a path. */
+    /** [edit] is on the server. Text kept since by the same note stays. */
     internal fun clearSaved(edit: PendingEdit) = synchronized(LOCK) {
-        val now = pending(edit.key)
-        if (edit.path == null || now == null || now.at <= edit.at || now.text == edit.text) clearPending(edit.key)
+        if (newer(edit) == null) clearPending(edit.key)
     }
+
+    /** [edit] went to another file, [path]: a new note's first, or a conflict copy. Text kept since goes there too. */
+    internal fun clearSaved(edit: PendingEdit, path: String, hash: String) = synchronized(LOCK) {
+        val newer = newer(edit)
+        clearPending(edit.key)
+        if (newer != null) putPending(newer.copy(key = path, path = path, baseHash = hash, conflictCopy = false, live = null))
+    }
+
+    private fun newer(edit: PendingEdit) = pending(edit.key)?.takeIf { it.at > edit.at && it.text != edit.text }
 
     private fun atomic(file: File, text: String) = synchronized(LOCK) {
         val tmp = File(file.parentFile, file.name + ".tmp")
@@ -753,6 +755,10 @@ class NoteStore internal constructor(private val filesDir: File) {
     private companion object {
         /** A screen keeps text without waiting for a save on its way, which reads and clears the same files. */
         val LOCK = Any()
+
+        /** Names the folder of the account signed in. */
+        fun inUse(filesDir: File) = File(filesDir, "notes-in-use")
+        fun folder(filesDir: File) = File(filesDir, runCatching { inUse(filesDir).readText() }.getOrDefault("notes"))
     }
 }
 
@@ -819,8 +825,8 @@ object NoteSaver {
     }
 
     /** Keeps an edit on the phone when there's no session to send it with. */
-    internal suspend fun keep(context: Context, edit: PendingEdit) = withContext(Dispatchers.IO) {
-        lock.withLock { NoteStore(context).putPending(edit) }
+    internal suspend fun keep(store: NoteStore, edit: PendingEdit) = withContext(Dispatchers.IO) {
+        lock.withLock { store.putPending(edit) }
     }
 
     /** [NoteStore.follow], once any save under way is done. */
@@ -832,10 +838,9 @@ object NoteSaver {
      * Puts the [embed] of a file that finished uploading after its note was left at the end of that note: [path], or the
      * new note [draftKey], which may have been saved since or never written at all.
      */
-    internal suspend fun addLateEmbed(context: Context, api: Api, draftKey: String, path: String?, folder: String, embed: String) = embedLock.withLock {
-        val store = NoteStore(context)
+    internal suspend fun addLateEmbed(context: Context, store: NoteStore, api: Api, draftKey: String, path: String?, folder: String, embed: String) = embedLock.withLock {
         val edit = withContext(Dispatchers.IO) { lock.withLock { withLateEmbed(store, api, draftKey, path, folder, embed) } }
-        if (edit != null) save(context, api, edit, queued = null, kept = true)
+        if (edit != null) save(context, store, api, edit, queued = null, kept = true)
     }
     // Of two for one note, the second has to start from the first's save.
     private val embedLock = Mutex()
@@ -875,8 +880,8 @@ object NoteSaver {
     }
 
     /** [kept]: the edit is in the store already, where a rebuilt screen may have found it, so that one hears how it went. */
-    internal suspend fun save(context: Context, api: Api, edit: PendingEdit, queued: PendingEdit?, kept: Boolean): SaveResult =
-        save(edit, queued, kept) { saveLocked(NoteStore(context), api, edit) { NoteSync.enqueue(context) } }
+    internal suspend fun save(context: Context, store: NoteStore, api: Api, edit: PendingEdit, queued: PendingEdit?, kept: Boolean): SaveResult =
+        save(edit, queued, kept) { saveLocked(store, api, edit) { NoteSync.enqueue(context) } }
 
     internal suspend fun save(edit: PendingEdit, queued: PendingEdit?, kept: Boolean = false, write: suspend () -> SaveResult): SaveResult = lock.withLock {
         outcomes[edit.key]?.beforeWrite(edit, queued)?.let { return@withLock it }
@@ -895,10 +900,9 @@ object NoteSaver {
         else -> null
     }
 
-    internal suspend fun sync(context: Context, api: Api, edit: PendingEdit): SaveResult? {
+    internal suspend fun sync(store: NoteStore, api: Api, edit: PendingEdit): SaveResult? {
         var outcome: QueuedSave? = null
         val result = lock.withLock {
-            val store = NoteStore(context)
             if (store.pending(edit.key) != edit) return@withLock null
             saveLocked(store, api, edit, requeue = null).also { result ->
                 val completed = outcome(edit, result)
@@ -931,10 +935,9 @@ object NoteSaver {
     }
     private val todoLock = Mutex()
 
-    internal suspend fun changeMeta(context: Context, api: Api, path: String, change: MetaChange): MetaResult =
+    internal suspend fun changeMeta(context: Context, store: NoteStore, api: Api, path: String, change: MetaChange): MetaResult =
         withContext(NonCancellable + Dispatchers.IO) {
             lock.withLock {
-                val store = NoteStore(context)
                 if (store.refused(path) != null) return@withLock MetaResult.Failed(store.blocked(path)!!)
                 val next = store.pendingMeta(api, path)?.then(change) ?: change
                 store.putPendingMeta(api, path, next)
@@ -944,9 +947,8 @@ object NoteSaver {
             }
         }
 
-    internal suspend fun syncMeta(context: Context, api: Api, path: String): MetaResult? {
+    internal suspend fun syncMeta(store: NoteStore, api: Api, path: String): MetaResult? {
         val result = lock.withLock {
-            val store = NoteStore(context)
             val change = store.pendingMeta(api, path) ?: return@withLock null
             saveMetaLocked(store, api, path, change)
         }
@@ -1001,7 +1003,7 @@ object NoteSaver {
             store.saveNote(Note(meta.path, meta.title, meta.hash, edit.text, meta.mtime, meta.pinned, meta.color))
             if (edit.path != null) store.moved(edit.path, meta.path)
             val waiting = store.pending(edit.key)
-            store.clearSaved(edit)
+            if (edit.path == null) store.clearSaved(edit, meta.path, meta.hash) else store.clearSaved(edit)
             // The same text kept again while this was on its way (leaving, a rotation): a screen rebuilt from that one is
             // waiting to hear about it, and would save its next edit over the old hash.
             if (waiting != null && waiting != edit && waiting.text == edit.text) {
@@ -1037,7 +1039,7 @@ object NoteSaver {
         if (theirs != null && theirs.content == edit.text) {
             store.saveNote(theirs)
             store.moved(edit.path!!, theirs.path)
-            store.clearPending(edit.key)
+            store.clearSaved(edit, theirs.path, theirs.hash)
             return SaveResult.Conflict(theirs, null, edit.text)
         }
         val path = theirs?.path ?: edit.path!!
@@ -1046,7 +1048,7 @@ object NoteSaver {
         val name = path.substringAfterLast('/').dropLast(board.length + ".md".length)
         val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.US).format(Date())
         val copy = api.createNote(path.substringBeforeLast('/', ""), "$name (conflict $stamp)$board", edit.text, "copy:" + "$path\n${edit.at}\n${edit.text}".encodeUtf8().sha256().hex())
-        store.clearPending(edit.key)
+        store.clearSaved(edit, copy.path, copy.hash)
         if (theirs != null) {
             store.saveNote(theirs)
             store.moved(edit.path!!, theirs.path)
@@ -1074,18 +1076,19 @@ object NoteSync {
 
 class NoteSyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val session = Settings(applicationContext).session() ?: return@withContext Result.success()
-        val api = Api(session)
         val store = NoteStore(applicationContext)
+        val api = Api(Settings(applicationContext).session() ?: return@withContext Result.success())
+        // Another account signed in between the two.
+        if (!store.current) return@withContext Result.retry()
         var retry = false
         for (edit in store.allPending().filter { store.refused(it.key) == null }.sortedBy { it.at }) {
-            when (NoteSaver.sync(applicationContext, api, edit)) {
+            when (NoteSaver.sync(store, api, edit)) {
                 SaveResult.Offline -> retry = true
                 else -> Unit
             }
         }
         for (path in store.allMetaPaths(api).filter { store.refused(it) == null }) {
-            if (NoteSaver.syncMeta(applicationContext, api, path) == MetaResult.Offline) retry = true
+            if (NoteSaver.syncMeta(store, api, path) == MetaResult.Offline) retry = true
         }
         val todos = store.todos().filter { it.refused == null }
         for (todo in todos) {

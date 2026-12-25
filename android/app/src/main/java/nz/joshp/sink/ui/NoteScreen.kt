@@ -502,12 +502,12 @@ fun NoteScreen(
             if (!followingConflict) status = "Saving…"
             val api = api()
             if (api == null) {
-                NoteSaver.keep(saveContext, edit)
+                NoteSaver.keep(store, edit)
                 ed.queued = edit
                 status = "Signed out, will save"
                 return
             }
-            when (val result = NoteSaver.save(saveContext, api, edit, queued = ed.queued, kept = edit == ed.kept)) {
+            when (val result = NoteSaver.save(saveContext, store, api, edit, queued = ed.queued, kept = edit == ed.kept)) {
                 is SaveResult.Saved -> {
                     if (ed.path == null) {
                         ed.path = result.meta.path
@@ -1114,7 +1114,7 @@ fun NoteScreen(
                     Leaving.settle(ed.key)
                     saveLock.withLock { }
                     // Deleted before it was ever saved.
-                    if (ed.path != null || ed.loaded) runCatching { NoteSaver.addLateEmbed(app, api, ed.draftKey, ed.path, ed.folder, embed) }
+                    if (ed.path != null || ed.loaded) runCatching { NoteSaver.addLateEmbed(app, store, api, ed.draftKey, ed.path, ed.folder, embed) }
                     vm.refresh()
                 }.onFailure { Toast.makeText(app, "Upload failed: ${it.message}", Toast.LENGTH_LONG).show() }
                 return@launch
@@ -1308,7 +1308,7 @@ fun NoteScreen(
         val api = api() ?: return
         val change = MetaChange(pin, newColor, clearColor)
         val message = saveLock.withLock {
-            when (val result = NoteSaver.changeMeta(context, api, p, change)) {
+            when (val result = NoteSaver.changeMeta(context, store, api, p, change)) {
                 MetaResult.Offline -> {
                     applyPendingMeta(change)
                     "Pin or colour change will sync when connected"
@@ -1328,12 +1328,15 @@ fun NoteScreen(
                     if (!ed.liveMode) {
                         // Keep anything typed while the server rewrote the frontmatter.
                         readEditor()
-                        val text = textAfterMeta(ed.current, ed.saved, n.content)
-                        ed.hash = n.hash
-                        ed.saved = n.content
-                        if (text != ed.current) {
-                            ed.current = text
-                            setEditorText(text)
+                        // Only if nothing else changed there: going on from its hash would write over that.
+                        if (textAfterMeta(n.content, "", ed.saved) == ed.saved) {
+                            val text = textAfterMeta(ed.current, ed.saved, n.content)
+                            ed.hash = n.hash
+                            ed.saved = n.content
+                            if (text != ed.current) {
+                                ed.current = text
+                                setEditorText(text)
+                            }
                         }
                     }
                     applyMeta(n)
@@ -1342,7 +1345,7 @@ fun NoteScreen(
                 }
             }
         }
-        if (ed.dirty) scheduleSave()
+        if (ed.dirty) scheduleSave() else if (!ed.liveMode) refreshOpen()
         if (message != null) snackbar.showSnackbar(message)
     }
 

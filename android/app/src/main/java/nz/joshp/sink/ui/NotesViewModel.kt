@@ -198,7 +198,8 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    suspend fun api(): Api? = sinkApp.settings.session.first()?.let(::Api)
+    /** Null as well once another account has signed in: what's still going here is the last one's. */
+    suspend fun api(): Api? = sinkApp.settings.session.first()?.let(::Api)?.takeIf { store.current }
 
     private val cardImages = android.util.LruCache<String, ImageBitmap>(40)
 
@@ -422,7 +423,7 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { s ->
             s.copy(notes = s.notes.map { if (it.path == path) it.copy(pinned = pin ?: it.pinned, color = if (clearColor) null else color ?: it.color) else it })
         }
-        return when (val result = NoteSaver.changeMeta(getApplication(), api, path, MetaChange(pin, color, clearColor))) {
+        return when (val result = NoteSaver.changeMeta(getApplication(), store, api, path, MetaChange(pin, color, clearColor))) {
             MetaResult.Offline -> "Pin or colour change will sync when connected"
             is MetaResult.Saved -> { refresh(); null }
             is MetaResult.Failed -> {
