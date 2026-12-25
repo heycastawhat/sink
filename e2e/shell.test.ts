@@ -115,3 +115,38 @@ s.it("searching from Todos on a wide layout shows the results", async () => {
   expect(await page.evaluate(() => location.hash)).toBe("#/notes");
   await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
 });
+
+s.it("a session that ends while Settings is open leads to sign-in, not an empty message", async () => {
+  const page = await s.browser.open("#/settings");
+  // Everything Settings loads is in, so the button is what finds out.
+  await page.locator("#connect-tokens .token-row").first().waitFor();
+  await page.locator("#server-info .fact").first().waitFor();
+  await page.context().clearCookies();
+  await page.locator("#calendar-create").click();
+  await page.locator("#login").waitFor();
+  expect(await page.locator("m3e-snackbar").count()).toBe(0);
+});
+
+s.it("the date in Edit todo fits a phone", async () => {
+  await s.sink.note("Due.md", "- [ ] pay the rent 📅 2026-12-30\n");
+  const page = await phone("#/todos");
+  await page.locator(".todo-text", { hasText: "pay the rent" }).click();
+  await page.locator("#dlg-due").waitFor();
+  // Whole at 390px, where the two fields sit side by side at 114px each.
+  expect(await page.locator("#dlg-due").evaluate((el) => el.clientWidth)).toBeGreaterThanOrEqual(110);
+});
+
+s.it("the top bar shows the folder you're in, however long the path, on a reload too", async () => {
+  await s.sink.note("Projects/A folder with quite a long name in it/Second level of long folder/Last folder/x.md", "# x\n");
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "keep" } });
+  const page = await s.browser.open(`#/notes/${["Projects", "A folder with quite a long name in it", "Second level of long folder", "Last folder"].map(encodeURIComponent).join("/")}`);
+  await page.setViewportSize({ width: 1024, height: 740 });
+  for (let i = 0; i < 2; i++) {
+    const last = page.locator(".crumb.current", { hasText: "Last folder" });
+    await last.waitFor();
+    expect(await last.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    expect(await right(page, ".crumb")).toBeLessThanOrEqual(await right(page, "#top-crumbs"));
+    await page.reload();
+  }
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
+});

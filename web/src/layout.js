@@ -576,6 +576,8 @@ export function initLayout(d) {
 
 /** After sign-in: the account's prefs, and the one-time question on a wide screen. */
 export async function startLayout() {
+  // The layout remembered from last time was drawn before the address said which folder this is.
+  renderCrumbs();
   try {
     take(await api.prefs());
   } catch {

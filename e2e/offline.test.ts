@@ -535,3 +535,34 @@ s.it("a conflict copy whose reply was lost isn't made again when the note opens 
   expect(lose).toBe(false);
   expect(texts("Copy")).toEqual(["mine", "theirs"]);
 });
+
+s.it("text typed after the network dropped, before the page noticed, survives a reload", async () => {
+  await s.sink.note("Dead air.md", "# Dead air\n\nstart\n");
+  const context = await s.browser.profile();
+  let dead = false;
+  // The socket stays open and says nothing, as when the Wi-Fi goes.
+  await context.routeWebSocket(/\/api\/live/, (ws) => {
+    const server = ws.connectToServer();
+    const reopened = dead;
+    ws.onMessage((m) => {
+      if (!dead || reopened) server.send(m);
+    });
+    server.onMessage((m) => {
+      if (!dead || reopened) ws.send(m);
+    });
+  });
+  const page = await s.browser.page(context);
+  await page.goto(`${s.sink.url}/#/n/Dead%20air.md`);
+  await page.locator(editor).click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("before ");
+  await eventually(async () => expect(s.sink.read("Dead air.md")).toContain("before"));
+  await eventually(async () => expect(await page.locator("#note-status").innerText()).toBe("Saved"));
+  dead = true;
+  await page.keyboard.type("after");
+  await page.waitForTimeout(300);
+  await page.reload();
+  await eventually(async () => expect(s.sink.read("Dead air.md")).toContain("before after"));
+  expect(count(s.sink.read("Dead air.md"), "after")).toBe(1);
+  expect(s.sink.files().filter((f) => f.startsWith("Dead air"))).toEqual(["Dead air.md"]);
+});
