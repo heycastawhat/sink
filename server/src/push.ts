@@ -133,6 +133,9 @@ export function pushRoutes(db: Database, publicKey: string) {
 // without a burst of old ones when the server's been down for a day.
 const LOOKBACK_MS = 15 * 60 * 1000;
 
+// Push services refuse a message over 4096 bytes, so a paragraph-long todo has to be cut to be reminded at all.
+const short = (s: string) => Array.from(s).slice(0, 200).join("");
+
 /**
  * Sends every open todo's reminder that has come due since the last look, once each. A todo is known by its note
  * and reminder time with either its text or its line, so moving its line or fixing a typo doesn't resend it, and
@@ -157,7 +160,7 @@ export async function sendReminders(dbs: Database[], send: Send, at = Date.now()
       const keys = [tag, `${t.path}\n\u0000${t.line}\n${t.remind_at}`];
       if (keys.some((k) => db.query("SELECT 1 FROM push_sent WHERE key = ?").get(k))) continue;
       for (const k of keys) db.query("INSERT OR IGNORE INTO push_sent (key, remind_at) VALUES (?, ?)").run(k, t.remind_at);
-      const payload = JSON.stringify({ title: t.text || "Todo", body: t.note_title, path: t.path, line: t.line, tag });
+      const payload = JSON.stringify({ title: short(t.text) || "Todo", body: short(t.note_title), path: t.path, line: t.line, tag: `${t.path}\n${short(t.text)}\n${t.remind_at}` });
       let delivered = false;
       let tried = false;
       for (const sub of subs) {
