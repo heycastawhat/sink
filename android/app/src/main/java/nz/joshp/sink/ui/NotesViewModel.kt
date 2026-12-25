@@ -160,9 +160,7 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         if (!type.startsWith("image/") || type == "image/svg+xml") return@withContext null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, bounds)
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= 600) sample *= 2
-        BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+        BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = cardSample(bounds.outWidth, bounds.outHeight) })?.asImageBitmap()
     }?.also { cardImages.put(key, it) }
 
     val hideFoldered: StateFlow<Boolean> = sinkApp.settings.hideFoldered.stateIn(viewModelScope, SharingStarted.Eagerly, false)
@@ -581,6 +579,16 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
         return made.fold({ it.path to null }, { null to (if (it is ApiException) it.message ?: "Couldn't make a board" else "You're offline. Boards need the server.") })
     }
+}
+
+/**
+ * How much to scale an image down for its card: to about card width, and to 4 million pixels however tall it is.
+ * Android throws when asked to draw a bitmap over 100 MB, which a long scrolling screenshot is at full size.
+ */
+internal fun cardSample(width: Int, height: Int): Int {
+    var sample = 1
+    while (width / (sample * 2) >= 600 || (width / sample).toLong() * (height / sample) > 4_000_000) sample *= 2
+    return sample
 }
 
 /** What the web app writes for a new board (web/src/board.js): the Obsidian Excalidraw plugin's file, empty. */
