@@ -582,13 +582,17 @@ export class Vault {
         .map((r) => [r.path, r]),
     );
     const building = known.size === 0;
+    const started = now();
     const folders = new Set<string>();
     const files = new Map<string, string[]>();
     const seen = new Set<string>();
     const result: ScanResult = { added: 0, updated: 0, removed: 0, notes: 0 };
+    const foldersBefore = new Set(this.folders);
+    const filesBefore = new Set([...this.files.values()].flat());
 
     const walk = async (rel: string) => {
-      const entries = await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true });
+      const entries = await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? vanished : undefined);
+      if (!entries) return void folders.delete(rel);
       for (const e of entries) {
         if (e.name.startsWith(".") || SKIP_DIRS.has(e.name)) continue;
         const path = rel ? `${rel}/${e.name}` : e.name;
@@ -599,24 +603,34 @@ export class Vault {
         }
         if (!e.isFile()) continue;
         if (!e.name.toLowerCase().endsWith(".md")) {
-          const key = e.name.toLowerCase();
+          const key = fileKey(path);
           files.set(key, [...(files.get(key) ?? []), path]);
           continue;
         }
+        const abs = join(this.dir, path);
+        const st = await stat(abs).catch(vanished);
+        if (!st) continue;
+        const prev = known.get(path);
+        // Under the note's lock, or one trashed, moved or saved between the read and the indexing comes back as it was.
+        const there =
+          (prev && prev.size === st.size && prev.mtime === Math.floor(st.mtimeMs)) ||
+          (await this.locked(path, async () => {
+            const st = await stat(abs).catch(vanished);
+            if (!st) return false;
+            if (st.size > MAX_NOTE_BYTES) return true;
+            const content = await readFile(abs, "utf8").catch(vanished);
+            if (content === undefined) return false;
+            const before = this.row(path)?.hash;
+            const m = this.index(path, content, st.size, Math.floor(st.mtimeMs));
+            prev ? result.updated++ : result.added++;
+            // A touched file with the same text isn't a change worth telling anyone about.
+            // Nor is filling an empty index (a new or rebuilt database): those notes aren't new, just new to us.
+            if (before !== m.hash && !building) this.emit({ type: before ? "note.updated" : "note.created", path, source: "external" });
+            return true;
+          }));
+        if (!there) continue;
         seen.add(path);
         result.notes++;
-        const st = await stat(join(this.dir, path));
-        const prev = known.get(path);
-        const mtime = Math.floor(st.mtimeMs);
-        if (prev && prev.size === st.size && prev.mtime === mtime) continue;
-        if (st.size > MAX_NOTE_BYTES) continue;
-        const content = await readFile(join(this.dir, path), "utf8");
-        const before = prev ? this.row(path)?.hash : undefined;
-        const m = this.index(path, content, st.size, mtime);
-        prev ? result.updated++ : result.added++;
-        // A touched file with the same text isn't a change worth telling anyone about.
-        // Nor is filling an empty index (a new or rebuilt database): those notes aren't new, just new to us.
-        if (before !== m.hash && !building) this.emit({ type: prev ? "note.updated" : "note.created", path, source: "external" });
       }
     };
 
@@ -628,12 +642,14 @@ export class Vault {
       throw new VaultError(503, "notes storage unavailable");
     }
     this.db.transaction(() => {
-      for (const [path, row] of known) {
-        if (!seen.has(path)) {
-          this.unindex(path);
-          result.removed++;
-          this.emit({ type: "note.deleted", path, source: "external", private: row.private === 1 });
-        }
+      for (const path of known.keys()) {
+        if (seen.has(path)) continue;
+        // One moved or trashed during the walk has no row now, and one restored or saved has a new one.
+        const row = this.db.query<{ indexed_at: number }, [string]>("SELECT indexed_at FROM notes WHERE path = ?").get(path);
+        if (!row || row.indexed_at > started) continue;
+        this.unindex(path);
+        result.removed++;
+        this.emit({ type: "note.deleted", path, source: "external", private: known.get(path)!.private === 1 });
       }
     })();
     // Taken out of the trash by hand: its row would purge whatever lands there next. (No .trash at all is more likely an
@@ -641,7 +657,11 @@ export class Vault {
     if (await exists(join(this.dir, TRASH)))
       for (const { path } of this.trashRows())
         if (!(await exists(join(this.dir, TRASH, path)).catch(() => true))) this.db.query("DELETE FROM trash WHERE path = ?").run(path);
+    // What was added, moved or trashed here during the walk, which may have been past already.
+    for (const f of this.folders) if (!foldersBefore.has(f)) folders.add(f);
+    for (const f of foldersBefore) if (!this.folders.has(f)) folders.delete(f);
     this.folders = folders;
+    this.keepChanges(files, filesBefore);
     const before = new Set([...this.files.values()].flat().filter(isDocument));
     const after = new Set([...files.values()].flat().filter(isDocument));
     if (this.scanned) {
@@ -653,6 +673,19 @@ export class Vault {
     this.docStats.clear();
     void this.indexAttachments().catch(() => {});
     return result;
+  }
+
+  /** Brings `files`, from a walk that began when `this.files` held `before`, up to date with what changed here since. */
+  private keepChanges(files: Map<string, string[]>, before: Set<string>) {
+    const current = new Set([...this.files.values()].flat());
+    for (const path of current) {
+      const key = fileKey(path);
+      if (!before.has(path) && !files.get(key)?.includes(path)) files.set(key, [...(files.get(key) ?? []), path]);
+    }
+    for (const path of before) {
+      const key = fileKey(path);
+      if (!current.has(path) && files.has(key)) files.set(key, files.get(key)!.filter((p) => p !== path));
+    }
   }
 
   /**
@@ -783,8 +816,9 @@ export class Vault {
   async attachments(): Promise<FileMeta[]> {
     const out: FileMeta[] = [];
     const hashes = new Map<string, FileMeta>();
+    const before = new Set([...this.files.values()].flat());
     const walk = async (rel: string) => {
-      for (const e of await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true })) {
+      for (const e of (await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? vanished : undefined)) ?? []) {
         if (e.name.startsWith(".") || SKIP_DIRS.has(e.name)) continue;
         const path = rel ? `${rel}/${e.name}` : e.name;
         if (e.isDirectory()) await walk(path);
@@ -795,10 +829,15 @@ export class Vault {
             continue;
           }
           const abs = join(this.dir, path);
-          const st = await stat(abs);
+          const st = await stat(abs).catch(vanished);
+          if (!st) continue;
           const mtime = Math.floor(st.mtimeMs);
           let m = this.hashes.get(path);
-          if (!m || m.size !== st.size || m.mtime !== mtime) m = { path, mtime, size: st.size, hash: sha256(await readFile(abs)) };
+          if (!m || m.size !== st.size || m.mtime !== mtime) {
+            const bytes = await readFile(abs).catch(vanished);
+            if (!bytes) continue;
+            m = { path, mtime, size: st.size, hash: sha256(bytes) };
+          }
           hashes.set(path, m);
           out.push(m);
         }
@@ -811,8 +850,11 @@ export class Vault {
     }
     this.hashes = hashes;
     // The walk is fresher than the last scan: fetching by path shouldn't fall back to a same-named file elsewhere.
-    this.files = new Map();
-    for (const m of out) this.addFile(m.path);
+    const files = new Map<string, string[]>();
+    for (const { path } of out) files.set(fileKey(path), [...(files.get(fileKey(path)) ?? []), path]);
+    this.keepChanges(files, before);
+    this.files = files;
+    this.docStats.clear();
     return out.filter((m) => !this.fileHidden(m.path));
   }
 
@@ -956,7 +998,7 @@ export class Vault {
     const results = [];
     for (const { path, mtime, snippet } of rows) {
       if (!isDocument(path) || (filters && !this.documentMatches(path, filters))) continue;
-      if (!this.files.get(basename(path).toLowerCase())?.includes(path) || this.fileHidden(path)) continue;
+      if (!this.files.get(fileKey(path))?.includes(path) || this.fileHidden(path)) continue;
       results.push({ path, title: basename(path, extname(path)), mtime, snippet: snippet.replace(/\s+/g, " ") });
       if (results.length === limit) break;
     }
@@ -1090,9 +1132,9 @@ export class Vault {
     const direct = ref.includes("/") || exact ? ref : `${ATTACHMENTS}/${ref}`;
     try {
       const path = cleanPath(direct, "file");
-      if (this.files.get(basename(path).toLowerCase())?.includes(path)) return path;
+      if (this.files.get(fileKey(path))?.includes(path)) return path;
     } catch {}
-    return this.files.get(basename(ref).toLowerCase())?.[0] ?? null;
+    return this.files.get(fileKey(ref))?.[0] ?? null;
   }
 
   // ---- writing
@@ -1114,10 +1156,20 @@ export class Vault {
     }
   }
 
-  /** Both paths' locks, always taken in the same order so two moves can't wait for each other. */
-  private lockedPair<T>(a: string, b: string, fn: () => Promise<T>): Promise<T> {
-    const [first, second] = [a.toLowerCase(), b.toLowerCase()].sort() as [string, string];
-    return first === second ? this.locked(first, fn) : this.locked(first, () => this.locked(second, fn));
+  /**
+   * The locks of all these paths and of the notes in the first when it's a folder: a save under way there would put the
+   * folder back with a second copy of its note. Always taken in the same order, so two moves can't wait for each other.
+   */
+  private lockedAll<T>(paths: [string, ...string[]], fn: () => Promise<T>): Promise<T> {
+    const keys = [...new Set([...paths, ...this.notesIn(paths[0])].map((p) => p.toLowerCase()))].sort();
+    return keys.reduceRight<() => Promise<T>>((next, key) => () => this.locked(key, next), fn)();
+  }
+
+  private notesIn(folder: string): string[] {
+    return this.db
+      .query<{ path: string }, [number, string]>("SELECT path FROM notes WHERE substr(path, 1, ?) = ?")
+      .all(chars(folder) + 1, folder + "/")
+      .map((r) => r.path);
   }
 
   /** Moves something out of the trash to the first of `name(0)`, `name(1)`… that's free, and returns that. */
@@ -1234,7 +1286,7 @@ export class Vault {
     let isNote = false;
     let moved = [from];
     try {
-      await this.lockedPair(from, to, async () => {
+      await this.lockedAll([from, to], async () => {
         const [src, dest] = [await this.abs(from), await this.abs(to)];
         const st = await stat(src);
         isNote = st.isFile() && from.toLowerCase().endsWith(".md");
@@ -1252,10 +1304,7 @@ export class Vault {
         await mkdir(dirname(dest), { recursive: true });
         await rename(src, dest);
         if (!isNote)
-          moved = this.db
-            .query<{ path: string }, [number, string]>("SELECT path FROM notes WHERE substr(path, 1, ?) = ?")
-            .all(chars(from) + 1, from + "/")
-            .map((r) => r.path);
+          moved = this.notesIn(from);
         this.db.transaction(() => {
           // Nothing was at `to` on disk, so a row there is left from a file deleted outside Sink. OR REPLACE would skip
           // the trigger that takes its words out of the search index.
@@ -1361,7 +1410,7 @@ export class Vault {
   /** A sync deletion shares the save lock so a newer write can't slip between the hash check and rename. */
   async trash(path: string, baseHash?: string): Promise<{ trashed_to: string }> {
     path = cleanPath(path, "file");
-    return this.locked(path, () => this.trashNow(path, baseHash));
+    return this.lockedAll([path], () => this.trashNow(path, baseHash));
   }
 
   private async trashNow(path: string, baseHash?: string): Promise<{ trashed_to: string }> {
@@ -1397,10 +1446,7 @@ export class Vault {
     }
     const gone = isNote
       ? [path]
-      : this.db
-          .query<{ path: string }, [number, string]>("SELECT path FROM notes WHERE substr(path, 1, ?) = ?")
-          .all(chars(path) + 1, path + "/")
-          .map((r) => r.path);
+      : this.notesIn(path);
     this.db.query("INSERT OR REPLACE INTO trash (path, original, at) VALUES (?, ?, ?)").run(dest.slice(TRASH.length + 1), path, now());
     this.repath(path, dest, !isNote);
     this.refile(path);
@@ -1667,7 +1713,7 @@ export class Vault {
       const next = p === from || p.startsWith(from + "/") ? (to === undefined ? null : to + p.slice(from.length)) : p;
       if (next !== p && (isDocument(p) || (next && isDocument(next)))) documents.add(next ?? p);
       if (next === null) continue;
-      const key = basename(next).toLowerCase();
+      const key = fileKey(next);
       files.set(key, [...(files.get(key) ?? []), next]);
     }
     this.files = files;
@@ -1717,7 +1763,7 @@ export class Vault {
 
   private addFile(path: string) {
     this.docStats.delete(path);
-    const key = basename(path).toLowerCase();
+    const key = fileKey(path);
     if (!this.files.get(key)?.includes(path)) this.files.set(key, [...(this.files.get(key) ?? []), path]);
   }
 
@@ -1770,15 +1816,16 @@ export class Vault {
    */
   async *allFiles(): AsyncGenerator<{ path: string; data: Uint8Array; mtime: Date }> {
     const walk = async function* (this: Vault, rel: string): AsyncGenerator<{ path: string; data: Uint8Array; mtime: Date }> {
-      const entries = await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true });
-      for (const e of entries) {
+      const entries = await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? vanished : undefined);
+      for (const e of entries ?? []) {
         if (e.name.startsWith(".") || SKIP_DIRS.has(e.name)) continue;
         const path = rel ? `${rel}/${e.name}` : e.name;
         if (e.isDirectory()) yield* walk.call(this, path);
         else if (e.isFile()) {
           const abs = await this.abs(path);
-          const st = await stat(abs);
-          yield { path, data: await readFile(abs), mtime: st.mtime };
+          const st = await stat(abs).catch(vanished);
+          const data = st && (await readFile(abs).catch(vanished));
+          if (data) yield { path, data, mtime: st.mtime };
         }
       }
     };
@@ -1851,6 +1898,14 @@ const exists = (abs: string) =>
       throw err;
     },
   );
+
+/** For a walk's `.catch`: a file or folder gone since it was listed (a sync tool or an editor at work) is skipped. */
+const vanished = (err: NodeJS.ErrnoException): undefined => {
+  if (err.code !== "ENOENT") throw err;
+};
+
+/** What `![[embeds]]` find a file by: its name, in any case and however its accents are encoded (macOS splits them). */
+const fileKey = (path: string) => basename(path).toLowerCase().normalize();
 
 /** Temp file beside the target, then rename: a crash or NAS drop never leaves half a note. */
 async function atomicWrite(abs: string, content: string | Uint8Array) {

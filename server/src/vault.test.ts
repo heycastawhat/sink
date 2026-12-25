@@ -1,5 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "./db";
@@ -185,3 +186,75 @@ test("an outside edit first noticed by a read is still announced", async () => {
   await vault.scan();
   expect(seen).toEqual(["note.updated A.md"]);
 });
+
+/** Runs `during` once a walk over many notes is under way. */
+async function mid<T>(walk: Promise<T>, during: () => Promise<unknown>): Promise<T> {
+  await Bun.sleep(1);
+  await during();
+  return walk;
+}
+const fill = (n: number, content: (i: number) => string) => {
+  for (let i = 0; i < n; i++) writeFileSync(file(`n${i}.md`), content(i));
+};
+
+test("a file that goes mid-walk doesn't fail the scan, the attachment list or the export", async () => {
+  fill(400, String);
+  for (let i = 0; i < 400; i++) writeFileSync(file(`p${i}.png`), "x");
+  // Half of the files go while the walk is on its way to them, whatever order they come in.
+  const drop = (from: number) => async () => {
+    for (let i = from; i < from + 100; i++) {
+      rmSync(file(`n${i}.md`));
+      rmSync(file(`p${i}.png`));
+    }
+  };
+  expect((await mid(vault.scan(), drop(0))).notes).toBeGreaterThanOrEqual(300);
+  await mid(vault.attachments(), drop(100));
+  const names: string[] = [];
+  for await (const f of vault.allFiles()) {
+    if (!names.length) await drop(200)();
+    names.push(f.path);
+  }
+  expect(names.length).toBeGreaterThanOrEqual(200);
+});
+
+test("notes trashed or moved during a scan don't come back, and restored ones stay", async () => {
+  fill(200, (i) => `x${i}`);
+  await vault.scan();
+  for (let i = 0; i < 10; i++) await vault.trash(`n${i}.md`);
+  fill(200, (i) => (i < 10 ? "back" : `changed ${i}`));
+  for (let i = 0; i < 10; i++) rmSync(file(`n${i}.md`));
+  await mid(vault.scan(), async () => {
+    for (let i = 10; i < 100; i++) await vault.trash(`n${i}.md`);
+    for (let i = 100; i < 200; i++) await vault.move(`n${i}.md`, `Moved/n${i}.md`);
+    for (let i = 0; i < 10; i++) await vault.restore(`n${i}.md`);
+  });
+  const paths = vault.manifest().map((n) => n.path);
+  expect(paths.filter((p) => !existsSync(file(p)))).toEqual([]);
+  expect(paths).toHaveLength(110);
+});
+
+test("a picture uploaded or a folder made during a scan is there after it", async () => {
+  fill(300, String);
+  mkdirSync(file("attachments"));
+  let path = "";
+  await mid(vault.scan(), async () => {
+    path = await vault.saveAttachment("p.png", new Uint8Array([1]));
+    await vault.createFolder("New");
+  });
+  expect(vault.resolveFile("p.png")).toBe(path);
+  expect(vault.list().folders).toContain("New");
+});
+
+test("a save under way while its folder moves or goes to the trash leaves no second copy", async () => {
+  for (const go of [(f: string) => vault.move(f, `${f} moved`), (f: string) => vault.trash(f)]) {
+    for (let i = 0; i < 60; i++) {
+      const folder = `F${i}`;
+      const { path, hash } = await vault.create(folder, "x", "old");
+      const saved = vault.write(path, "new", hash).catch(() => {});
+      for (let k = 0; k < i % 12; k++) await stat(dir);
+      await go(folder);
+      await saved;
+      expect(existsSync(file(path))).toBe(false);
+    }
+  }
+}, 30_000);
