@@ -55,7 +55,7 @@ const fileQuery = pathQuery.extend({ base_hash: z.string().max(64).optional() })
 const moveBody = z.object({ from: z.string().min(1).max(1024), to: z.string().min(1).max(1024) });
 const listQuery = z.object({
   q: z.string().max(200).optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(40),
+  limit: z.coerce.number().int().min(1).max(1000).default(40),
 });
 
 /** A vault file as a response that can't run anything, whatever it is (an .svg or .html could, on this origin). */
