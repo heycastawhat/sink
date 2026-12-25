@@ -535,7 +535,12 @@ export class Vault {
 
   // ---- index
 
+  // One transaction: on its own, each link and todo would be a commit that waits for the disk with everyone else waiting.
   private index(path: string, content: string, size: number, mtime: number, hash = sha256(content)): NoteMeta {
+    return this.db.transaction(() => this.indexRows(path, content, size, mtime, hash))();
+  }
+
+  private indexRows(path: string, content: string, size: number, mtime: number, hash: string): NoteMeta {
     const { title, tags, body, pinned, color, publish, searchable, private: secret } = parseNote(path, content);
     this.db
       .query(

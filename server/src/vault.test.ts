@@ -185,3 +185,13 @@ test("an outside edit first noticed by a read is still announced", async () => {
   await vault.scan();
   expect(seen).toEqual(["note.updated A.md"]);
 });
+
+test("a note is indexed in one transaction, however many links and todos it has", async () => {
+  await vault.create("", "A", "one [[B]]\n- [ ] first\n");
+  db.exec("CREATE TRIGGER fail BEFORE INSERT ON links WHEN new.target = 'stop' BEGIN SELECT RAISE(ABORT, 'stop'); END");
+  writeFileSync(file("A.md"), "two [[C]] and more\n- [ ] second\n[[Stop]]\n");
+  await expect(vault.scan()).rejects.toThrow();
+  expect(found("one")).toEqual(["A.md"]);
+  expect(db.query<{ text: string }, []>("SELECT text FROM todos").all().map((t) => t.text)).toEqual(["first"]);
+  expect(db.query<{ target: string }, []>("SELECT target FROM links").all().map((l) => l.target)).toEqual(["b"]);
+});
