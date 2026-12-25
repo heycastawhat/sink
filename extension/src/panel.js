@@ -171,7 +171,7 @@ function mount(text, path) {
 const images = new Map();
 function image(url) {
   if (!images.has(url)) {
-    const loaded = fetch(url, { headers: { authorization: `Bearer ${cfg.token}` } })
+    const loaded = (cfg.demo ? Promise.reject(new Error('no images in the demo')) : fetch(url, { headers: { authorization: `Bearer ${cfg.token}` } }))
       .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((blob) => URL.createObjectURL(blob));
     // A failure (offline, not uploaded yet) is tried again the next time the image is drawn.
@@ -319,7 +319,7 @@ function insert(text) {
   view.focus();
 }
 
-const mdLink = (page) => `[${(page.title || page.url).replace(/([[\]\\])/g, '\\$1')}](${page.url.replace(/[()\s]/g, encodeURIComponent)})`;
+const mdLink = (page) => `[${(page.title || page.url).replace(/([[\]\\])/g, '\\$1')}](${page.url.replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
 
 // ---------- the page ----------
 
@@ -338,6 +338,8 @@ async function currentPage() {
 }
 
 async function clipPage(page) {
+  // The server's limit. The background worker leaves the HTML out when it won't even fit in the browser's storage.
+  if (!page.html || page.html.length > 5 * 1024 * 1024) return toast('That page is too big to clip. Try selecting the part you want.');
   toast('Clipping…');
   try {
     const created = await api('/clip', { method: 'POST', body: { url: page.url, html: page.html, folder: cfg.folder } });
@@ -554,19 +556,27 @@ $('add-link').addEventListener('click', async () => {
   if (page) insert(mdLink(page));
 });
 
+// The todo being added; tried again, it keeps its id, so one that got through without an answer isn't added again.
+let unsent = null;
 $('todo-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = $('todo').value.trim();
-  if (!text) return;
+  // Held until there's an answer: a second Enter would add it twice, and clearing the field would take the next todo too.
+  if (!text || $('todo').readOnly) return;
+  $('todo').readOnly = true;
+  if (text !== unsent?.text) unsent = { text, id: crypto.randomUUID() };
   try {
     // The todo may go into the open note: save it first, and show it with the todo after.
     await flush();
-    const added = await api('/todos', { method: 'POST', body: { text, natural: true } });
+    const added = await api('/todos', { method: 'POST', body: { text, natural: true, client_id: unsent.id } });
+    unsent = null;
     $('todo').value = '';
     toast(`Todo added${added.due ? ` for ${added.due}${added.time ? ` ${added.time}` : ''}` : ''}.`);
     if (note.path && added.path === note.path) await openNote(note.path);
   } catch (err) {
     toast(err.message);
+  } finally {
+    $('todo').readOnly = false;
   }
 });
 

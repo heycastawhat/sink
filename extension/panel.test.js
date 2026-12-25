@@ -281,3 +281,78 @@ test('typing in a note that just became private ends in one copy, not a panel th
   expect(server.posted.slice(1)).toEqual(['typed later']);
   expect(editor.getText()).toBe('socks');
 });
+
+test('a todo entered twice before the server answers is added once, and a retry of it too', async () => {
+  const added = [];
+  let answer;
+  await openPanel({
+    local: signedIn(),
+    api: async (route, body) => {
+      if (route !== 'POST /todos') return Response.json({ notes: [] });
+      added.push(body);
+      await new Promise((resolve) => (answer = resolve));
+      return added.length === 1 ? Response.json({}, { status: 502 }) : Response.json({ path: 'Todo.md' });
+    },
+  });
+  const submit = () => element('todo-form').submit({ preventDefault() {} });
+  element('todo').value = 'buy milk';
+  const first = submit();
+  await submit();
+  answer();
+  await first;
+  expect(added).toHaveLength(1);
+  expect(element('todo').value).toBe('buy milk');
+  const second = submit();
+  await Bun.sleep(1);
+  answer();
+  await second;
+  expect(added[1].client_id).toBe(added[0].client_id);
+  expect(element('todo').value).toBe('');
+});
+
+test('a link to a page with brackets in its address stays whole', async () => {
+  const on = await openPanel({ local: signedIn(), api: () => Response.json({ notes: [] }) });
+  on.job({ kind: 'link', url: 'https://a.test/Sink_(film', title: 'Sink', at: Date.now() });
+  await Bun.sleep(5);
+  expect(editor.getText()).toContain('[Sink](https://a.test/Sink_%28film)');
+});
+
+test("the demo doesn't ask the last server for images", async () => {
+  const asked = [];
+  const { cfg } = signedIn();
+  await openPanel({ local: { cfg: { ...cfg, token: '', demo: true } }, api: (route) => (asked.push(route), Response.json({})) });
+  await expect(editor.resolveEmbed('cat.png')).rejects.toThrow();
+  expect(asked).toEqual([]);
+});
+
+test('the worker passes on what was selected in a frame, and says so when a page is too big to store', async () => {
+  const on = {};
+  const jobs = [];
+  let page = { url: 'https://a.test/', title: 'A', selection: '', html: '<p>x</p>' };
+  const listen = (name) => ({ addListener: (fn) => (on[name] = fn) });
+  globalThis.chrome = {
+    runtime: { onInstalled: listen('installed') },
+    contextMenus: { onClicked: listen('menu') },
+    commands: { onCommand: listen('command') },
+    sidePanel: { open() {} },
+    scripting: { executeScript: async () => [{ result: page }] },
+    storage: {
+      local: { onChanged: listen('local') },
+      session: {
+        async set({ job }) {
+          if (job.html.length > 100) throw new Error('Session storage quota bytes exceeded.');
+          jobs.push(job);
+        },
+      },
+    },
+  };
+  await import('./src/background.js');
+  on.menu({ menuItemId: 'selection', selectionText: 'a < b' }, { id: 1, windowId: 1 });
+  await Bun.sleep(1);
+  expect(jobs[0]).toMatchObject({ kind: 'selection', selection: 'a &lt; b' });
+  page = { ...page, html: 'x'.repeat(101) };
+  on.menu({ menuItemId: 'page' }, { id: 1, windowId: 1 });
+  on.menu({ menuItemId: 'link' }, { id: 1, windowId: 1 });
+  await Bun.sleep(1);
+  expect(jobs.slice(1).map((j) => j.kind).sort()).toEqual(['link', 'page']);
+});
