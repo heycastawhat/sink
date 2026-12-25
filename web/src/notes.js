@@ -3,7 +3,7 @@
 // (Obsidian, the phone) are never silently overwritten.
 
 import { Compartment } from '@codemirror/state';
-import { copyText, decodeLink, esc, fitMenu, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
+import { copyText, cut, decodeLink, esc, fitMenu, folderOf, inlineHtml, normalizeLineEndings, tableCells } from './util.js';
 import { backlinksHtml, mentionsHtml, onLinkMention } from './backlinks.js';
 import { api, ApiError, Unauthorized } from './api.js';
 import { createEditor } from './editor.js';
@@ -437,6 +437,7 @@ document.addEventListener('error', (e) => e.target.matches?.('.note-image') && e
 // Cards that weren't on screen before pop in, one after another; the ones already there stay put, so a live change
 // or a keystroke in search doesn't make the whole grid flash.
 let shownCards = new Set();
+let shownList = null;
 function popInNewCards() {
   const now = new Set();
   let i = 0;
@@ -457,10 +458,16 @@ const cardSizes = new ResizeObserver((entries) => {
   for (const { target, borderBoxSize } of entries) {
     target.style.gridRowEnd = `span ${Math.ceil((borderBoxSize[0].blockSize + margin) / 2)}`;
   }
+  $('notes').style.minHeight = '';
 });
 function masonry() {
   cardSizes.disconnect();
   for (const card of document.querySelectorAll('#notes-pinned .note-card, #notes-grid .note-card')) cardSizes.observe(card);
+}
+
+function focusCard(path) {
+  const cards = document.querySelectorAll('#notes-pinned .note-card, #notes-grid .note-card');
+  [...cards].find((c) => c.dataset.path === path)?.focus({ preventScroll: true });
 }
 
 function renderGrid() {
@@ -497,12 +504,18 @@ function renderGrid() {
   const others = state.results ? [...list, ...docs] : [...list.filter((n) => !n.pinned), ...docs].sort((a, b) => b.mtime - a.mtime);
   $('notes-pinned-head').hidden = !pinned.length;
   $('notes-others-head').hidden = !pinned.length || !others.length;
+  const focused = document.activeElement?.closest('#notes-pinned .note-card, #notes-grid .note-card')?.dataset.path;
+  // New cards have no height until they're measured. The same list keeps its place meanwhile; another starts at the top.
+  const showing = JSON.stringify([state.folder, state.q]);
+  root.style.minHeight = showing === shownList && list.length + docs.length ? `${root.offsetHeight}px` : '';
+  shownList = showing;
   $('notes-pinned').innerHTML = pinned.map(cardHtml).join('');
   $('notes-grid').innerHTML = others.map((n) => (isPdf(n.path) ? pdfCardHtml(n) : cardHtml(n))).join('');
   trimClamped($('notes-pinned'));
   trimClamped($('notes-grid'));
   popInNewCards();
   masonry();
+  if (focused) focusCard(focused);
 
   const empty = state.loaded && !list.length && !docs.length;
   $('notes-empty').hidden = !empty;
@@ -537,7 +550,7 @@ function renderDrafts() {
   section.hidden = !drafts.length;
   $('draft-links').innerHTML = drafts
     .map(({ id, folder, text }) =>
-      `<m3e-button variant="tonal" size="small" data-draft-route="${esc(draftHash(folder, id))}">Resume: ${esc(draftTitle(text).slice(0, 60) || 'Untitled')}</m3e-button>`,
+      `<m3e-button variant="tonal" size="small" data-draft-route="${esc(draftHash(folder, id))}">Resume: ${esc(cut(draftTitle(text), 60) || 'Untitled')}</m3e-button>`,
     ).join('');
 }
 
@@ -999,7 +1012,7 @@ function wireGrid() {
     // With no title, the first line is the title, as in the editor (unless it's a list or other markup).
     const content = t ? `# ${t}\n\n${b}${b ? '\n' : ''}` : /^[^\s#\-*+>|`!\[%=<~_\d]/u.test(b) ? `# ${b.replace(/\n+/, '\n\n')}\n` : `${b}\n`;
     try {
-      await api.createNote({ folder, client_id: id, title: t || b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, '').slice(0, 60), content });
+      await api.createNote({ folder, client_id: id, title: t ? cut(t, 200) : cut(b.split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?/, ''), 60), content });
       await loadNotes();
     } catch (err) {
       const signedOut = err instanceof Unauthorized;
@@ -1304,16 +1317,19 @@ function linkTargets() {
   return state.notes.filter((n) => !/\.excalidraw\.md$/i.test(n.path)).map((n) => ({ label: fileName(n.path), detail: folderOf(n.path) }));
 }
 
+// A name written on a Mac can have its accents as separate characters.
+const nameKey = (name) => name.toLowerCase().normalize();
+
 /** The note a [[link]] means, as Obsidian finds it: by path, then file name, then title. */
 function findLinked(target) {
-  const lower = target.split('#')[0].replace(/\.md$/i, '').trim().toLowerCase();
+  const lower = nameKey(target.split('#')[0].replace(/\.md$/i, '').trim());
   const name = lower.split('/').pop();
   return (
-    state.notes.find((n) => n.path.toLowerCase() === `${lower}.md`) ??
-    state.notes.find((n) => fileName(n.path).toLowerCase() === name) ??
+    state.notes.find((n) => nameKey(n.path) === `${lower}.md`) ??
+    state.notes.find((n) => nameKey(fileName(n.path)) === name) ??
     // A board's link has its `.excalidraw`.
-    state.notes.find((n) => n.path.split('/').pop().toLowerCase() === `${name}.md`) ??
-    state.notes.find((n) => n.title.toLowerCase() === lower)
+    state.notes.find((n) => nameKey(n.path.split('/').pop()) === `${name}.md`) ??
+    state.notes.find((n) => nameKey(n.title) === lower)
   );
 }
 
@@ -1530,6 +1546,14 @@ function readNewDraft(id) {
   return null;
 }
 
+/** This tab keeps new drafts too, but only while it's open. */
+function queueNewDraft() {
+  if (draftOwner == null) return;
+  try {
+    queue(draftOwner, screen.draftId, { kind: 'note', folder: screen.folder, text: screen.editor.getText() });
+  } catch {}
+}
+
 function clearNewDraft() {
   if (!draftOwner) return;
   unqueue(draftOwner, screen.draftId);
@@ -1553,6 +1577,31 @@ function holdNote(path) {
   const ready = new Promise((resolve) => navigator.locks.request(name, { mode: 'shared' }, () => (resolve(), released)).catch(resolve));
   held = { name, ready, release };
   return held.ready;
+}
+
+// Held while this tab is open, so the others can tell whether a draft's editor is still there to send it.
+const tabId = newId();
+const tabLock = (id) => `sink:tab:${id}`;
+navigator.locks?.request(tabLock(tabId), () => new Promise(() => {})).catch(() => {});
+
+/**
+ * Whether this tab may put a draft into an editor: not while the tab that typed it is still at it, nor once another
+ * tab has restored it, or its text would land in the note twice.
+ */
+const taken = new Set();
+async function takeDraft(path, draft) {
+  if (!draft || !navigator.locks) return true;
+  if (draft.tab && draft.tab !== tabId && !draft.closed && (await navigator.locks.query()).held.some(({ name }) => name === tabLock(draft.tab))) return false;
+  const name = `sink:draft:${JSON.stringify([draftOwner, path, draft.at])}`;
+  if (taken.has(name)) return true;
+  return new Promise((resolve) => {
+    navigator.locks.request(name, { ifAvailable: true }, (lock) => {
+      resolve(!!lock);
+      if (!lock) return;
+      taken.add(name);
+      return new Promise(() => {});
+    });
+  });
 }
 
 /**
@@ -1580,7 +1629,7 @@ function stashUnsaved(closing = false) {
       queue(draftOwner, newId(), { kind: 'note', folder: screen.folder, title: conflictTitle(screen.path), text: other.closed ? other.text : text });
       if (!other.closed) return;
     }
-    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now(), closed: closing || undefined });
+    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now(), tab: tabId, closed: closing || undefined });
     localStorage.setItem(draftKey(screen.path), draft);
     screen.stashed = draft;
     if (live() && screen.restoredLiveDraft !== undefined) screen.restoredLiveDraft = draft;
@@ -1593,10 +1642,11 @@ function clearUnsaved(path, owner = draftOwner) {
     if (hadDraft && owner != null && owner === draftOwner && pendingMeta(owner).has(path)) retryPendingMeta();
   } catch {}
 }
-/** The open note is saved, so its draft can go, unless it's what a tab closed since had still to send. */
+/** The open note is saved, so its draft can go, unless it's what another tab, or one closed since, has still to send. */
 function clearSaved() {
   const raw = rawUnsaved(screen.path);
-  if (raw === screen.stashed || !parseUnsaved(raw)?.closed) clearUnsaved(screen.path);
+  const { closed, tab = tabId } = parseUnsaved(raw) ?? {};
+  if (raw === screen.stashed || (!closed && tab === tabId)) clearUnsaved(screen.path);
 }
 function moveUnsaved(from, to) {
   const raw = rawUnsaved(from);
@@ -1702,9 +1752,16 @@ async function sendTodo(owner, item) {
   return true;
 }
 
-async function sendNewNote(owner, item) {
-  // Open here, or about to be: the editor saves it.
-  if ((screen.editor && !screen.path && screen.draftId === item.id) || location.hash.includes(item.id)) return false;
+async function sendNewNote(owner, { id }) {
+  // Open here, or about to be: the editor saves it. So does another tab's, which holds its lock.
+  if ((screen.editor && !screen.path && screen.draftId === id) || location.hash.includes(id)) return false;
+  if (!navigator.locks) return postNewNote(owner, id);
+  return navigator.locks.request(noteLock(id), { ifAvailable: true }, (lock) => !!lock && postNewNote(owner, id));
+}
+
+async function postNewNote(owner, id) {
+  const item = waiting(owner).find((it) => it.id === id);
+  if (!item) return false;
   const made = await api.createNote({ folder: item.folder, title: item.title ?? draftTitle(item.text), content: item.text, client_id: item.id });
   // An earlier try had got through: `content` is what it saved.
   if (made.content != null && normalizeLineEndings(made.content) !== item.text) await api.saveNote(made.path, item.text, made.hash);
@@ -1772,6 +1829,7 @@ export const openNoteInfo = () => ({
   text: screen.editor?.getText() ?? '',
 });
 export const allNotes = () => state.notes;
+export const notesLoaded = () => state.loaded;
 const CONFLICT = / \(conflict [^)]+\)( \d+)?(?=(\.excalidraw)?\.md$)/i;
 /** Copies kept when a note had changed elsewhere, each with the note it was a version of (null if that's gone). */
 export const conflictNotes = () =>
@@ -1877,6 +1935,10 @@ export async function openNote(path, { line } = {}) {
     await holdNote(note.path);
     // The outbox sent its draft while the lock was awaited: what was read is from before that.
     if (draft && !rawUnsaved(note.path)) note = await read();
+    let raw;
+    let ours;
+    do ours = await takeDraft(note.path, parseUnsaved((raw = rawUnsaved(note.path))));
+    while (raw !== rawUnsaved(note.path));
     if (seq !== openSeq) return;
     const content = normalizeLineEndings(note.content);
     Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, stashed: null });
@@ -1887,7 +1949,7 @@ export async function openNote(path, { line } = {}) {
     let text = content;
     let liveDoc;
     // Unsaved edits from last time, made on this exact version: bring them back.
-    const stash = readUnsaved(note.path);
+    const stash = ours ? readUnsaved(note.path) : null;
     if (stash) {
       const draftText = normalizeLineEndings(stash.text);
       const matchingSnapshot = liveDraft && liveDraft.stash === rawUnsaved(note.path);
@@ -1909,7 +1971,7 @@ export async function openNote(path, { line } = {}) {
         // The note changed elsewhere since: keep them as a sibling note, like a conflict.
         // If that fails too (still offline), the stash stays for next time and the note opens anyway.
         try {
-          const copy = await api.createNote({ folder: folderOf(note.path), title: conflictTitle(note.path), content: stash.text });
+          const copy = await api.createNote({ folder: folderOf(note.path), title: conflictTitle(note.path), content: stash.text, client_id: `conflict-${stash.at}` });
           clearUnsaved(note.path);
           toast(`Changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
           loadNotes();
@@ -1976,8 +2038,8 @@ export async function openNote(path, { line } = {}) {
  * in the title or path, beats its letters in order (so "mtg nts" finds "Meeting notes").
  */
 function matchScore(q, n) {
-  const title = n.title.toLowerCase();
-  const path = n.path.toLowerCase();
+  const title = nameKey(n.title);
+  const path = nameKey(n.path);
   if (title.startsWith(q)) return 100;
   if (new RegExp(`(^|[\\s/_-])${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(title)) return 80;
   if (title.includes(q)) return 60;
@@ -2025,7 +2087,7 @@ export async function openSwitcher() {
     }
   };
   const render = () => {
-    const q = input.value.trim().toLowerCase();
+    const q = nameKey(input.value.trim());
     const opens = opened.read();
     const recency = (n) => Math.max(opens[n.path] ?? 0, n.mtime);
     items = q
@@ -2145,11 +2207,14 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
     return path && openNote(path.split('/').map(decodeURIComponent).join('/'));
   }
   if (validDraftId(id)) {
+    await holdNote(id);
+    if (seq !== openSeq) return;
     const draft = readNewDraft(id) ?? waiting(draftOwner).find((item) => item.id === id);
     if (draft) ({ folder, text } = draft);
     // Sent since: a new note under its id would be taken for more of that one.
     else id = newId();
   } else id = newId();
+  holdNote(id);
   // Clean shared text out of the address once it's in the draft.
   history.replaceState(history.state, '', draftHash(folder, id));
   Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true, stashed: null });
@@ -2236,7 +2301,7 @@ function save() {
 /** Nothing written yet: only whitespace, a bare heading mark, or a /command being typed. */
 const blank = (text) => !text.replace(/(^|\s)\/[\w-]*$/, '').replace(/^#+[ \t]*$/gm, '').trim();
 export const draftTitle = (text) =>
-  /^#\s+(.+)$/m.exec(text)?.[1] ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60).replace(/[\ud800-\udbff]$/, '');
+  cut(/^#\s+(.+)$/m.exec(text)?.[1] ?? cut(text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, ''), 60), 200);
 
 async function doSave() {
   if (!screen.editor) return;
@@ -2275,6 +2340,7 @@ async function doSave() {
     }
     afterSave();
   } catch (err) {
+    if (!screen.path && (err instanceof Unauthorized || unreachable(err))) queueNewDraft();
     if (err instanceof Unauthorized) throw err;
     if (err instanceof ApiError && err.status === 409 && err.body?.current) return resolveConflict(text, err.body.current);
     if (err instanceof ApiError && err.status === 409 && screen.path) return resolveConflict(text, null);
@@ -2282,12 +2348,6 @@ async function doSave() {
     screen.failures++;
     setStatus(navigator.onLine ? "Can't save, retrying" : 'Offline, will save', 'error');
     if (screen.path) stashUnsaved();
-    else if (draftOwner != null && unreachable(err)) {
-      // This tab keeps new drafts too, but only while it's open.
-      try {
-        queue(draftOwner, screen.draftId, { kind: 'note', folder: screen.folder, text });
-      } catch {}
-    }
     screen.timer = setTimeout(save, Math.min(30_000, 2000 * 2 ** Math.min(screen.failures, 4)));
   }
 }
@@ -2307,7 +2367,7 @@ function afterSave() {
 
 function conflictTitle(path) {
   const stamp = new Date().toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).replace(/[/:,]/g, '-');
-  return `${fileName(path)} (conflict ${stamp})${isBoardPath(path) ? '.excalidraw' : ''}`;
+  return `${cut(fileName(path), 140)} (conflict ${stamp})${isBoardPath(path) ? '.excalidraw' : ''}`;
 }
 
 /**
@@ -2492,6 +2552,7 @@ async function linkMention(path, { src, hash, start, text }) {
   }
   if (screen.path === path) renderBacklinks(path, { open: true });
 }
+/** Resolves to the closed note's path, if it has one. */
 async function closeEditor() {
   if (!screen.editor) return void holdNote(null);
   clearInterval(screen.poll);
@@ -2527,6 +2588,7 @@ async function closeEditor() {
   renderPeople($('note-people'), []);
   screen.editor.destroy();
   screen.editor = null;
+  const { path } = screen;
   screen.path = null;
   holdNote(null);
   document.dispatchEvent(new CustomEvent('sink:outbox'));
@@ -2534,6 +2596,7 @@ async function closeEditor() {
   $('note-screen').classList.remove('expanded');
   $('note-expand').querySelector('m3e-icon').setAttribute('name', 'open_in_full');
   announce();
+  return path;
 }
 
 export async function closeNote() {
@@ -2550,11 +2613,16 @@ export async function closeNote() {
     await morph(path, () => seq === openSeq && hideScreen());
     if (seq !== openSeq) return;
   }
-  await closeEditor();
+  const path = await closeEditor();
   if (seq !== openSeq) return;
   closing = false;
+  const free = () => !document.activeElement || document.activeElement === document.body || document.activeElement.closest('#note-screen');
+  const refocus = () => path && free() && focusCard(path);
   hideScreen();
-  loadNotes();
+  refocus();
+  await loadNotes();
+  // A new note has a card only now.
+  if (seq === openSeq) refocus();
 }
 
 export const noteIsOpen = () => opening || !$('note-screen').hidden;
@@ -2941,7 +3009,8 @@ function wireScreen() {
 
   // Last chance for unsaved text when the tab closes: a keepalive request outlives the page.
   window.addEventListener('pagehide', () => {
-    if (!dirty() || !screen.path) return;
+    if (!dirty()) return;
+    if (!screen.path) return void (blank(screen.editor.getText()) || queueNewDraft());
     if (live()) {
       if (screen.live.connected) return screen.live.sendNow();
       return stashUnsaved(true);

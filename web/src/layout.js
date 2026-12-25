@@ -234,8 +234,14 @@ function followNote() {
 function renderTabs() {
   if (current() !== 'tabs') return;
   // Notes deleted or moved elsewhere drop out once the list knows about them.
-  const known = new Set(notes.allNotes().map((n) => n.path));
-  if (known.size) tabs = tabs.filter((t) => t === DRAFT || t === shown || known.has(t));
+  if (notes.notesLoaded()) {
+    const known = new Set(notes.allNotes().map((n) => n.path));
+    const left = tabs.filter((t) => t === DRAFT || t === shown || known.has(t));
+    if (left.length < tabs.length) {
+      tabs = left;
+      saveTabs();
+    }
+  }
   notes.retainTabViews(tabs);
   const home = shown === null && /^(?:#\/?(?:notes(?:\/.*)?)?)?$/.test(location.hash);
   $('top-home').href = folderHash(notes.currentFolder());

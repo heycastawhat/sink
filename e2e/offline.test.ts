@@ -399,3 +399,139 @@ for (const open of [true, false]) {
     expect(s.sink.files().filter((f) => f.startsWith("Mov") && f.includes(` ${open}/`))).toEqual([`${to}/Note.md`]);
   }, 45_000);
 }
+
+const texts = (folder: string) => s.sink.files().filter((f) => f.startsWith(`${folder}/`)).map((f) => s.sink.read(f)).sort();
+const append = async (page: Page, text: string) => {
+  await page.locator(editor).click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(text);
+};
+const ready = (page: Page) => page.locator("#note-status", { hasText: /Saved|Edited/ }).waitFor();
+
+s.it("opening a note in a second tab doesn't double what the first is still to send", async () => {
+  await s.sink.note("Twice/Note.md", "# N\n\nStart");
+  const p = await profile();
+  const a = await p.open("#/n/Twice/Note.md");
+  await ready(a);
+  await Bun.sleep(500);
+  await p.cut();
+  await append(a, " MORE");
+  await eventually(async () => expect(await stored(a, "MORE")).toBe(true));
+  // The first tab waits longer and longer between tries, so the second can be up well before it.
+  await Bun.sleep(4000);
+  await p.restore();
+  const b = await p.open("#/n/Twice/Note.md");
+  await ready(b);
+  await eventually(() => expect(s.sink.read("Twice/Note.md")).toContain("MORE"), 20_000);
+  await Bun.sleep(9000);
+  expect(texts("Twice")).toEqual(["# N\n\nStart MORE"]);
+}, 60_000);
+
+s.it("two tabs that open a note with an unsent edit together add it once", async () => {
+  await s.sink.note("Pair/Note.md", "# N\n\nStart");
+  const { hash } = (await s.sink.api("/notes/file?path=Pair/Note.md")) as { hash: string };
+  const p = await profile();
+  const c = await p.open("#/settings");
+  await c.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await c.evaluate(([k, v]) => localStorage.setItem(k!, v!), [`sink:account-unsaved:${JSON.stringify(["e2e-user", "Pair/Note.md"])}`, JSON.stringify({ base: hash, text: "# N\n\nStart MORE", at: 4 })]);
+  await c.close();
+  // The outbox can't send it first.
+  await p.context.route(/\/api\/notes\/file/, (route) => (route.request().method() === "PUT" ? route.fulfill({ status: 502, body: "" }) : route.fallback()));
+  const pages = await Promise.all([p.open("#/n/Pair/Note.md"), p.open("#/n/Pair/Note.md")]);
+  await Promise.all(pages.map(ready));
+  await Bun.sleep(3000);
+  expect(texts("Pair")).toEqual(["# N\n\nStart MORE"]);
+});
+
+s.it("a crashed tab's unsent edit survives the note being saved where it's still open", async () => {
+  await s.sink.note("Crash/Note.md", "# N\n\nStart");
+  const { hash } = (await s.sink.api("/notes/file?path=Crash/Note.md")) as { hash: string };
+  const p = await profile();
+  const a = await p.open("#/n/Crash/Note.md");
+  await ready(a);
+  await Bun.sleep(800);
+  // What a tab that ran nothing as it went leaves behind.
+  const left = JSON.stringify({ base: hash, text: "# N\n\nStart from B", at: 2, tab: "1-gone" });
+  await a.evaluate(([k, v]) => localStorage.setItem(k!, v!), [`sink:account-unsaved:${JSON.stringify(["e2e-user", "Crash/Note.md"])}`, left]);
+  await append(a, " from A");
+  await eventually(() => expect(s.sink.read("Crash/Note.md")).toBe("# N\n\nStart from A"));
+  await Bun.sleep(500);
+  await a.evaluate(() => void (location.hash = "#/notes"));
+  await a.locator("#note-screen").waitFor({ state: "hidden" });
+  await eventually(async () => {
+    await a.evaluate(() => void window.dispatchEvent(new Event("online")));
+    expect(texts("Crash")).toEqual(["# N\n\nStart from A", "# N\n\nStart from B"]);
+  });
+});
+
+s.it("another tab sending a new note's older text doesn't write over what its own tab just saved", async () => {
+  const p = await profile();
+  const a = await p.open("#/new?folder=Race");
+  await a.locator(editor).waitFor();
+  const b = await p.open("#/settings");
+  await b.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await p.cut();
+  await a.keyboard.type("# Race");
+  await eventually(async () => expect(await stored(a, "# Race")).toBe(true));
+  await a.keyboard.type(" and the rest");
+  // The reply to the tab's own save is slow, so its older queued text is still there.
+  await a.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const response = await route.fetch();
+    await Bun.sleep(3000);
+    await route.fulfill({ response });
+  });
+  await p.restore();
+  await eventually(() => expect(texts("Race")).toEqual(["# Race and the rest"]), 20_000);
+  await b.evaluate(() => void window.dispatchEvent(new Event("online")));
+  await Bun.sleep(5000);
+  expect(texts("Race")).toEqual(["# Race and the rest"]);
+  expect(await a.locator(editor).innerText()).toContain("and the rest");
+}, 60_000);
+
+s.it("a new note typed after the session ended is kept when its tab closes", async () => {
+  const p = await profile();
+  const a = await p.open("#/new?folder=Ended");
+  await a.locator(editor).waitFor();
+  const cookies = await p.context.cookies();
+  await p.context.clearCookies();
+  await a.keyboard.type("# Written signed out");
+  await a.locator("#login").waitFor();
+  await a.close();
+  await p.context.addCookies(cookies);
+  await p.open("#/notes");
+  await eventually(() => expect(texts("Ended")).toEqual(["# Written signed out"]));
+});
+
+s.it("a new note's last words are kept when its tab closes right after them", async () => {
+  const p = await profile();
+  const a = await p.open("#/new?folder=Gone");
+  await a.locator(editor).waitFor();
+  await a.keyboard.type("# Typed and gone");
+  await a.goto("about:blank");
+  await p.open("#/notes");
+  await eventually(() => expect(texts("Gone")).toEqual(["# Typed and gone"]));
+});
+
+s.it("a conflict copy whose reply was lost isn't made again when the note opens next", async () => {
+  await s.sink.note("Copy/Note.md", "theirs");
+  const p = await profile();
+  const page = await p.open("#/settings");
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await page.evaluate(([k, v]) => localStorage.setItem(k!, v!), [`sink:account-unsaved:${JSON.stringify(["e2e-user", "Copy/Note.md"])}`, JSON.stringify({ base: "old", text: "mine", at: 3 })]);
+  let lose = true;
+  await p.context.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() !== "POST" || !lose) return route.fallback();
+    lose = false;
+    await route.fetch();
+    await route.abort();
+  });
+  await page.evaluate(() => void (location.hash = "#/n/Copy/Note.md"));
+  await ready(page);
+  await home(page);
+  await page.evaluate(() => void (location.hash = "#/n/Copy/Note.md"));
+  await ready(page);
+  await Bun.sleep(1500);
+  expect(lose).toBe(false);
+  expect(texts("Copy")).toEqual(["mine", "theirs"]);
+});
