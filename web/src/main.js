@@ -1235,6 +1235,13 @@ wirePicker($('settings'));
 boot();
 if ('serviceWorker' in navigator && !import.meta.env.DEV) navigator.serviceWorker.register('/sw.js');
 
+// After an update the server no longer has the parts this page hasn't loaded yet (the board editor, diagrams).
+window.addEventListener('vite:preloadError', async () => {
+  const page = await fetch('/', { cache: 'no-store' }).then((r) => (r.ok ? r.text() : null)).catch(() => null);
+  const script = new URL(document.querySelector('script[type="module"][src]').src).pathname;
+  if (page && !page.includes(script)) toast('Sink was updated. Reload to use this.', { action: 'Reload', onAction: () => location.reload() });
+});
+
 // An installed app can stay open for days on an old bundle even after its worker updates. Compare the hashed
 // entry script in a fresh index.html with the one that's running here.
 const runningEntry = document.querySelector('script[type=module][src]')?.getAttribute('src');
