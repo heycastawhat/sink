@@ -1571,6 +1571,31 @@ function holdNote(path) {
   return held.ready;
 }
 
+// Held while this tab is open, so the others can tell whether a draft's editor is still there to send it.
+const tabId = newId();
+const tabLock = (id) => `sink:tab:${id}`;
+navigator.locks?.request(tabLock(tabId), () => new Promise(() => {})).catch(() => {});
+
+/**
+ * Whether this tab may put a draft into an editor: not while the tab that typed it is still at it, nor once another
+ * tab has restored it, or its text would land in the note twice.
+ */
+const taken = new Set();
+async function takeDraft(path, draft) {
+  if (!draft || !navigator.locks) return true;
+  if (draft.tab && draft.tab !== tabId && !draft.closed && (await navigator.locks.query()).held.some(({ name }) => name === tabLock(draft.tab))) return false;
+  const name = `sink:draft:${JSON.stringify([draftOwner, path, draft.at])}`;
+  if (taken.has(name)) return true;
+  return new Promise((resolve) => {
+    navigator.locks.request(name, { ifAvailable: true }, (lock) => {
+      resolve(!!lock);
+      if (!lock) return;
+      taken.add(name);
+      return new Promise(() => {});
+    });
+  });
+}
+
 /**
  * Keeps unsaved text in the browser, so a crash or a dead NAS doesn't lose it. `closing`: no editor will hold it after
  * this. There's one draft per note, so when tabs have different unsent edits, one that's closing or closed is kept as
@@ -1596,7 +1621,7 @@ function stashUnsaved(closing = false) {
       queue(draftOwner, newId(), { kind: 'note', folder: screen.folder, title: conflictTitle(screen.path), text: other.closed ? other.text : text });
       if (!other.closed) return;
     }
-    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now(), closed: closing || undefined });
+    const draft = JSON.stringify({ base, text, sent: live()?.sent, at: Date.now(), tab: tabId, closed: closing || undefined });
     localStorage.setItem(draftKey(screen.path), draft);
     screen.stashed = draft;
     if (live() && screen.restoredLiveDraft !== undefined) screen.restoredLiveDraft = draft;
@@ -1609,10 +1634,11 @@ function clearUnsaved(path, owner = draftOwner) {
     if (hadDraft && owner != null && owner === draftOwner && pendingMeta(owner).has(path)) retryPendingMeta();
   } catch {}
 }
-/** The open note is saved, so its draft can go, unless it's what a tab closed since had still to send. */
+/** The open note is saved, so its draft can go, unless it's what another tab, or one closed since, has still to send. */
 function clearSaved() {
   const raw = rawUnsaved(screen.path);
-  if (raw === screen.stashed || !parseUnsaved(raw)?.closed) clearUnsaved(screen.path);
+  const { closed, tab = tabId } = parseUnsaved(raw) ?? {};
+  if (raw === screen.stashed || (!closed && tab === tabId)) clearUnsaved(screen.path);
 }
 function moveUnsaved(from, to) {
   const raw = rawUnsaved(from);
@@ -1894,6 +1920,10 @@ export async function openNote(path, { line } = {}) {
     await holdNote(note.path);
     // The outbox sent its draft while the lock was awaited: what was read is from before that.
     if (draft && !rawUnsaved(note.path)) note = await read();
+    let raw;
+    let ours;
+    do ours = await takeDraft(note.path, parseUnsaved((raw = rawUnsaved(note.path))));
+    while (raw !== rawUnsaved(note.path));
     if (seq !== openSeq) return;
     const content = normalizeLineEndings(note.content);
     Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, stashed: null });
@@ -1904,7 +1934,7 @@ export async function openNote(path, { line } = {}) {
     let text = content;
     let liveDoc;
     // Unsaved edits from last time, made on this exact version: bring them back.
-    const stash = readUnsaved(note.path);
+    const stash = ours ? readUnsaved(note.path) : null;
     if (stash) {
       const draftText = normalizeLineEndings(stash.text);
       const matchingSnapshot = liveDraft && liveDraft.stash === rawUnsaved(note.path);

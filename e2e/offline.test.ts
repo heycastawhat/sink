@@ -377,3 +377,67 @@ s.it("an edit from a tab closed offline survives the note being typed in where i
   const texts = () => s.sink.files().filter((f) => f.startsWith("Left/")).map((f) => s.sink.read(f)).sort();
   await eventually(() => expect(texts()).toEqual(["# N\n\nStart from A", "# N\n\nStart from B"]));
 });
+
+const texts = (folder: string) => s.sink.files().filter((f) => f.startsWith(`${folder}/`)).map((f) => s.sink.read(f)).sort();
+const append = async (page: Page, text: string) => {
+  await page.locator(editor).click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(text);
+};
+const ready = (page: Page) => page.locator("#note-status", { hasText: /Saved|Edited/ }).waitFor();
+
+s.it("opening a note in a second tab doesn't double what the first is still to send", async () => {
+  await s.sink.note("Twice/Note.md", "# N\n\nStart");
+  const p = await profile();
+  const a = await p.open("#/n/Twice/Note.md");
+  await ready(a);
+  await Bun.sleep(500);
+  await p.cut();
+  await append(a, " MORE");
+  await eventually(async () => expect(await stored(a, "MORE")).toBe(true));
+  // The first tab waits longer and longer between tries, so the second can be up well before it.
+  await Bun.sleep(4000);
+  await p.restore();
+  const b = await p.open("#/n/Twice/Note.md");
+  await ready(b);
+  await eventually(() => expect(s.sink.read("Twice/Note.md")).toContain("MORE"), 20_000);
+  await Bun.sleep(9000);
+  expect(texts("Twice")).toEqual(["# N\n\nStart MORE"]);
+}, 60_000);
+
+s.it("two tabs that open a note with an unsent edit together add it once", async () => {
+  await s.sink.note("Pair/Note.md", "# N\n\nStart");
+  const { hash } = (await s.sink.api("/notes/file?path=Pair/Note.md")) as { hash: string };
+  const p = await profile();
+  const c = await p.open("#/settings");
+  await c.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await c.evaluate(([k, v]) => localStorage.setItem(k!, v!), [`sink:account-unsaved:${JSON.stringify(["e2e-user", "Pair/Note.md"])}`, JSON.stringify({ base: hash, text: "# N\n\nStart MORE", at: 4 })]);
+  await c.close();
+  // The outbox can't send it first.
+  await p.context.route(/\/api\/notes\/file/, (route) => (route.request().method() === "PUT" ? route.fulfill({ status: 502, body: "" }) : route.fallback()));
+  const pages = await Promise.all([p.open("#/n/Pair/Note.md"), p.open("#/n/Pair/Note.md")]);
+  await Promise.all(pages.map(ready));
+  await Bun.sleep(3000);
+  expect(texts("Pair")).toEqual(["# N\n\nStart MORE"]);
+});
+
+s.it("a crashed tab's unsent edit survives the note being saved where it's still open", async () => {
+  await s.sink.note("Crash/Note.md", "# N\n\nStart");
+  const { hash } = (await s.sink.api("/notes/file?path=Crash/Note.md")) as { hash: string };
+  const p = await profile();
+  const a = await p.open("#/n/Crash/Note.md");
+  await ready(a);
+  await Bun.sleep(800);
+  // What a tab that ran nothing as it went leaves behind.
+  const left = JSON.stringify({ base: hash, text: "# N\n\nStart from B", at: 2, tab: "1-gone" });
+  await a.evaluate(([k, v]) => localStorage.setItem(k!, v!), [`sink:account-unsaved:${JSON.stringify(["e2e-user", "Crash/Note.md"])}`, left]);
+  await append(a, " from A");
+  await eventually(() => expect(s.sink.read("Crash/Note.md")).toBe("# N\n\nStart from A"));
+  await Bun.sleep(500);
+  await a.evaluate(() => void (location.hash = "#/notes"));
+  await a.locator("#note-screen").waitFor({ state: "hidden" });
+  await eventually(async () => {
+    await a.evaluate(() => void window.dispatchEvent(new Event("online")));
+    expect(texts("Crash")).toEqual(["# N\n\nStart from A", "# N\n\nStart from B"]);
+  });
+});
