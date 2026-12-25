@@ -89,6 +89,7 @@ describe("plugin host", () => {
     expect((await s.app.request("/plugins/hello/client.js")).status).toBe(401);
     // The owner's plugins, so not for another account.
     expect((await s.req("GET", "/plugins/hello/client.js", undefined, s.auth.issueToken("test", "someone-else"))).status).toBe(404);
+    expect((await s.req("GET", "/plugins/hello/client.js", undefined, s.auth.issueToken("assistant", "me", "mcp"))).status).toBe(403);
 
     const mcp = await s.app.request("/mcp", {
       method: "POST",

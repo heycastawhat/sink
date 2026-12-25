@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
 import { secureHeaders } from "hono/secure-headers";
-import { Auth, authRoutes, requestOrigin, requireAuth, type AuthEnv } from "./auth";
+import { Auth, authRoutes, requestOrigin, requireAuth, requireFullScope, type AuthEnv } from "./auth";
 import type { MiddlewareHandler } from "hono";
 import { clipRoutes } from "./routes/clip";
 import { noteRoutes } from "./routes/notes";
@@ -168,7 +168,7 @@ export function createApp(deps: {
   app.route("/api", api);
 
   // A plugin's client script, styles and assets. Signed in like the API: they're the owner's code, not public.
-  app.get("/plugins/:id/*", requireAuth(auth, config.publicUrls), async (c) => {
+  app.get("/plugins/:id/*", requireAuth(auth, config.publicUrls), requireFullScope, async (c) => {
     if (!isOwner(c.get("subject"))) return c.json({ error: "not found" }, 404);
     let rel: string;
     try {
