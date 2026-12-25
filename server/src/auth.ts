@@ -36,6 +36,11 @@ export function s256(verifier: string): string {
 export class Auth {
   constructor(private db: Database) {}
 
+  /** A random id for this server, the same whatever address it's reached on and across restarts. */
+  get serverId(): string {
+    return this.db.query<{ id: string }, []>("SELECT id FROM server").get()!.id;
+  }
+
   /** A new token; with `ttlMs` it stops working after that long (OAuth access tokens), else it lasts until revoked. */
   issueToken(deviceName: string, subject: string, scope: Scope = "full", ttlMs?: number): string {
     const token = "sink_" + randomString();
@@ -375,7 +380,13 @@ export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolea
 
   // admin: the owner, who manages who else may sign in.
   app.get("/me", authed, (c) =>
-    c.json({ ok: true, tokenId: c.get("tokenId"), subject: c.get("subject"), admin: c.get("scope") === "full" && (opts.users?.isOwner(c.get("subject")) ?? false) }),
+    c.json({
+      ok: true,
+      server: auth.serverId,
+      tokenId: c.get("tokenId"),
+      subject: c.get("subject"),
+      admin: c.get("scope") === "full" && (opts.users?.isOwner(c.get("subject")) ?? false),
+    }),
   );
 
   app.get("/tokens", authed, requireFullScope, (c) => c.json({ tokens: auth.listTokens(c.get("subject")) }));

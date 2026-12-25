@@ -3122,3 +3122,20 @@ test("MCP search_notes finds a match in a folder behind 100 better matches elsew
   const { results } = JSON.parse(((await res.json()) as any).result.content[0].text);
   expect(results.map((r: any) => r.path)).toEqual(["Projects/Plan.md"]);
 });
+
+describe("this server's id", () => {
+  test("is the same for every account and after a restart, and another server's differs", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "sink-id-")), "sink.db");
+    const idOf = async (db: Database, subject: string) => {
+      const auth = new Auth(db);
+      const app = createApp({ db, vault: new Vault(db, setup.vaultDir), auth, oidc: new Oidc({ issuer: ISSUER, clientId: "x", clientSecret: "", allowedUsers: [], allowedGroups: [], allowAnyone: true }), config: { secureCookies: false, maxUploadBytes: 1, webDir: undefined, publicUrls: [PUBLIC] } });
+      return ((await (await app.request("/api/auth/me", { headers: { authorization: `Bearer ${auth.issueToken("t", subject)}` } })).json()) as any).server;
+    };
+    const first = openDb(path);
+    const id = await idOf(first, "abc123");
+    expect(id).toMatch(/^[0-9a-f]{32}$/);
+    first.close();
+    expect(await idOf(openDb(path), "someone-else")).toBe(id);
+    expect(await idOf(openDb(":memory:"), "abc123")).not.toBe(id);
+  });
+});

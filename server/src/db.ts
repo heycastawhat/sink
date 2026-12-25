@@ -483,6 +483,11 @@ export const migrations: string[] = [
   ALTER TABLE live_docs ADD COLUMN body_guid TEXT;
   ALTER TABLE live_docs ADD COLUMN body_state BLOB;
   `,
+  // This server's own id (the main database's; other accounts' go unused), so a client can tell it's the same server.
+  `
+  CREATE TABLE server (id TEXT NOT NULL);
+  INSERT INTO server VALUES (lower(hex(randomblob(16))));
+  `,
 ];
 
 export function openDb(path: string): Database {
