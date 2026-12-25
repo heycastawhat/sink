@@ -1304,16 +1304,19 @@ function linkTargets() {
   return state.notes.filter((n) => !/\.excalidraw\.md$/i.test(n.path)).map((n) => ({ label: fileName(n.path), detail: folderOf(n.path) }));
 }
 
+// A name written on a Mac can have its accents as separate characters.
+const nameKey = (name) => name.toLowerCase().normalize();
+
 /** The note a [[link]] means, as Obsidian finds it: by path, then file name, then title. */
 function findLinked(target) {
-  const lower = target.split('#')[0].replace(/\.md$/i, '').trim().toLowerCase();
+  const lower = nameKey(target.split('#')[0].replace(/\.md$/i, '').trim());
   const name = lower.split('/').pop();
   return (
-    state.notes.find((n) => n.path.toLowerCase() === `${lower}.md`) ??
-    state.notes.find((n) => fileName(n.path).toLowerCase() === name) ??
+    state.notes.find((n) => nameKey(n.path) === `${lower}.md`) ??
+    state.notes.find((n) => nameKey(fileName(n.path)) === name) ??
     // A board's link has its `.excalidraw`.
-    state.notes.find((n) => n.path.split('/').pop().toLowerCase() === `${name}.md`) ??
-    state.notes.find((n) => n.title.toLowerCase() === lower)
+    state.notes.find((n) => nameKey(n.path.split('/').pop()) === `${name}.md`) ??
+    state.notes.find((n) => nameKey(n.title) === lower)
   );
 }
 
@@ -1976,8 +1979,8 @@ export async function openNote(path, { line } = {}) {
  * in the title or path, beats its letters in order (so "mtg nts" finds "Meeting notes").
  */
 function matchScore(q, n) {
-  const title = n.title.toLowerCase();
-  const path = n.path.toLowerCase();
+  const title = nameKey(n.title);
+  const path = nameKey(n.path);
   if (title.startsWith(q)) return 100;
   if (new RegExp(`(^|[\\s/_-])${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(title)) return 80;
   if (title.includes(q)) return 60;
@@ -2025,7 +2028,7 @@ export async function openSwitcher() {
     }
   };
   const render = () => {
-    const q = input.value.trim().toLowerCase();
+    const q = nameKey(input.value.trim());
     const opens = opened.read();
     const recency = (n) => Math.max(opens[n.path] ?? 0, n.mtime);
     items = q
