@@ -18,5 +18,6 @@ test('a mention in brackets is not a reminder', () => {
 test('a table cell keeps its dates, priorities and pictures', () => {
   expect(inlineHtml('📅 2026-01-02 ⏫', true)).toBe('📅 2026-01-02 ⏫');
   expect(inlineHtml('![[a.png]]', true)).toBe('<span class="ln-link">a.png</span>');
+  expect(inlineHtml('[![badge](a.png)](https://example.com)', true)).toBe('<span class="ln-link">badge</span>');
   expect(inlineHtml('![[a.png]]')).toBe('');
 });
