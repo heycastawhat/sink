@@ -380,12 +380,15 @@ export function liveSession(opts) {
   function bind() {
     const server = ytext().toString();
     const local = view.state.doc.toString();
+    const { selection } = view.state;
     if (local !== server) view.dispatch({ changes: diffChanges(local, server), annotations: [fromDoc.of(true), Transaction.addToHistory.of(false)] });
     bound = true;
     // (Already in: the same edit saved some other way, like the last save as the page closed.)
     if (local !== base && local !== server) {
       const mine = diffChanges(base, local).map(diffChanges(base, server), true);
       if (!mine.empty) view.dispatch({ changes: mine, annotations: Transaction.addToHistory.of(false) });
+      // Text taken out and put back leaves the caret in front of it.
+      if (view.state.doc.toString() === local) view.dispatch({ selection });
     }
     // Nothing of ours to send: what the editor holds is saved (a draft kept for it can go).
     if (!pending()) opts.onSaved?.(hash);
