@@ -76,6 +76,20 @@ s.it("plain text pasted under a table stays out of it, and pasted rows go in", a
   expect(await text(page)).toBe(`${TABLE}\n\n| x   | y   |\n| --- | --- |\n| 1   | 2   |\n`);
 });
 
+s.it("an address with half a bracket pasted over text still makes a whole link", async () => {
+  for (const [url, want] of [
+    ["https://x.nz/a)b", "[word](https://x.nz/a%29b)"],
+    ["https://x.nz/a(b", "[word](https://x.nz/a%28b)"],
+    ["https://x.nz/a_(b)", "[word](https://x.nz/a_(b))"],
+  ]) {
+    const page = await editor("word");
+    await page.locator(".cm-content").click();
+    await page.keyboard.press("Control+a");
+    await paste(page, url!);
+    expect(await text(page)).toBe(want!);
+  }
+});
+
 s.it("one Enter on an empty item leaves the list", async () => {
   for (const [list, want] of [["- one", "- one\n"], ["1. one", "1. one\n"], ["- [ ] one", "- [ ] one\n"], ["- one\n\t- two", "- one\n\t- two\n- "]]) {
     const page = await editor(list!);
@@ -150,6 +164,20 @@ s.it("public pages follow relative links, and names with either kind of accent",
   await page.goto(url);
   await page.locator(".cm-wikilink").click();
   await page.waitForURL("**/Pub/Caf*");
+});
+
+s.it("images with spaces in their address load in the app, on share links and on public pages", async () => {
+  for (const path of ["Pics/img/my photo.png", "attachments/top photo.png"]) await s.sink.api(`/notes/attachment?path=${encodeURIComponent(path)}`, { method: "PUT", body: PNG });
+  await s.sink.api("/publish", { method: "PUT", json: { handle: "web-e2e" } });
+  await s.sink.note("Pics/Trip.md", '---\npublish: true\n---\n# Trip\n\n![](<img/my photo.png>)\n\n![x](<top photo.png>)\n\n![x](<./img/my photo.png> "Title")\n\nend');
+  const { id } = await s.sink.api("/notes/share", { method: "POST", json: { path: "Pics/Trip.md" } });
+  for (const path of ["/#/n/Pics/Trip.md", `/s/${id}`, "/public/web-e2e/Pics/Trip"]) {
+    const page = await s.browser.page(await s.browser.profile(path.startsWith("/#")));
+    await page.goto(s.sink.url + path);
+    await eventually(async () =>
+      expect(await page.locator(".cm-embed img").evaluateAll((els) => els.map((el) => (el as HTMLImageElement).naturalWidth))).toEqual([1, 1, 1]),
+    );
+  }
 });
 
 s.it("a search with a note open in Tabs shows its results, and Split keeps the note beside them", async () => {

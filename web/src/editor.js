@@ -1057,7 +1057,13 @@ function pasteLink(e, view) {
   if (view.state.selection.ranges.length > 1 || !text || /[\n[\]]/.test(text) || /^\w+:\/\//.test(text)) return false;
   if (inCode(view.state, from) || from < frontmatterEnd(view.state)) return false;
   e.preventDefault();
-  const insert = `[${text}](${url})`;
+  // A bracket without its other half would end the link early, or never.
+  let open = 0;
+  for (const c of url) {
+    if (c === '(') open++;
+    else if (c === ')' && --open < 0) break;
+  }
+  const insert = `[${text}](${open ? url.replace(/\(/g, '%28').replace(/\)/g, '%29') : url})`;
   view.dispatch({
     changes: { from, to, insert },
     selection: { anchor: from + insert.length },
@@ -1214,7 +1220,8 @@ export function createEditor(opts) {
         EditorView.scrollMargins.of(() => ({ bottom: opts.bottomMargin?.() ?? 0 })),
         // One Enter on an empty item leaves the list, as in Obsidian, rather than spacing the list out first.
         Prec.high(keymap.of([{ key: 'Enter', run: insertNewlineContinueMarkupCommand({ nonTightLists: false }) }])),
-        markdown({ base: markdownLanguage, codeLanguages: languages, addKeymap: true }),
+        // Its own paste of an address over text would come before pasteLink.
+        markdown({ base: markdownLanguage, codeLanguages: languages, addKeymap: true, pasteURLAsLink: false }),
         syntaxHighlighting(highlight),
         livePreview(opts),
         properties,
