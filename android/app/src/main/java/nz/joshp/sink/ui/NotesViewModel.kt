@@ -41,6 +41,7 @@ import nz.joshp.sink.data.NoteMeta
 import nz.joshp.sink.data.NoteSaver
 import nz.joshp.sink.data.NoteStore
 import nz.joshp.sink.data.NoteSync
+import nz.joshp.sink.data.RefusedEdit
 import nz.joshp.sink.data.Todo
 import nz.joshp.sink.data.addTodo
 import nz.joshp.sink.data.createFolder
@@ -119,6 +120,19 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
     private val _queuedEdits = MutableStateFlow(store.pendingCount())
     val queuedEdits: StateFlow<Int> = _queuedEdits.asStateFlow()
 
+    /** Edits the server won't take, for the list to say so and offer a way out. */
+    private val _refusedEdits = MutableStateFlow(store.allRefused())
+    val refusedEdits: StateFlow<List<RefusedEdit>> = _refusedEdits.asStateFlow()
+
+    fun refusedText(edit: RefusedEdit): String = store.pending(edit.key)?.text.orEmpty()
+
+    fun discardRefused(edit: RefusedEdit) {
+        store.clearPending(edit.key)
+        _refusedEdits.value = store.allRefused()
+        // A pin or colour may have been waiting on it.
+        NoteSync.enqueue(getApplication())
+    }
+
     private var searchJob: Job? = null
 
     /** The store says whose notes these are, on which server; else it's asked once. */
@@ -170,6 +184,7 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             while (true) {
                 _queuedEdits.value = store.pendingCount()
+                _refusedEdits.value = store.allRefused()
                 delay(2_000)
             }
         }
@@ -380,7 +395,7 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
      * to it are still queued on the phone: they were made against the file as it was, so they'd come back a conflict.
      */
     private suspend fun cardChange(path: String, conflict: String = "Someone else changed this note. Try again.", block: suspend (Api) -> Unit): String? {
-        if (store.pending(path) != null) return "This note has edits still on their way to the server. Try again once they're saved."
+        store.blocked(path)?.let { return it }
         val api = api() ?: return "Signed out"
         val error = runCatching { block(api) }.exceptionOrNull()
         refresh()

@@ -190,7 +190,6 @@ private const val SAVE_DELAY_MS = 700L
 private const val DRAFT_DELAY_MS = 3000L
 private const val POLL_MS = 30_000L
 private const val DELETED_ELSEWHERE = "Deleted elsewhere"
-private const val STILL_QUEUED = "This note has edits still on their way to the server. Try again once they're saved."
 private const val EDITOR_URL = "https://appassets.androidplatform.net/editor.html"
 
 /** The editor page's callbacks (see web/src/embed-editor.js). They arrive on a binder thread. */
@@ -1235,7 +1234,7 @@ fun NoteScreen(
         flush {
             scope.launch {
                 save()
-                if (store.pending(p) != null) return@launch snackbar.showSnackbar(STILL_QUEUED).let { }
+                store.blocked(p)?.let { return@launch snackbar.showSnackbar(it).let { } }
                 runCatching { api()!!.moveNote(p, dest) }
                     .onSuccess {
                         store.forget(p)
@@ -1526,7 +1525,7 @@ fun NoteScreen(
             val from = ed.path ?: return@launch snackbar.showSnackbar("Write something first").let { }
             if (dest == from) return@launch
             // Queued under the old name, they'd come back as a conflict copy.
-            if (store.pending(from) != null) return@launch snackbar.showSnackbar(STILL_QUEUED).let { }
+            store.blocked(from)?.let { return@launch snackbar.showSnackbar(it).let { } }
             runCatching { api()!!.moveNote(from, dest) }
                 .onSuccess {
                     store.note(from)?.let { store.saveNote(it.copy(path = dest)) }

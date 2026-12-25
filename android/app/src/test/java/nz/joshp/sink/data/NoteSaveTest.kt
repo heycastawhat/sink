@@ -113,6 +113,43 @@ class NoteSaveTest {
         }
     }
 
+    @Test fun `an edit the server won't take is kept, but isn't waiting any more`() = runBlocking {
+        val later = System.currentTimeMillis() + 5_000
+        for (edit in listOf(
+            PendingEdit("Scratch.md", "Scratch.md", baseHash = "last-seen", text = "Edited text", at = 1),
+            PendingEdit("draft:1", null, baseHash = null, text = "New note", at = 1),
+        )) for (status in listOf(400, 413)) {
+            val store = NoteStore(files.newFolder())
+            store.putPending(edit)
+            withServer(status, 503) { api, _ ->
+                var queued = 0
+                assertTrue(NoteSaver.saveLocked(store, api, edit) { queued++ } is SaveResult.Failed)
+                assertEquals(0, queued)
+                assertEquals(edit, store.pending(edit.key))
+                assertEquals(0, store.pendingCount(later))
+                assertEquals(listOf(edit.key), store.allRefused().map { it.key })
+
+                // Changed, it's sent again.
+                val shorter = edit.copy(text = "Edit", at = 2)
+                assertEquals(SaveResult.Offline, NoteSaver.saveLocked(store, api, shorter) { queued++ })
+                assertEquals(1, queued)
+                assertEquals(shorter, store.pending(edit.key))
+                assertEquals(1, store.pendingCount(later))
+                assertEquals(emptyList<RefusedEdit>(), store.allRefused())
+            }
+        }
+    }
+
+    @Test fun `text typed since a refused save is still to be sent`() = runBlocking {
+        val store = NoteStore(files.root)
+        val edit = PendingEdit("Scratch.md", "Scratch.md", baseHash = "last-seen", text = "Edited text", at = 1)
+        val newer = edit.copy(text = "Edit", at = 2)
+        store.putPending(newer)
+        withServer(400) { api, _ -> NoteSaver.saveLocked(store, api, edit) {} }
+        assertEquals(newer, store.pending("Scratch.md"))
+        assertEquals(emptyList<RefusedEdit>(), store.allRefused())
+    }
+
     @Test fun `an older save that failed doesn't replace text kept since`() = runBlocking {
         val store = NoteStore(files.root)
         val edit = PendingEdit("Scratch.md", "Scratch.md", baseHash = "last-seen", text = "Edited text", at = 1)

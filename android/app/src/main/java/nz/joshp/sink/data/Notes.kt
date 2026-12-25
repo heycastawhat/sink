@@ -520,6 +520,10 @@ data class PendingEdit(
     val live: LiveHandoff? = null,
 )
 
+/** A [PendingEdit] the server refused for good, by its key. */
+@Serializable
+data class RefusedEdit(val key: String, val path: String?, val name: String, val reason: String)
+
 /**
  * Notes as last seen, so the grid and notes open offline, plus edits waiting for the network.
  * Plain JSON files under the app's files dir.
@@ -662,7 +666,7 @@ class NoteStore internal constructor(private val filesDir: File) {
 
     /** Number of edits waiting for a network connection or conflict resolution; one only just kept is still being sent. */
     fun pendingCount(now: Long = System.currentTimeMillis()): Int =
-        pendingDir.listFiles().orEmpty().count { it.isFile && !it.name.endsWith(".tmp") && now - it.lastModified() >= 3_000 }
+        pendingDir.listFiles().orEmpty().count { it.isFile && !it.name.endsWith(".tmp") && !File(refusedDir, it.name).exists() && now - it.lastModified() >= 3_000 }
 
     private val createdDir = File(dir, "created").apply { mkdirs() }
 
@@ -677,9 +681,41 @@ class NoteStore internal constructor(private val filesDir: File) {
         ((pending(edit.key)?.at ?: 0) <= edit.at).also { if (it) putPending(edit) }
     }
 
-    fun putPending(p: PendingEdit) = atomic(File(pendingDir, id(p.key)), json.encodeToString(PendingEdit.serializer(), p))
-    fun clearPending(key: String) {
+    fun putPending(p: PendingEdit) = synchronized(LOCK) {
+        atomic(File(pendingDir, id(p.key)), json.encodeToString(PendingEdit.serializer(), p))
+        File(refusedDir, id(p.key)).delete()
+        Unit
+    }
+
+    fun clearPending(key: String) = synchronized(LOCK) {
         File(pendingDir, id(key)).delete()
+        File(refusedDir, id(key)).delete()
+        Unit
+    }
+
+    // Beside the edits, not in them: the badge looks every two seconds, and a refused one can be huge.
+    private val refusedDir = File(dir, "refused").apply { mkdirs() }
+
+    /** The server won't take [edit] however often it's sent. It stays, but isn't sent again until it's changed or opened. */
+    internal fun refuse(edit: PendingEdit, reason: String) = synchronized(LOCK) {
+        if (keepPending(edit)) {
+            val name = edit.path?.substringAfterLast('/')?.removeSuffix(".md") ?: NoteSaver.titleFor(edit.text).ifEmpty { "New note" }
+            atomic(File(refusedDir, id(edit.key)), json.encodeToString(RefusedEdit.serializer(), RefusedEdit(edit.key, edit.path, name, reason)))
+        }
+    }
+
+    internal fun refused(key: String): RefusedEdit? =
+        runCatching { json.decodeFromString<RefusedEdit>(File(refusedDir, id(key)).readText()) }.getOrNull()
+
+    fun allRefused(): List<RefusedEdit> =
+        refusedDir.listFiles().orEmpty().filterNot { it.name.endsWith(".tmp") }
+            .mapNotNull { runCatching { json.decodeFromString<RefusedEdit>(it.readText()) }.getOrNull() }
+
+    /** Why [path] can't be changed on the server yet, if it has edits still here. */
+    internal fun blocked(path: String): String? = when {
+        pending(path) == null -> null
+        refused(path) != null -> "The server refused your last edits to this note. Copy or discard them from the notes list first."
+        else -> "This note has edits still on their way to the server. Try again once they're saved."
     }
 
     /** [edit] is on the server. Text kept since by the same note stays; a new note's goes, as its next save has a path. */
@@ -824,6 +860,7 @@ object NoteSaver {
         withContext(NonCancellable + Dispatchers.IO) {
             lock.withLock {
                 val store = NoteStore(context)
+                if (store.refused(path) != null) return@withLock MetaResult.Failed(store.blocked(path)!!)
                 val next = store.pendingMeta(api, path)?.then(change) ?: change
                 store.putPendingMeta(api, path, next)
                 saveMetaLocked(store, api, path, next).also {
@@ -868,7 +905,9 @@ object NoteSaver {
             requeue?.invoke()
         }
         fun offline() = SaveResult.Offline.also { keep() }
-        fun failed(e: ApiException) = SaveResult.Failed(e.message ?: "Couldn't save").also { keep() }
+        fun failed(e: ApiException) = SaveResult.Failed(e.message ?: "Couldn't save").also {
+            if (e.code == 400 || e.code == 413) store.refuse(edit, if (e.code == 413) "It's too big for the server" else it.message) else keep()
+        }
         return try {
             // Taken for deleted when the live session ended; it may only have been moved.
             val movedTo = if (edit.conflictCopy && edit.path != null) {
@@ -964,13 +1003,13 @@ class NoteSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val api = Api(session)
         val store = NoteStore(applicationContext)
         var retry = false
-        for (edit in store.allPending().sortedBy { it.at }) {
+        for (edit in store.allPending().filter { store.refused(it.key) == null }.sortedBy { it.at }) {
             when (NoteSaver.sync(applicationContext, api, edit)) {
                 SaveResult.Offline -> retry = true
                 else -> Unit
             }
         }
-        for (path in store.allMetaPaths(api)) {
+        for (path in store.allMetaPaths(api).filter { store.refused(it) == null }) {
             if (NoteSaver.syncMeta(applicationContext, api, path) == MetaResult.Offline) retry = true
         }
         if (retry) Result.retry() else Result.success()
