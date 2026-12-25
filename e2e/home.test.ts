@@ -169,3 +169,41 @@ s.it("a note opened while the last one is still saving on its way out shows", as
   expect(s.sink.read("Swap/A.md")!.split("typed")).toHaveLength(3);
   await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
 });
+
+s.it("a note archived from search results comes back to them with Undo", async () => {
+  await s.sink.note("Found/One.md", "# One\n\nxylophone");
+  await s.sink.note("Found/Two.md", "# Two\n\nxylophone");
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "keep" } });
+  const page = await s.browser.open("#/notes");
+  await page.locator("#search").fill("xylophone");
+  await eventually(async () => expect(await paths(page)).toEqual(["Found/One.md", "Found/Two.md"]));
+  await page.locator('.note-card[data-path="Found/One.md"]').hover();
+  await page.locator('.card-acts [data-card-act="archive"]').click();
+  await eventually(async () => expect(await paths(page)).toEqual(["Archive/One.md", "Found/Two.md"]));
+  await page.locator("m3e-snackbar", { hasText: "Archived" }).getByText("Undo").click();
+  await eventually(async () => expect(await paths(page)).toEqual(["Found/One.md", "Found/Two.md"]));
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
+});
+
+s.it("a slow refresh of the list doesn't take away a note that's in a later one", async () => {
+  const context = await s.browser.profile();
+  let slow = false;
+  await context.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() !== "GET" || !slow) return route.continue();
+    slow = false;
+    const response = await route.fetch();
+    await Bun.sleep(2000);
+    await route.fulfill({ response });
+  });
+  const page = await s.browser.page(context);
+  await page.goto(`${s.sink.url}/#/settings`);
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  slow = true;
+  await page.locator("#sync-retry").click();
+  await eventually(() => expect(slow).toBe(false));
+  await go(page, "#/notes/Late");
+  await s.sink.note("Late/New.md", "# New\n\nx");
+  await page.locator('.note-card[data-path="Late/New.md"]').waitFor();
+  await Bun.sleep(2300);
+  expect(await paths(page)).toEqual(["Late/New.md"]);
+});

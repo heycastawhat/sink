@@ -184,25 +184,30 @@ function relative(ts) {
 // ---------- grid ----------
 
 let listing = null;
+let listSeq = 0;
+let listShown = 0;
 export function loadNotes() {
   return (listing = listNotes());
 }
 
 async function listNotes() {
+  const seq = ++listSeq;
+  const searched = searchSeq;
+  // "#tag" alone: exactly the notes tagged that, which the list itself tells.
+  const tag = /^#([\p{L}\p{N}_/-]+)$/u.exec(state.q ?? '');
   try {
-    const { notes, folders, files = [] } = await api.notes();
+    // A search on screen runs again too: a note renamed, moved, restored or newly matching is in it like any other.
+    const [{ notes, folders, files = [] }, found] = await Promise.all([api.notes(), state.results && !tag ? api.searchNotes(state.q) : null]);
+    // A reply slower than a later one's is older than what's shown.
+    if (seq < listShown) return;
+    listShown = seq;
     state.notes = notes;
     state.files = files;
     state.folders = folders;
     state.loaded = true;
-    // Search results are copies from when the search ran: bring them up to date (a new colour, a pin, a note
-    // trashed or moved away), keeping each one's snippet. A tag search is simply run again.
-    const tag = /^#([\p{L}\p{N}_/-]+)$/u.exec(state.q ?? '');
-    if (state.results && tag) state.results = tagged(tag[1]);
-    else if (state.results) {
-      const byPath = new Map(notes.map((n) => [n.path, n]));
-      state.results = state.results.flatMap((r) => (byPath.has(r.path) ? [{ ...r, ...byPath.get(r.path), snippet: r.snippet }] : []));
-      state.fileResults = state.fileResults?.filter((r) => fileOf(r.path));
+    if (searched === searchSeq) {
+      if (state.results && tag) state.results = tagged(tag[1]);
+      else if (found) [state.results, state.fileResults] = [found.items, found.files ?? []];
     }
   } catch (err) {
     if (err instanceof Unauthorized) throw err;
