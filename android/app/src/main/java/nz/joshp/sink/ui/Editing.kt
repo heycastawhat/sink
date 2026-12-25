@@ -35,7 +35,8 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
     fun needsLiveFallback(state: LiveState): Boolean = liveMode && state.pending
 
     fun pendingEdit(): PendingEdit? {
-        if (!dirty || (path == null && current.isBlank())) return null
+        // Back at the saved text (undone) with an edit still queued: that has to go too, or the queued one brings it back.
+        if (!loaded || (current == saved && (queued?.text ?: current) == current) || (path == null && current.isBlank())) return null
         val live = retiredLive?.takeIf { it.first == path && it.second == hash }?.third
             ?: queued?.takeIf { it.path == path && it.baseHash == hash }?.live
         val edit = PendingEdit(key, path, folder, hash, current, conflictCopy = deletedLiveNote, live = live)

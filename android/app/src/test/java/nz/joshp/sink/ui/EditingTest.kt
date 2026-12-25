@@ -131,4 +131,16 @@ class EditingTest {
         assertNull(ack.beforeWrite(waiting.copy(baseHash = remote.hash), edit))
         assertNull(ack.beforeWrite(waiting.copy(path = "Other.md"), edit))
     }
+
+    @Test
+    fun undoingAQueuedEditSendsTheTextItWentBackTo() {
+        val editor = offlineEditor("Original text")
+        assertFalse(editor.dirty)
+        val undone = editor.pendingEdit()!!
+        assertEquals("Original text", undone.text)
+        assertEquals(edit.baseHash, undone.baseHash)
+
+        editor.queued = undone
+        assertNull(editor.pendingEdit())
+    }
 }
