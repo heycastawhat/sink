@@ -609,8 +609,20 @@ export class Vault {
     const foldersBefore = new Set(this.folders);
     const filesBefore = new Set([...this.files.values()].flat());
 
+    // A file or folder Sink isn't let read stays in the index as it was. One of those mustn't stop the scan (a share
+    // that's gone fails at the top folder instead), or look deleted.
+    const denied = (path: string) => (err: NodeJS.ErrnoException) => {
+      if (err.code !== "EACCES" && err.code !== "EPERM") return vanished(err);
+      console.warn(`[notes] can't read ${path}: ${err.message}`);
+      const at = (p: string) => p === path || p.startsWith(path + "/");
+      for (const p of known.keys()) if (at(p)) seen.add(p);
+      for (const f of foldersBefore) if (at(f)) folders.add(f);
+      for (const f of filesBefore) if (at(f)) files.set(fileKey(f), [...(files.get(fileKey(f)) ?? []), f]);
+      return null;
+    };
     const walk = async (rel: string) => {
-      const entries = await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? vanished : undefined);
+      const entries = await readdir(rel ? join(this.dir, rel) : this.dir, { withFileTypes: true }).catch(rel ? denied(rel) : undefined);
+      if (entries === null) return;
       if (!entries) return void folders.delete(rel);
       for (const e of entries) {
         if (e.name.startsWith(".") || SKIP_DIRS.has(e.name)) continue;
@@ -627,18 +639,18 @@ export class Vault {
           continue;
         }
         const abs = join(this.dir, path);
-        const st = await stat(abs).catch(vanished);
+        const st = await stat(abs).catch(denied(path));
         if (!st) continue;
         const prev = known.get(path);
         // Under the note's lock, or one trashed, moved or saved between the read and the indexing comes back as it was.
         const there =
           (prev && prev.size === st.size && prev.mtime === Math.floor(st.mtimeMs)) ||
           (await this.locked(path, async () => {
-            const st = await stat(abs).catch(vanished);
+            const st = await stat(abs).catch(denied(path));
             if (!st) return false;
             if (st.size > MAX_NOTE_BYTES) return true;
-            const content = await readFile(abs, "utf8").catch(vanished);
-            if (content === undefined) return false;
+            const content = await readFile(abs, "utf8").catch(denied(path));
+            if (typeof content !== "string") return false;
             const before = this.row(path)?.hash;
             const m = this.index(path, content, st.size, Math.floor(st.mtimeMs));
             prev ? result.updated++ : result.added++;

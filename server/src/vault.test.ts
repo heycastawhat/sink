@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -463,4 +463,40 @@ test("a new name can't have what breaks links, but names already there keep work
   await vault.move("C#", "Code");
   expect((await vault.read("Code/Old/Tips [1].md")).content).toBe("x");
   expect((await vault.create("", "Fix [bug] #3", "x")).path).toBe("Fix bug 3.md");
+});
+
+// Root may read everything.
+test.skipIf(process.getuid?.() === 0)("a file or folder Sink may not read is skipped, and what it knew of it stays", async () => {
+  await vault.create("", "Locked", "secret words");
+  await vault.create("Shut", "In", "shut words");
+  await vault.writeFile("Shut/deep/pic.png", new Uint8Array(1), null);
+  await vault.create("", "Open", "x");
+  await vault.scan();
+  writeFileSync(file("Locked.md"), "changed since");
+  writeFileSync(file("Added.md"), "new here");
+  chmodSync(file("Locked.md"), 0);
+  chmodSync(file("Shut"), 0);
+  const deleted: string[] = [];
+  vault.events.on("event", (e) => e.type === "note.deleted" && deleted.push(e.path));
+  try {
+    await vault.scan();
+    expect(found("here")).toEqual(["Added.md"]);
+    expect(vault.manifest().map((n) => n.path).sort()).toEqual(["Added.md", "Locked.md", "Open.md", "Shut/In.md"]);
+    expect(vault.list().folders).toEqual(["Shut", "Shut/deep"]);
+    expect(vault.resolveFile("pic.png")).toBe("Shut/deep/pic.png");
+    // Listed but not searchable: no names can be looked up in it.
+    chmodSync(file("Shut"), 0o400);
+    await vault.scan();
+    expect(vault.manifest()).toHaveLength(4);
+    expect(deleted).toEqual([]);
+  } finally {
+    chmodSync(file("Locked.md"), 0o600);
+    chmodSync(file("Shut"), 0o700);
+  }
+  await vault.scan();
+  expect((await vault.read("Locked.md")).content).toBe("changed since");
+  expect(found("changed")).toEqual(["Locked.md"]);
+  rmSync(file("Shut"), { recursive: true });
+  await vault.scan();
+  expect(deleted).toEqual(["Shut/In.md"]);
 });
