@@ -712,7 +712,12 @@ export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, 
 
 /** Signed in: `/api/live?path=…`. Full-scope tokens only (see app.ts). */
 export async function signedInSocket(c: Context, vault: Vault, subject: string, name: string, publicUrls: string[], active: () => boolean) {
-  if (c.req.header("upgrade")?.toLowerCase() !== "websocket") return c.json({ error: "live editing needs a WebSocket" }, 426);
+  if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
+    // A browser can't see why its socket was refused, so a note deleted meanwhile has to answer 404 here.
+    const err = await vault.read(c.req.query("path") ?? "").then(() => null, (err) => err);
+    if (err && !(err instanceof VaultError)) throw err;
+    return err ? c.json({ error: err.message }, err.status) : c.json({ error: "live editing needs a WebSocket" }, 426);
+  }
   // The browser sends the session cookie with a socket from any page, so it must come from Sink's own.
   const origin = c.req.header("origin");
   if (!c.req.header("authorization") && !(origin && publicUrls.includes(origin))) return c.json({ error: "cross-origin request refused" }, 403);

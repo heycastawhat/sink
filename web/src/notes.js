@@ -2418,6 +2418,13 @@ export function listenForChanges(again = false) {
       Object.assign(screen, { path: change.path, folder: folderOf(change.path) });
       history.replaceState(history.state, '', noteHash(change.path));
       applyLook();
+      // Back from a dropped connection, the live session can look at the old path, and call it deleted, before this.
+      if (screen.deletedGuid && screen.editor) {
+        screen.live = startLive({ expectedGuid: screen.deletedGuid });
+        // The draft here is this tab's own: it can go once it's sent.
+        if (rawUnsaved(screen.path) === screen.stashed) screen.restoredLiveDraft = screen.stashed;
+        screen.editor.view.dispatch({ effects: liveExtension.reconfigure(screen.live.extension) });
+      }
     }
     if (screen.path && (change.path === screen.path || change.from === screen.path)) refreshOpenNote();
     else if (screen.editor && change.path) screen.editor.refreshEmbed?.(change.from ?? change.path);

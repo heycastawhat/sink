@@ -402,6 +402,7 @@ describe("live editing", () => {
     expect((await fetch(`http://localhost:${s.server.port}/api/live?path=Mine.md`, { headers: { ...upgrade, cookie, origin: "https://evil.test" } })).status).toBe(403);
     // A plain GET (a client asking whether live editing is here, after its socket failed) sends no Origin.
     expect((await fetch(`http://localhost:${s.server.port}/api/live?path=Mine.md`, { headers: { cookie } })).status).toBe(426);
+    expect((await fetch(`http://localhost:${s.server.port}/api/live?path=Gone.md`, { headers: { cookie } })).status).toBe(404);
   });
 
   test("share links: the body only, edits keep the frontmatter, no new properties or images, and editing can be turned off", async () => {
