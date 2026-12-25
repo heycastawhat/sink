@@ -173,3 +173,16 @@ test("a line of spaces or backticks doesn't stall the server", () => {
   parseTodos("`".repeat(100_000) + "x`", "UTC");
   expect(performance.now() - start).toBeLessThan(2000);
 });
+
+test("quick add keeps a time given before 'tonight', reads 'by 5pm', and drops the comma before a time", () => {
+  const q = (s: string) => parseQuick(s, "2026-12-23");
+  expect(q("drinks 8pm tonight")).toMatchObject({ text: "drinks", due: "2026-12-23", time: "20:00" });
+  expect(q("drinks tonight")).toMatchObject({ text: "drinks", due: "2026-12-23", time: "19:00" });
+  expect(q("submit report by 5pm")).toMatchObject({ text: "submit report", due: "2026-12-23", time: "17:00" });
+  expect(q("call mum tomorrow, 6pm")).toMatchObject({ text: "call mum", due: "2026-12-24", time: "18:00" });
+});
+
+test("quick add leaves a repeat it can't write as typed", () => {
+  expect(parseQuick("bins every other friday", "2026-12-23")).toEqual({ text: "bins every other friday" });
+  expect(parseQuick("bins every 2nd tuesday", "2026-12-23")).toEqual({ text: "bins every 2nd tuesday" });
+});

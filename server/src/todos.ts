@@ -204,11 +204,13 @@ const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "
 const DAY_NAMES = String.raw`(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day|nesday|sday|rsday|urday)?`;
 // Whole month names only: "buy 3 novels" isn't the 3rd of November.
 const MONTH_NAMES = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b`;
-const TAIL_TIME = new RegExp(String.raw`\s+(?:at\s+)?(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})$`, "i");
+const TAIL_TIME = new RegExp(String.raw`\s+(?:at\s+|by\s+)?(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})$`, "i");
 const TAIL_DATE = new RegExp(
   String.raw`\s+(?:on\s+|by\s+|due\s+)?(today|tonight|tomorrow|tmrw|next week|in \d+ (?:days?|weeks?|months?)|(?:next\s+)?${DAY_NAMES}|\d{4}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)?\s+${MONTH_NAMES}|${MONTH_NAMES}\s+\d{1,2}(?:st|nd|rd|th)?)$`,
   "i",
 );
+/** "every other friday" is a repeat we can't write, not a todo called "bins every other" due on Friday. */
+const EVERY_NTH = /\bevery\s+(?:other|second|third|fourth|last|\d+(?:st|nd|rd|th))$/i;
 const TAIL_EVERY = /\s+(every\s+(?:(?!\bevery\b).)+)$/i;
 
 function clock(word: string): string | null {
@@ -263,12 +265,14 @@ export function parseQuick(input: string, today: string): { text: string; due?: 
   let due: string | undefined;
   let time: string | undefined;
   let every: string | undefined;
+  let tonight = false;
+  const cut = (at: number) => text.slice(0, at).replace(/\s*,$/, "");
   for (let changed = true; changed; ) {
     changed = false;
     const t = !time && TAIL_TIME.exec(text);
     if (t && clock(t[1]!)) {
       time = clock(t[1]!)!;
-      text = text.slice(0, t.index);
+      text = cut(t.index);
       changed = true;
       continue;
     }
@@ -280,20 +284,22 @@ export function parseQuick(input: string, today: string): { text: string; due?: 
     if (e && first) {
       every = e[1]!.toLowerCase();
       due = first;
-      text = text.slice(0, e.index);
+      text = cut(e.index);
       changed = true;
       continue;
     }
     const d = !due && !every && TAIL_DATE.exec(text);
-    if (d && day(d[1]!, today)) {
+    if (d && day(d[1]!, today) && !EVERY_NTH.test(text.slice(0, d.index))) {
       due = day(d[1]!, today)!;
-      if (/^tonight$/i.test(d[1]!) && !time) time = "19:00";
-      text = text.slice(0, d.index);
+      tonight = /^tonight$/i.test(d[1]!);
+      text = cut(d.index);
       changed = true;
     }
   }
   // Nothing left but the date ("tomorrow"): keep it all as the text.
   if (!text.trim()) return { text: input.trim() };
+  // Only now: the time can come before it ("drinks 8pm tonight").
+  if (tonight) time ??= "19:00";
   // A time alone ("call at 4pm") is today's.
   if (time && !due) due = today;
   return { text: text.trim(), due, time, every };
