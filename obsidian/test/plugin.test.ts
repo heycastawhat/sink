@@ -1,0 +1,219 @@
+import { afterEach, expect, mock, test } from "bun:test";
+import { bridge, server, type Server } from "./helpers";
+import type { Http } from "../src/api";
+
+// The plugin itself, on a stand-in for the parts of Obsidian it uses: a vault in memory, and requestUrl into a real server.
+class TAbstractFile {
+  constructor(public path: string) {}
+}
+class TFile extends TAbstractFile {
+  stat = { mtime: ++clock, size: 0 };
+  data = new Uint8Array();
+}
+class TFolder extends TAbstractFile {}
+class El {
+  [k: string]: unknown;
+  constructor(public app: unknown) {}
+  addClass() {}
+  setText() {}
+  setAttr() {}
+}
+class Plugin {
+  constructor(public app: App, private disk: { json: string | null }) {}
+  addStatusBarItem = () => new El(null);
+  addSettingTab() {}
+  addCommand() {}
+  registerDomEvent() {}
+  registerEvent() {}
+  registerInterval() {}
+  registerObsidianProtocolHandler(_: string, fn: (p: { code: string }) => void) {
+    this.app.signIn = fn;
+  }
+  loadData = async () => (this.disk.json ? JSON.parse(this.disk.json) : null);
+  saveData = async (d: unknown) => void (this.disk.json = JSON.stringify(d));
+}
+let clock = 0;
+let http: Http;
+const notices: string[] = [];
+mock.module("obsidian", () => ({
+  TAbstractFile,
+  TFile,
+  TFolder,
+  Plugin,
+  PluginSettingTab: class extends El { display() {} },
+  Modal: El,
+  Setting: El,
+  Notice: class { constructor(text: string) { notices.push(text); } },
+  Platform: { isMobile: false },
+  requestUrl: (req: Parameters<Http>[0]) => http(req),
+  debounce: (fn: () => void) => fn,
+}));
+
+class App {
+  files = new Map<string, TAbstractFile>();
+  on: Record<string, (f: TAbstractFile, old: string) => void> = {};
+  signIn!: (p: { code: string }) => void;
+  workspace = { onLayoutReady: (fn: () => void) => fn(), getActiveFile: () => null };
+  fileManager = { trashFile: async (f: TFile) => void this.files.delete(f.path) };
+  vault = {
+    configDir: ".obsidian",
+    adapter: { stat: async (path: string) => (this.files.get(path) as TFile | undefined)?.stat ?? null },
+    on: (type: string, fn: (f: TAbstractFile, old: string) => void) => (this.on[type] = fn),
+    getFiles: () => [...this.files.values()].filter((f) => f instanceof TFile),
+    getAbstractFileByPath: (path: string) => this.files.get(path) ?? null,
+    read: async (f: TFile) => new TextDecoder().decode(f.data),
+    createFolder: async (path: string) => void this.files.set(path, new TFolder(path)),
+    create: async (path: string, text: string) => this.put(path, text),
+  };
+
+  put(path: string, text: string) {
+    const f = new TFile(path);
+    f.data = new TextEncoder().encode(text);
+    f.stat.size = f.data.length;
+    this.files.set(path, f);
+  }
+
+  /** As Obsidian does it: everything inside moves, then the folder's own event is heard. */
+  renameFolder(from: string, to: string) {
+    const inside = [...this.files.values()].filter((f) => f.path === from || f.path.startsWith(from + "/"));
+    for (const f of inside) {
+      this.files.delete(f.path);
+      f.path = to + f.path.slice(from.length);
+      this.files.set(f.path, f);
+    }
+    for (const f of inside) this.on.rename?.(f, from + f.path.slice(to.length));
+  }
+}
+
+const running: { onunload(): void }[] = [];
+afterEach(() => {
+  for (const p of running.splice(0)) p.onunload();
+  notices.length = 0;
+});
+
+/** Starts the plugin on a vault, with what's in its data.json. */
+async function start(app: App, disk: { json: string | null }, storage = new Map<string, string>()) {
+  // Not a literal: the plugin is typed against the browser's globals, and the tests against Bun's.
+  const main = "../main";
+  const { default: SinkPlugin } = await import(main);
+  Object.assign(globalThis, {
+    window: { setInterval: () => 0 },
+    document: {},
+    localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },
+  });
+  const p = new SinkPlugin(app, disk);
+  running.push(p);
+  await p.onload();
+  await p.syncNow();
+  return p;
+}
+const settings = (s: Server, folder = "") => ({ json: JSON.stringify({ server: "http://127.0.0.1:9", token: s.token, folder }) as string | null });
+
+test("renaming or moving the synced folder doesn't delete its notes on the server", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("a.md", "a");
+  await s.edit("Work/b.md", "b");
+  const app = new App();
+  const p = await start(app, settings(s, "Sink"));
+  expect([...app.files.keys()].sort()).toEqual(["Sink", "Sink/Work", "Sink/Work/b.md", "Sink/a.md"]);
+  app.renameFolder("Sink", "Notes");
+  await p.syncNow();
+  expect(s.paths()).toEqual(["Work/b.md", "a.md"]);
+  app.put("Notes/new.md", "still syncing");
+  await p.syncNow();
+  expect(s.read("new.md")).toBe("still syncing");
+});
+
+test("a synced folder renamed during a sync isn't made again under its old name", async () => {
+  const s = server();
+  await s.edit("a.md", "a");
+  await s.edit("b.md", "b");
+  http = bridge(s);
+  const app = new App();
+  const p = await start(app, settings(s, "Sink"));
+  await s.edit("c.md", "c");
+  http = bridge(s, (req) => {
+    if (req.url.endsWith("c.md") && app.files.has("Sink")) app.renameFolder("Sink", "Notes");
+  });
+  await p.syncNow();
+  await p.syncNow();
+  expect(s.paths()).toEqual(["a.md", "b.md", "c.md"]);
+  expect([...app.files.keys()].sort()).toEqual(["Notes", "Notes/a.md", "Notes/b.md", "Notes/c.md"]);
+});
+
+test("a synced folder that's gone when Obsidian starts stops the sync instead of emptying the server", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("a.md", "a");
+  const disk = settings(s, "Sink");
+  const storage = new Map();
+  const app = new App();
+  (await start(app, disk, storage)).onunload();
+  // Renamed in a file manager, with Obsidian closed.
+  app.on = {};
+  app.renameFolder("Sink", "Notes");
+  const p = await start(app, disk, storage);
+  expect(s.paths()).toEqual(["a.md"]);
+  expect(p.statusText()).toBe("sync failed");
+  expect(notices.join()).toContain('"Sink"');
+  await p.setFolder("Notes");
+  await p.syncNow();
+  expect(p.statusText()).toBe("synced");
+  expect(s.paths()).toEqual(["a.md"]);
+});
+
+test("the plugin's data reaching another device before the notes do doesn't delete them", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("a.md", "a");
+  await s.edit("b.md", "b");
+  const disk = settings(s);
+  await start(new App(), disk);
+  // The phone gets .obsidian/ and one of the notes from the same sync tool; the other is still on its way.
+  const phone = new App();
+  phone.put("a.md", "a");
+  await start(phone, disk);
+  expect(s.paths()).toEqual(["a.md", "b.md"]);
+  expect([...phone.files.keys()].sort()).toEqual(["a.md", "b.md"]);
+});
+
+test("a note deleted while Obsidian was closed is still deleted on the server", async () => {
+  const s = server();
+  http = bridge(s);
+  await s.edit("a.md", "a");
+  await s.edit("b.md", "b");
+  const disk = settings(s);
+  const storage = new Map();
+  const app = new App();
+  (await start(app, disk, storage)).onunload();
+  app.files.delete("b.md");
+  await start(app, disk, storage);
+  expect(s.paths()).toEqual(["a.md"]);
+});
+
+test("a sync left over from the last account doesn't sign the new one out", async () => {
+  const s = server();
+  http = bridge(s);
+  const app = new App();
+  const p = await start(app, settings(s));
+  Object.assign(p, { tab: { display() {} } });
+  let answer!: () => void;
+  const slow = new Promise<void>((r) => (answer = r));
+  const next = s.auth.issueToken("next", "owner");
+  http = async (req) => {
+    if (req.url.endsWith("/exchange")) return { status: 200, text: JSON.stringify({ token: next }), arrayBuffer: new ArrayBuffer(0) };
+    if (req.url.endsWith("/scan") && !req.headers.authorization!.includes(next)) await slow;
+    return bridge(s)(req);
+  };
+  const old = p.syncNow();
+  await p.signOut();
+  p.data.login = { verifier: "v", server: p.data.server, at: Date.now() };
+  app.signIn({ code: "c" });
+  await Bun.sleep(5);
+  expect(p.data.token).toBe(next);
+  answer();
+  await old;
+  expect(p.data.token).toBe(next);
+  expect(notices.join()).not.toContain("you've been signed out");
+});

@@ -11,6 +11,7 @@ import { createEditor } from '../../web/src/editor.js';
 import { decodeLink, normalizeLineEndings } from '../../web/src/util.js';
 import { demoApi } from './demo.js';
 import { grab } from './grab.js';
+import { copyOf, drafts, fileName, folderOf, putNote, sendDrafts, titleOf } from './save.js';
 import './panel.css';
 
 const $ = (id) => document.getElementById(id);
@@ -101,9 +102,13 @@ async function signIn(origin) {
 
 async function signOut(expired = false) {
   if (!expired && (!(await flush()) || !(cfg.token || cfg.demo))) return;
-  // A revoked token can't save. Offer the draft for manual recovery without sending it to the next account.
-  if (expired && editor && editor.getText() !== note.saved) {
-    $('draft').value = editor.getText();
+  const kept = await drafts(draftOf());
+  // Another window may have signed in again since: what's stored is that account's now.
+  const ours = !expired || (await chrome.storage.local.get('cfg')).cfg?.token === cfg.token;
+  // A revoked token can't save. Offer the drafts for manual recovery without sending them to the next account.
+  const lost = !expired ? [] : [...(ours ? kept.map(([, d]) => d.text) : []), ...(editor && editor.getText() !== note.saved ? [editor.getText()] : [])];
+  if (lost.length) {
+    $('draft').value = lost.join('\n\n');
     $('recovery').hidden = false;
   }
   ++navigation;
@@ -124,13 +129,13 @@ async function signOut(expired = false) {
   if (!expired && cfg.token && !cfg.demo) fetch(`${cfg.server}/api/auth/logout`, { method: 'POST', headers: { authorization: `Bearer ${cfg.token}` } }).catch(() => {});
   cfg = { ...cfg, token: '', demo: false };
   show();
-  await chrome.storage.local.set({ cfg, last: null, draft: null });
+  if (!ours) return;
+  await chrome.storage.local.set({ cfg, last: null });
+  await chrome.storage.local.remove(kept.map(([key]) => key));
 }
 
 // ---------- notes ----------
 
-const fileName = (path) => path.split('/').pop().replace(/\.md$/i, '');
-const folderOf = (path) => path.split('/').slice(0, -1).join('/');
 const blank = (text) => !text.replace(/(^|\s)\/[\w-]*$/, '').replace(/^#+[ \t]*$/gm, '').trim();
 
 async function loadNotes() {
@@ -166,7 +171,7 @@ function mount(text, path) {
 const images = new Map();
 function image(url) {
   if (!images.has(url)) {
-    const loaded = fetch(url, { headers: { authorization: `Bearer ${cfg.token}` } })
+    const loaded = (cfg.demo ? Promise.reject(new Error('no images in the demo')) : fetch(url, { headers: { authorization: `Bearer ${cfg.token}` } }))
       .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((blob) => URL.createObjectURL(blob));
     // A failure (offline, not uploaded yet) is tried again the next time the image is drawn.
@@ -233,7 +238,17 @@ async function flush() {
   if (timer || saving) await save();
   if (!editor) return true;
   const text = editor.getText();
-  return text === note.saved || (!note.path && blank(text));
+  if (text === note.saved || (!note.path && blank(text))) return true;
+  // The server won't take this note's text (see doSave), and never will: leaving it makes a copy, or there'd be no way out.
+  if (!note.refused) return false;
+  try {
+    const copy = await api('/notes', { method: 'POST', body: copyOf(note, text) });
+    toast(`This note is private now. Your version is in "${fileName(copy.path)}".`);
+  } catch {
+    return false;
+  }
+  note.saved = text;
+  return true;
 }
 
 async function doSave() {
@@ -246,9 +261,7 @@ async function doSave() {
   setStatus('Saving…');
   try {
     if (!note.path) {
-      const heading = /^#\s+(.+)$/m.exec(text)?.[1];
-      const title = heading ?? text.trim().split('\n')[0].replace(/^[-*+]\s+(\[.\]\s+)?|^#+\s+/g, '').slice(0, 60);
-      const created = await api('/notes', { method: 'POST', body: { folder: cfg.folder, title: title.slice(0, 200), content: text, client_id: note.id } });
+      const created = await api('/notes', { method: 'POST', body: { folder: cfg.folder, title: titleOf(text), content: text, client_id: note.id } });
       if (source !== editor) return;
       // An earlier try had got through: `content` is what it saved, and the rest is still to save.
       note = { path: created.path, hash: created.hash, saved: normalizeLineEndings(created.content ?? text) };
@@ -257,18 +270,23 @@ async function doSave() {
       notes.push(created);
       await chrome.storage.local.set({ last: created.path });
     } else {
-      const saved = await api(`/notes/file?path=${encodeURIComponent(note.path)}`, { method: 'PUT', body: { content: text, base_hash: note.hash } });
+      const saved = await putNote(api, note, text);
       if (source !== editor) return;
-      note = { ...note, hash: saved.hash, saved: text };
+      note = { ...note, hash: saved.hash, saved: text, sent: undefined, refused: false };
     }
     if (source !== editor) return;
     setStatus(editor.getText() === note.saved ? 'Saved' : 'Editing…');
   } catch (err) {
     if (source !== editor) return;
+    // Marked private (perhaps just now, here), which this token may not touch.
+    if (err.status === 404 && note.path) {
+      note.refused = true;
+      return setStatus("Private: can't save from here", 'error');
+    }
     // Keep editing the copy so typing during the request is saved there too.
     if (err.status === 409 && note.path) {
       // If the copy can't be made, fall through and retry: the retry meets the same conflict and tries again.
-      const copy = await api('/notes', { method: 'POST', body: { folder: folderOf(note.path), title: `${fileName(note.path).slice(0, 189)} (conflict)`, content: text } }).catch(() => null);
+      const copy = await api('/notes', { method: 'POST', body: copyOf(note, text) }).catch(() => null);
       if (source !== editor) return;
       if (copy) {
         note = { path: copy.path, hash: copy.hash, saved: text };
@@ -301,7 +319,7 @@ function insert(text) {
   view.focus();
 }
 
-const mdLink = (page) => `[${(page.title || page.url).replace(/([[\]\\])/g, '\\$1')}](${page.url.replace(/[()\s]/g, encodeURIComponent)})`;
+const mdLink = (page) => `[${(page.title || page.url).replace(/([[\]\\])/g, '\\$1')}](${page.url.replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
 
 // ---------- the page ----------
 
@@ -320,6 +338,8 @@ async function currentPage() {
 }
 
 async function clipPage(page) {
+  // The server's limit. The background worker leaves the HTML out when it won't even fit in the browser's storage.
+  if (!page.html || page.html.length > 5 * 1024 * 1024) return toast('That page is too big to clip. Try selecting the part you want.');
   toast('Clipping…');
   try {
     const created = await api('/clip', { method: 'POST', body: { url: page.url, html: page.html, folder: cfg.folder } });
@@ -410,6 +430,7 @@ function toast(text) {
   bar.open = true;
 }
 
+const draftKey = `draft-${crypto.randomUUID()}`;
 const draftOf = () => (cfg.demo ? 'demo' : cfg.server);
 
 async function show() {
@@ -426,16 +447,18 @@ async function show() {
   $('signed-in').textContent = cfg.demo ? 'the demo. Its notes stay in this browser.' : cfg.server;
   $('sign-out-label').textContent = cfg.demo ? 'Leave the demo' : 'Sign out';
   $('folder').value = cfg.folder;
+  await sendDrafts();
   try {
     await loadNotes();
   } catch (err) {
     if (err.status === 401) return;
     toast(`Can't reach ${cfg.server}: ${err.message}`);
   }
-  const { last, draft } = await chrome.storage.local.get(['last', 'draft']);
-  if (draft?.server === draftOf()) {
-    await chrome.storage.local.remove('draft');
-    ({ path: note.path, hash: note.hash, saved: note.saved, id: note.id } = draft);
+  const { last } = await chrome.storage.local.get('last');
+  const [[key, draft] = []] = await drafts(draftOf());
+  if (draft) {
+    await chrome.storage.local.remove(key);
+    ({ path: note.path, hash: note.hash, saved: note.saved, id: note.id, sent: note.sent } = draft);
     mount(draft.text, draft.path);
     await save();
   } else if (last && notes.some((n) => n.path === last)) await openNote(last);
@@ -449,9 +472,11 @@ $('setup').addEventListener('submit', (e) => {
   $('setup-error').hidden = true;
   let origin;
   try {
-    origin = new URL($('server').value.trim()).origin;
+    // `notes.example.com:8443` parses too, as a scheme of its own.
+    ({ origin } = new URL($('server').value.trim()));
+    if (!/^https?:/.test(origin)) throw new Error();
   } catch {
-    $('setup-error').textContent = "That isn't a web address.";
+    $('setup-error').textContent = "That isn't a web address. Start it with https://";
     $('setup-error').hidden = false;
     return;
   }
@@ -533,19 +558,27 @@ $('add-link').addEventListener('click', async () => {
   if (page) insert(mdLink(page));
 });
 
+// The todo being added; tried again, it keeps its id, so one that got through without an answer isn't added again.
+let unsent = null;
 $('todo-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = $('todo').value.trim();
-  if (!text) return;
+  // Held until there's an answer: a second Enter would add it twice, and clearing the field would take the next todo too.
+  if (!text || $('todo').readOnly) return;
+  $('todo').readOnly = true;
+  if (text !== unsent?.text) unsent = { text, id: crypto.randomUUID() };
   try {
     // The todo may go into the open note: save it first, and show it with the todo after.
     await flush();
-    const added = await api('/todos', { method: 'POST', body: { text, natural: true } });
+    const added = await api('/todos', { method: 'POST', body: { text, natural: true, client_id: unsent.id } });
+    unsent = null;
     $('todo').value = '';
     toast(`Todo added${added.due ? ` for ${added.due}${added.time ? ` ${added.time}` : ''}` : ''}.`);
     if (note.path && added.path === note.path) await openNote(note.path);
   } catch (err) {
     toast(err.message);
+  } finally {
+    $('todo').readOnly = false;
   }
 });
 
@@ -553,11 +586,8 @@ chrome.storage.session.onChanged.addListener((changes) => changes.job?.newValue 
 // Closing the panel mid-edit: save what's there.
 addEventListener('pagehide', () => {
   const text = editor?.getText();
-  // A save can't finish in time if the last one failed, or in the demo (its storage has to be read first): keep the
-  // text for the next time the panel opens.
-  if (editor && text !== note.saved && (note.path || !blank(text)) && (cfg.demo || $('status').dataset.kind === 'error'))
-    chrome.storage.local.set({ draft: { ...note, text, server: draftOf() } });
-  flush();
+  // A save may not finish in time: the background worker sends this, or the panel does when it next opens.
+  if (editor && text !== note.saved && (note.path || !blank(text))) chrome.storage.local.set({ [draftKey]: { ...note, text, server: draftOf() } });
 });
 
 const stored = (await chrome.storage.local.get('cfg')).cfg;

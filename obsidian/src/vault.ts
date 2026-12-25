@@ -8,7 +8,7 @@ const same = (a: ArrayBuffer, b: ArrayBuffer) => a.byteLength === b.byteLength &
 export class ObsidianLocal implements Local {
   constructor(
     private app: App,
-    private folder: string,
+    public folder: string,
   ) {}
 
   private toLocal(path: string) {
