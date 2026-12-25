@@ -344,7 +344,7 @@ class MainActivity : ComponentActivity() {
         if (!BuildConfig.DEBUG) return
         val server = intent.getStringExtra("debug_server") ?: return
         val token = intent.getStringExtra("debug_token") ?: return
-        lifecycleScope.launch { (application as SinkApp).settings.saveSession(server, token) }
+        lifecycleScope.launch { runCatching { (application as SinkApp).settings.saveSession(server, token) } }
     }
 
     private fun handleSignIn(intent: Intent) {

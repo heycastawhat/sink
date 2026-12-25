@@ -187,6 +187,7 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
                 val list = api.notes()
                 store.saveList(list)
                 runCatching { store.savePlugins(api.pluginsJson()) }
+                if (store.account() == null) runCatching { api.account()?.let(store::setAccount) }
                 _state.update { it.copy(notes = list.notes, files = list.files, folders = list.folders, loaded = true, offline = false, error = null) }
                 if (_state.value.query.isNotBlank()) search()
             } catch (e: ApiException) {

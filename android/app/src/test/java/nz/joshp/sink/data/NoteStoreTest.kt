@@ -38,4 +38,41 @@ class NoteStoreTest {
 
         assertEquals(original, NoteStore(files.root).note(original.path))
     }
+
+    private fun edit(key: String) = PendingEdit(key, "Note.md", baseHash = "h", text = key)
+
+    @Test fun `another account never sees or sends the last one's edits, which wait for it`() {
+        val ann = NoteStore(files.root).switchTo("ann")
+        ann.putPending(edit("from ann"))
+        ann.saveNote(Note("Ann.md", hash = "h", content = "Private"))
+
+        val ben = ann.switchTo("ben")
+        assertEquals(emptyList<PendingEdit>(), ben.allPending())
+        assertEquals(null, ben.note("Ann.md"))
+        ben.putPending(edit("from ben"))
+
+        val again = ben.switchTo("ann")
+        assertEquals(listOf("from ann"), again.allPending().map { it.key })
+        assertEquals("Private", again.note("Ann.md")?.content)
+        assertEquals(listOf("from ben"), again.switchTo("ben").allPending().map { it.key })
+    }
+
+    @Test fun `signing back in to the same account keeps its edits`() {
+        val store = NoteStore(files.root).switchTo("ann")
+        store.putPending(edit("mine"))
+        assertEquals(listOf("mine"), store.switchTo("ann").allPending().map { it.key })
+    }
+
+    @Test fun `notes from before accounts were recorded are kept`() {
+        NoteStore(files.root).putPending(edit("old"))
+        val store = NoteStore(files.root).switchTo("ann")
+        assertEquals(listOf("old"), store.allPending().map { it.key })
+        assertEquals("ann", store.account())
+    }
+
+    @Test fun `a switch cut short halfway is finished by the next sign-in`() {
+        NoteStore(files.root).switchTo("ann").run { putPending(edit("from ann")); switchTo("ben") }
+        File(files.root, "notes").deleteRecursively()
+        assertEquals(listOf("from ann"), NoteStore(files.root).switchTo("ann").allPending().map { it.key })
+    }
 }

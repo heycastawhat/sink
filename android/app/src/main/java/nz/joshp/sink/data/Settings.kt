@@ -54,12 +54,16 @@ class Settings(private val context: Context) {
     suspend fun session(): Session? = session.first()
 
     suspend fun saveSession(serverUrl: String, token: String) {
+        // Before the token is there to use, so nothing sends one account's queued edits as another.
+        Api(Session(serverUrl, token)).account()?.let { NoteSaver.switchAccount(context, it) }
         tokenStore.put(token)
         context.dataStore.edit {
             it[Keys.server] = serverUrl
             it.remove(Keys.token)
             it[Keys.sessionRevision] = (it[Keys.sessionRevision] ?: 0L) + 1
         }
+        // Edits left from before signing out.
+        NoteSync.enqueue(context)
     }
 
     /** Survives the app being killed while the browser is open for sign-in. */

@@ -507,7 +507,7 @@ data class PendingEdit(
 private const val DEFAULT_PLUGINS =
     """[{"id":"diagrams","bundled_client":true},{"id":"math","bundled_client":true},{"id":"daily","bundled_client":true}]"""
 
-class NoteStore internal constructor(filesDir: File) {
+class NoteStore internal constructor(private val filesDir: File) {
     constructor(context: Context) : this(context.filesDir)
 
     private val dir = File(filesDir, "notes").apply { mkdirs() }
@@ -535,6 +535,33 @@ class NoteStore internal constructor(filesDir: File) {
     private fun readPendingMeta(file: File): PendingMeta? =
         runCatching { json.decodeFromString<PendingMeta>(file.readText()) }.getOrNull()
     private val listFile = File(dir, "list.json")
+
+    private val accountFile = File(dir, "account")
+
+    /** Whose notes these are; null if saved by a version that didn't say. */
+    internal fun account(): String? = runCatching { accountFile.readText() }.getOrNull()
+    internal fun setAccount(account: String) = atomic(accountFile, account)
+
+    /**
+     * The store for [account]. Another account's notes and unsent edits are set aside until it signs in again. Notes
+     * from before the store said whose they were go to whoever signs in, unless they have some set aside already.
+     */
+    internal fun switchTo(account: String): NoteStore {
+        val current = account()
+        if (current == account) return this
+        val mine = setAside(account)
+        if (current != null || mine.exists()) {
+            move(dir, setAside(current ?: "unknown"))
+            if (mine.exists()) move(mine, dir)
+        }
+        return NoteStore(filesDir).also { it.setAccount(account) }
+    }
+
+    private fun setAside(account: String) = File(filesDir, "notes-" + id(account))
+
+    private fun move(from: File, to: File) {
+        if (!from.renameTo(to)) throw IOException("Couldn't set aside the other account's notes")
+    }
 
     private fun id(s: String) = MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 
@@ -656,6 +683,18 @@ object NoteSaver {
     internal val completed = _completed.asSharedFlow()
     private val _metaCompleted = MutableSharedFlow<Note>()
     internal val metaCompleted = _metaCompleted.asSharedFlow()
+
+    /** Makes the phone's copy [account]'s, once any save under way is done. */
+    internal suspend fun switchAccount(context: Context, account: String) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val store = NoteStore(context)
+            if (store.account() == account) return@withLock
+            store.switchTo(account)
+            outcomes.clear()
+            // Kept by name only, and two accounts can each have a Photo.jpg.
+            for (cache in listOf("attachments", "pdf")) File(context.cacheDir, cache).deleteRecursively()
+        }
+    }
 
     internal suspend fun lastOutcome(path: String): QueuedSave? = lock.withLock { outcomes[path] }
 

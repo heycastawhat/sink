@@ -20,6 +20,9 @@ private data class LoginResponse(val token: String? = null, val error: String? =
 @Serializable
 private data class ErrorResponse(val error: String? = null)
 
+@Serializable
+private data class MeResponse(val subject: String? = null)
+
 /** A non-2xx reply; [body] is the raw response (a 409 on a note save carries the current note). */
 class ApiException(val code: Int, message: String, val body: String? = null) : IOException(message)
 
@@ -67,6 +70,9 @@ class Api(private val session: Session) {
     internal fun jsonBody(obj: JsonObject) = obj.toString().toRequestBody("application/json".toMediaType())
 
     suspend fun logout() = call(request("/api/auth/logout").post(ByteArray(0).toRequestBody()).build()) { }
+
+    /** Whose token this is; null from a server too old to say. */
+    suspend fun account(): String? = call(request("/api/auth/me").build()) { json.decodeFromString<MeResponse>(it).subject }
 
     companion object {
         /** Swaps the one-time code from a QR code shown on a signed-in browser for a device token. */
