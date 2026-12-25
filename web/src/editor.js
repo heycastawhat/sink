@@ -518,9 +518,12 @@ class NoteEmbedWidget extends WidgetType {
 function noteEmbedsDeco(state, opts) {
   const ranges = [];
   const sel = state.readOnly ? [] : state.selection.ranges;
-  for (let n = 1; n <= state.doc.lines; n++) {
-    const line = state.doc.line(n);
-    if (!line.text.includes('![[')) continue;
+  let next = 0;
+  for (const text of state.doc.iterLines()) {
+    const at = next;
+    next += text.length + 1;
+    if (!text.includes('![[')) continue;
+    const line = state.doc.lineAt(at);
     const m = /^\s*!\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]\s*$/.exec(line.text);
     const target = m?.[1].trim();
     if (!target || IMAGE_EXT.test(target) || line.from < frontmatterEnd(state) || inCode(state, line.from + line.text.indexOf('!'))) continue;
