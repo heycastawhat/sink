@@ -1113,10 +1113,13 @@ async function moveCard(path) {
 async function trashCard(path) {
   if (screen.path === path) return $('note-delete').click();
   try {
+    // Unsent edits go to the trash with it, so putting it back has them.
+    await sendDraft(draftOwner, path).catch(() => {});
+    const left = rawUnsaved(path);
     const { trashed_to } = await api.trashNote(path);
     recentRevisions.delete(path);
     clearUnsaved(path);
-    toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to) });
+    toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to, left) });
     loadNotes();
   } catch (err) {
     toast(err.message);
@@ -3120,11 +3123,13 @@ function wireScreen() {
     // No "are you sure?": the snackbar's Undo (and the Trash page) put it back.
     await flush();
     const { path, editor } = screen;
+    if (dirty()) stashUnsaved();
+    const left = rawUnsaved(path);
     try {
       const { trashed_to } = await api.trashNote(path);
       recentRevisions.delete(path);
       clearUnsaved(path);
-      toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to) });
+      toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to, left) });
       // Unless you've gone somewhere else while it was on its way.
       if (screen.editor === editor) {
         screen.saved = editor.getText();
@@ -3155,9 +3160,16 @@ function wireScreen() {
 
 const trashState = { items: [], days: 0, loaded: false };
 
-async function restore(trashPath) {
+/** `draft`: edits to it that never reached the server, to send now. */
+async function restore(trashPath, draft) {
   try {
     const restored = await api.restoreNote(trashPath);
+    if (draft && rawUnsaved(restored.path) == null) {
+      try {
+        localStorage.setItem(draftKey(restored.path), draft);
+      } catch {}
+      replayOutbox();
+    }
     toast(`Restored “${restored.title ?? restored.path.split('/').pop()}”`);
     await loadNotes();
     if (!$('trash').hidden) loadTrash();

@@ -299,3 +299,28 @@ for (const rest of [false, true]) s.it(`an open note edited while offline follow
   await eventually(() => expect(texts(folder)).toEqual(["start more!"]), 15_000);
   expect(await page.evaluate(() => location.hash)).toBe(`#/n/${encodeURIComponent(folder)}/To.md`);
 }, 45_000);
+
+for (const locks of [true, false]) {
+  s.it(`Undo after trashing a closed note brings back its unsent edits (${locks ? "with" : "without"} Web Locks)`, async () => {
+    const folder = `Trashed ${locks}`;
+    const path = `${folder}/Note.md`;
+    await s.sink.note(path, "start");
+    const mine = await profile();
+    if (!locks) await mine.context.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+    // The card menu is the wide layouts'.
+    await s.sink.api("/prefs", { method: "PATCH", json: { layout: "keep" } });
+    const page = await mine.open(`#/notes/${encodeURIComponent(folder)}`);
+    const card = page.locator(`.note-card[data-path="${path}"]`);
+    await card.waitFor();
+    await Bun.sleep(500);
+    await put(page, path, { base: await hashOf(path), text: "start edited", at: 6 });
+    await card.click({ button: "right" });
+    await page.locator('[data-card-act="trash"]').last().click();
+    await eventually(() => expect(texts(folder)).toEqual([]));
+    await page.getByText("Undo").click();
+    await card.waitFor();
+    if (!locks) await card.click();
+    await eventually(() => expect(texts(folder)).toEqual(["start edited"]));
+    await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
+  });
+}
