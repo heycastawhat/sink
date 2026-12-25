@@ -968,10 +968,21 @@ m3e-theme {
 .c-gray { --note: var(--note-gray); }
 
 .notes {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 14px;
   padding-top: 4px;
+}
+
+/* Over the end of the grid: once any of it is in view, notes.js draws more cards. */
+.notes-more {
+  position: absolute;
+  bottom: 0;
+  width: 1px;
+  height: 2000px;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 /* Keep's "Take a note…" */

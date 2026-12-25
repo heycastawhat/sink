@@ -173,13 +173,17 @@ const isPdf = (path) => /\.pdf$/i.test(path ?? '');
 const fileOf = (path) => state.files.find((f) => f.path === path);
 export const noteHash = (path, line) => `#/n/${path.split('/').map(encodeURIComponent).join('/')}${line != null ? `?line=${line}` : ''}`;
 
+// Kept, as making one takes far longer than using it, and every card has a time.
+const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const dayMonth = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
+const dayMonthYear = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 function relative(ts) {
   const d = new Date(ts);
   const mins = Math.round((Date.now() - ts) / 60_000);
   if (mins < 1) return 'just now';
   if (mins < 60) return `${mins} min ago`;
-  if (d.toDateString() === new Date().toDateString()) return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+  if (d.toDateString() === new Date().toDateString()) return clock.format(d);
+  return (d.getFullYear() === new Date().getFullYear() ? dayMonth : dayMonthYear).format(d);
 }
 
 // ---------- grid ----------
@@ -369,18 +373,23 @@ function snippetHtml(n) {
  * ("labore e…", "labore …"). Plain text only: formatted lines keep the browser's.
  */
 let fontsWait = null;
-function trimClamped(root) {
-  // Measured with a fallback font, the cut would land differently from load to load: redo it once the fonts are in.
+function trimClamped(...roots) {
+  // Measured with a fallback font, the cut would land differently from load to load: wait until the fonts are in.
   if (document.fonts.status !== 'loaded') {
     fontsWait ??= document.fonts.ready.then(() => {
+      const { roots } = fontsWait;
       fontsWait = null;
-      renderGrid();
+      if ($('notes').clientWidth) trimClamped(...roots);
+      else for (const root of roots) root.drawn = '';
     });
+    (fontsWait.roots ??= []).push(...roots);
+    return;
   }
   // Every line takes each step together: measuring one after changing another would lay the whole grid out again.
   const over = (el) => el.scrollHeight > el.clientHeight + 1;
   const cut = (c, n) => (c.el.textContent = c.words.slice(0, n).join(' ').replace(/[\s,.;:–—-]+$/, '') + '…');
-  const cuts = [...root.querySelectorAll('.cl')]
+  const cuts = roots
+    .flatMap((root) => [...root.querySelectorAll('.cl')])
     .filter((el) => !el.children.length && over(el))
     .map((el) => ({ el, words: el.textContent.split(' '), lo: 1 }));
   for (const c of cuts) c.hi = c.words.length - 1;
@@ -400,7 +409,7 @@ function cardHtml(n) {
   const firstLine = (n.excerpt ?? '').trimStart().split('\n')[0];
   const showTitle = board || n.snippet || n.title !== fileName(n.path) || !firstLine.startsWith(n.title);
   return `
-<article class="note-card${n.color ? ` c-${n.color}` : ''}${n.path === screen.path ? ' open' : ''}" data-path="${esc(n.path)}" tabindex="0" draggable="true">
+<article class="note-card${n.color ? ` c-${n.color}` : ''}" data-path="${esc(n.path)}" tabindex="0" draggable="true">
   ${n.image && !n.snippet ? `<img class="note-image" src="${esc(api.attachmentUrl(n.image))}" alt="" loading="lazy" draggable="false">` : ''}
   ${n.pinned ? `<span class="pin" title="Pinned">${ic('push_pin', '', ' filled')}</span>` : ''}
   ${showTitle ? `<h3 class="note-title">${board ? ic('draw') : ''}${esc(n.title)}</h3>` : ''}
@@ -432,24 +441,16 @@ function pdfCardHtml(f) {
 
 const openPdf = (path) => viewPdf({ title: fileOf(path)?.title ?? path.split('/').pop(), url: api.fileUrl(path), name: path.split('/').pop() });
 
-// An image that's gone (or not an image after all) leaves the card as it would be without one.
-document.addEventListener('error', (e) => e.target.matches?.('.note-image') && e.target.remove(), true);
-
-// Cards that weren't on screen before pop in, one after another; the ones already there stay put, so a live change
-// or a keystroke in search doesn't make the whole grid flash.
-let shownCards = new Set();
-let shownList = null;
-function popInNewCards() {
-  const now = new Set();
-  let i = 0;
-  for (const card of document.querySelectorAll('#notes-pinned .note-card, #notes-grid .note-card')) {
-    now.add(card.dataset.path);
-    if (shownCards.has(card.dataset.path)) continue;
-    card.style.setProperty('--i', Math.min(i++, 14));
-    card.classList.add('enter');
-  }
-  shownCards = now;
-}
+// An image that's gone (or not an image after all) leaves the card as it would be without one, until the next draw.
+document.addEventListener(
+  'error',
+  (e) => {
+    if (!e.target.matches?.('.note-image')) return;
+    e.target.closest('.note-card').drawn = '';
+    e.target.remove();
+  },
+  true,
+);
 
 // Each card spans as many 2px grid rows as it is tall (margin included); re-measured when an image loads or the
 // column width changes.
@@ -457,18 +458,107 @@ function popInNewCards() {
 const cardSizes = new ResizeObserver((entries) => {
   const margin = parseFloat(getComputedStyle(entries[0].target).marginBottom);
   for (const { target, borderBoxSize } of entries) {
+    // Hidden with the page: its span keeps the place for when it's back.
+    if (!borderBoxSize[0].blockSize) continue;
     target.style.gridRowEnd = `span ${Math.ceil((borderBoxSize[0].blockSize + margin) / 2)}`;
   }
   $('notes').style.minHeight = '';
 });
-function masonry() {
-  cardSizes.disconnect();
-  for (const card of document.querySelectorAll('#notes-pinned .note-card, #notes-grid .note-card')) cardSizes.observe(card);
+
+// Thousands of cards take seconds to draw, so only the FIRST are; MORE follow as the end of them comes near (and up to
+// FILL without waiting for that, so an ordinary grid is soon whole).
+const FIRST = 60;
+const MORE = 30;
+const FILL = 300;
+let drawn = FIRST;
+// What the grid shows, drawn or not: [[grid, notes], …].
+let cardLists = [];
+let shownCards = new Set();
+let shownList = null;
+let gridWidth = 0;
+// A card to focus once it's drawn.
+let focusNext = null;
+
+/** Brings the cards on the page in line with `cardLists`, leaving those that would look the same alone. */
+function drawCards({ more = false } = {}) {
+  const visible = $('notes').clientWidth;
+  gridWidth = visible || gridWidth;
+  const fresh = [];
+  let left = drawn;
+  for (const [grid, notes] of cardLists) {
+    const old = new Map([...grid.children].map((card) => [card.dataset.path, card]));
+    const cards = notes.slice(0, left).map((n) => {
+      const card = old.get(n.path);
+      if (more && card) return card;
+      // Its text is cut to fit the width.
+      const html = `${isPdf(n.path) ? pdfCardHtml(n) : cardHtml(n)}<!--${gridWidth}-->`;
+      if (card?.drawn === html) {
+        card.classList.remove('enter');
+        return card;
+      }
+      const box = document.createElement('div');
+      box.innerHTML = html;
+      const made = box.firstElementChild;
+      // Out of sight nothing can be measured: drawn again once it's shown.
+      made.drawn = visible ? html : '';
+      fresh.push(made);
+      return made;
+    });
+    left -= cards.length;
+    const keep = new Set(cards);
+    for (const card of old.values()) {
+      if (keep.has(card)) continue;
+      cardSizes.unobserve(card);
+      card.remove();
+    }
+    let at = grid.firstElementChild;
+    for (const card of cards) {
+      if (card === at) at = at.nextElementSibling;
+      else grid.insertBefore(card, at);
+      card.classList.toggle('open', card.dataset.path === screen.path);
+    }
+  }
+  trimClamped(...fresh);
+  // Cards that weren't in the grid before pop in, one after another; the ones already there stay put, so a live change
+  // or a keystroke in search doesn't make the whole grid flash.
+  let i = 0;
+  for (const card of fresh) {
+    if (!shownCards.has(card.dataset.path)) {
+      card.style.setProperty('--i', Math.min(i++, 14));
+      card.classList.add('enter');
+    }
+    cardSizes.observe(card);
+  }
+  if (!fresh.length) $('notes').style.minHeight = '';
+  // Observed anew, it reports where it is now.
+  moreCards.disconnect();
+  if (cardLists.some(([grid, notes]) => grid.childElementCount < notes.length)) moreCards.observe($('notes-more'));
 }
+
+// The text was cut to fit the old width.
+let resized;
+const gridSize = new ResizeObserver(() => {
+  clearTimeout(resized);
+  resized = setTimeout(() => ![0, gridWidth].includes($('notes').clientWidth) && renderGrid(), 200);
+});
+
+const moreCards = new IntersectionObserver((entries) => {
+  // One callback can carry several changes, oldest first.
+  const { isIntersecting } = entries.at(-1);
+  if (!$('notes').clientWidth) return;
+  const active = document.activeElement;
+  if (noteIsOpen() || (active && active !== document.body && !active.closest('#note-screen'))) focusNext = null;
+  if (!isIntersecting && !focusNext && drawn >= FILL) return;
+  drawn += MORE;
+  drawCards({ more: true });
+  if (focusNext) focusCard(focusNext);
+});
 
 function focusCard(path) {
   const cards = document.querySelectorAll('#notes-pinned .note-card, #notes-grid .note-card');
-  [...cards].find((c) => c.dataset.path === path)?.focus({ preventScroll: true });
+  const card = [...cards].find((c) => c.dataset.path === path);
+  focusNext = !card && shownCards.has(path) ? path : null;
+  card?.focus({ preventScroll: true });
 }
 
 function renderGrid() {
@@ -509,14 +599,15 @@ function renderGrid() {
   // New cards have no height until they're measured. The same list keeps its place meanwhile; another starts at the top.
   const showing = JSON.stringify([state.folder, state.q]);
   root.style.minHeight = showing === shownList && list.length + docs.length ? `${root.offsetHeight}px` : '';
+  if (showing !== shownList) drawn = FIRST;
   shownList = showing;
-  $('notes-pinned').innerHTML = pinned.map(cardHtml).join('');
-  $('notes-grid').innerHTML = others.map((n) => (isPdf(n.path) ? pdfCardHtml(n) : cardHtml(n))).join('');
-  trimClamped($('notes-pinned'));
-  trimClamped($('notes-grid'));
-  popInNewCards();
-  masonry();
-  if (focused) focusCard(focused);
+  cardLists = [
+    [$('notes-pinned'), pinned],
+    [$('notes-grid'), others],
+  ];
+  drawCards();
+  shownCards = new Set([...pinned, ...others].map((n) => n.path));
+  if (focused && !document.activeElement?.closest('.note-card')) focusCard(focused);
 
   const empty = state.loaded && !list.length && !docs.length;
   $('notes-empty').hidden = !empty;
@@ -677,7 +768,7 @@ function renderRecentStrip() {
     .slice(0, 8);
   const shut = recentPrefs.shut;
   const board = (n) => /\.excalidraw\.md$/i.test(n.path);
-  root.innerHTML = `<button type="button" class="recent-toggle" data-recent-toggle aria-expanded="${!shut}">${ic('expand_more')}<h2>Recent</h2></button>
+  const html = `<button type="button" class="recent-toggle" data-recent-toggle aria-expanded="${!shut}">${ic('expand_more')}<h2>Recent</h2></button>
 ${
   shut
     ? ''
@@ -689,7 +780,9 @@ ${
   <span class="recent-foot">You ${how} · ${esc(relative(at))}</span></a>`,
         )
         .join('')}</div>`
-}`;
+}<!--${$('notes').clientWidth}-->`;
+  if (root.drawn === html) return;
+  root.innerHTML = root.drawn = html;
   trimClamped(root);
   root.classList.toggle('shut', shut);
 }
@@ -990,6 +1083,7 @@ function wireGrid() {
       if (e.key === 'Enter') open(e);
     });
   }
+  gridSize.observe($('notes'));
   wireFolders();
   wireCardActions();
 

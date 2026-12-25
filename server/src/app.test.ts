@@ -3496,3 +3496,62 @@ test("the calendar feed says when its zone's clocks change", () => {
   }
   expect(feed("UTC")).not.toContain("VTIMEZONE");
 });
+});
+
+describe("compression", () => {
+  const fetchApp = (app: ReturnType<typeof createApp>, path: string, headers: Record<string, string> = {}) =>
+    app.request(path, { headers: { authorization: `Bearer ${setup.auth.issueToken("t", "abc123")}`, "accept-encoding": "gzip, deflate, br", ...headers } });
+
+  test("long lists and notes are compressed for a client that accepts it, and read the same", async () => {
+    const text = `# Long\n\n${"some words ".repeat(400)}\n`;
+    await setup.vault.write("Long.md", text, null);
+    for (let i = 0; i < 10; i++) await setup.vault.write(`Listed ${i}.md`, "# Listed\n\nsome words\n", null);
+    for (const path of ["/api/notes", "/api/notes/file?path=Long.md"]) {
+      const res = await fetchApp(setup.app, path);
+      expect(res.headers.get("content-encoding")).toBe("gzip");
+      expect(res.headers.get("vary")).toContain("Accept-Encoding");
+      expect(res.headers.get("content-length")).toBeNull();
+      const plain = await fetchApp(setup.app, path, { "accept-encoding": "identity" });
+      expect(plain.headers.get("content-encoding")).toBeNull();
+      expect(plain.headers.get("vary")).toContain("Accept-Encoding");
+      expect(Bun.gunzipSync(await res.arrayBuffer())).toEqual(new Uint8Array(await plain.arrayBuffer()));
+    }
+  });
+
+  test("short replies, errors, tokens, shares and the change stream aren't", async () => {
+    await setup.vault.write("Short.md", "# Short\n", null);
+    await setup.vault.write("Shared.md", `# Shared\n\n${"some words ".repeat(400)}\n`, null);
+    for (let i = 0; i < 20; i++) setup.auth.issueToken(`device ${i} ${"x".repeat(60)}`, "abc123");
+    const paths = ["/api/notes/file?path=Short.md", "/api/notes/file?path=Gone.md", "/api/auth/tokens", "/api/auth/me", "/api/notes/export"];
+    for (const path of paths) expect([path, (await fetchApp(setup.app, path)).headers.get("content-encoding")]).toEqual([path, null]);
+    const events = await fetchApp(setup.app, "/api/events");
+    expect(events.headers.get("content-encoding")).toBeNull();
+    const reader = events.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+    await reader.cancel();
+  });
+
+  test("the web app's text files are, its images aren't, and both keep their cache headers", async () => {
+    const webDir = mkdtempSync(join(tmpdir(), "sink-web-"));
+    mkdirSync(join(webDir, "assets"));
+    const script = "const words = 1;\n".repeat(200);
+    writeFileSync(join(webDir, "index.html"), `<!doctype html>${"<p>words</p>".repeat(200)}`);
+    writeFileSync(join(webDir, "assets/main-abc.js"), script);
+    writeFileSync(join(webDir, "assets/pic-abc.png"), "x".repeat(4000));
+    writeFileSync(join(webDir, "assets/font-abc.woff2"), "x".repeat(4000));
+    const app = createApp({ db: setup.vault.db, vault: setup.vault, auth: setup.auth, oidc: {} as Oidc, config: { secureCookies: false, maxUploadBytes: 1024, webDir, publicUrls: [PUBLIC] } });
+    const js = await fetchApp(app, "/assets/main-abc.js");
+    expect(js.headers.get("content-encoding")).toBe("gzip");
+    expect(js.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(new TextDecoder().decode(Bun.gunzipSync(await js.arrayBuffer()))).toBe(script);
+    const page = await fetchApp(app, "/");
+    expect(page.headers.get("content-encoding")).toBe("gzip");
+    expect(page.headers.get("cache-control")).toBe("no-cache");
+    expect(page.headers.get("content-security-policy")).toContain("default-src 'self'");
+    for (const path of ["/assets/pic-abc.png", "/assets/font-abc.woff2"]) {
+      const res = await fetchApp(app, path);
+      expect([path, res.headers.get("content-encoding"), (await res.arrayBuffer()).byteLength]).toEqual([path, null, 4000]);
+    }
+    rmSync(webDir, { recursive: true });
+  });
+});

@@ -1,7 +1,10 @@
 import type { Database } from "bun:sqlite";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
 import { secureHeaders } from "hono/secure-headers";
+import { COMPRESSIBLE_CONTENT_TYPE_REGEX } from "hono/utils/compress";
 import { Auth, authRoutes, requestOrigin, requireAuth, requireFullScope, type AuthEnv } from "./auth";
 import type { MiddlewareHandler } from "hono";
 import { clipRoutes } from "./routes/clip";
@@ -61,6 +64,12 @@ const LIMITED_ROUTES: [string, RegExp][] = [
   ["DELETE", /^\/api\/notes\/file$/],
 ];
 
+/**
+ * What may be sent compressed: the web app's files, and the API's long lists and notes. Not the change stream, and
+ * nothing that hands out a token (sign-in, shares): compressed beside text someone else chose, its length gives it away.
+ */
+const COMPRESSED = /^\/(?!(api|oauth|mcp|\.well-known|plugins)(\/|$))|^\/api\/(notes|notes\/(file|trash|versions\/[^/]+)|todos)$/;
+
 export function createApp(deps: {
   db: Database;
   vault: Vault;
@@ -115,6 +124,20 @@ export function createApp(deps: {
   const shareable = secureHeaders({ crossOriginResourcePolicy: "cross-origin" });
   const LOGO = /^\/(favicon\.(ico|svg)|icon-\d+\.png|icon-maskable-\d+\.png|apple-touch-icon\.png)$/;
   app.use("*", (c, next) => (LOGO.test(c.req.path) ? shareable : sameOrigin)(c, next));
+
+  // Whole replies rather than Hono's compress(): its stream sometimes never finishes for a large file under Bun.
+  app.use("*", async (c, next) => {
+    await next();
+    if (c.req.method !== "GET" || c.res.status !== 200 || !COMPRESSED.test(c.req.path)) return;
+    if (!COMPRESSIBLE_CONTENT_TYPE_REGEX.test(c.res.headers.get("content-type") ?? "")) return;
+    c.header("vary", "Accept-Encoding", { append: true });
+    if (!/\bgzip\b(?!\s*;\s*q=0(\.0*)?\s*(,|$))/i.test(c.req.header("accept-encoding") ?? "")) return;
+    const body = await c.res.arrayBuffer();
+    const small = body.byteLength < 1024;
+    c.res = new Response(small ? body : await promisify(gzip)(body), c.res);
+    c.res.headers.delete("content-length");
+    if (!small) c.header("content-encoding", "gzip");
+  });
 
   app.get("/api/health", (c) => {
     // Public (container health check), so it says nothing about the notes.

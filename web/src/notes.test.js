@@ -138,7 +138,7 @@ beforeEach(async () => {
       stream = this;
     }
   };
-  globalThis.ResizeObserver = class { disconnect() {} };
+  globalThis.ResizeObserver = globalThis.IntersectionObserver = class { disconnect() {} };
   globalThis.matchMedia = () => ({ matches: true });
   globalThis.location = { hash: '#/n/N23%20Journal.md', href: 'http://localhost/' };
   current = { path, content: original, hash: 'original', mtime: Date.now() };
