@@ -295,6 +295,28 @@ describe("built-in plugins", () => {
     expect(calls.filter((c) => c.url.includes("hooks.test")).map((c) => JSON.parse(c.body).event)).toEqual(["note.updated"]);
   });
 
+  test("a webhook address that redirects still gets the event", async () => {
+    const got: string[] = [];
+    const hook = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const { pathname } = new URL(req.url);
+        if (pathname === "/old") return Response.redirect("/new", 301);
+        got.push(`${req.method} ${((await req.json().catch(() => ({}))) as any).event}`);
+        return new Response("ok");
+      },
+    });
+    try {
+      const s = await setup({ builtins: [webhooksPlugin(fetch, [])], env: { SINK_PLUGIN_WEBHOOKS_URLS: `http://127.0.0.1:${hook.port}/old` } });
+      await s.vault.write("One.md", "# One", null);
+      for (let i = 0; i < 100 && !got.length; i++) await Bun.sleep(10);
+      expect(got).toEqual(["POST note.created"]);
+    } finally {
+      hook.stop(true);
+    }
+  });
+
   test("an assistant can't publish a note by any route that writes to it", async () => {
     const s = await setup({ builtins: [daily] });
     const mcp = s.auth.issueToken("assistant", "me", "mcp");
