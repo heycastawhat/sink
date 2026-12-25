@@ -11,7 +11,7 @@ import { createEditor } from '../../web/src/editor.js';
 import { decodeLink, normalizeLineEndings } from '../../web/src/util.js';
 import { demoApi } from './demo.js';
 import { grab } from './grab.js';
-import { copyOf, drafts, fetchJson, fileName, folderOf, putNote, sendDrafts, titleOf } from './save.js';
+import { copyOf, drafts, fetchJson, fileName, folderOf, ownerOf, putNote, sendDrafts, titleOf } from './save.js';
 import './panel.css';
 
 const $ = (id) => document.getElementById(id);
@@ -100,7 +100,9 @@ async function signIn(origin) {
   });
   if (!res.ok) throw new Error("The server didn't accept the sign-in. Try again.");
   const { token } = await res.json();
-  cfg = { ...cfg, server: origin, token };
+  const me = await fetch(`${origin}/api/auth/me`, { headers: { authorization: `Bearer ${token}` } }).then((r) => r.json()).catch(() => ({}));
+  // Unknown, it's nobody's but this sign-in's.
+  cfg = { ...cfg, server: origin, token, account: `${origin}\n${me.subject ?? crypto.randomUUID()}` };
   await chrome.storage.local.set({ cfg });
 }
 
@@ -436,7 +438,7 @@ function toast(text) {
 }
 
 const draftKey = `draft-${crypto.randomUUID()}`;
-const draftOf = () => (cfg.demo ? 'demo' : cfg.server);
+const draftOf = () => ownerOf(cfg);
 
 async function show() {
   ready = false;

@@ -39,9 +39,12 @@ export async function putNote(api, note, text) {
   }
 }
 
+/** Whose drafts these are. An install from before accounts were recorded has only the server. */
+export const ownerOf = (cfg) => (cfg.demo ? 'demo' : (cfg.account ?? cfg.server));
+
 /** Stored drafts, by key. Each panel (one per window) has its own, so closing them together can't lose one. */
-export async function drafts(server) {
-  return Object.entries(await chrome.storage.local.get(null)).filter(([key, d]) => key.startsWith('draft') && d?.server === server);
+export async function drafts(owner) {
+  return Object.entries(await chrome.storage.local.get(null)).filter(([key, d]) => key.startsWith('draft') && d?.server === owner);
 }
 
 /** Saves what a closing panel had no time to, and says if any was. A draft that can't be saved stays, for the panel to open. */
@@ -54,7 +57,7 @@ export async function sendDrafts() {
     return data;
   };
   let sent = false;
-  for (const [key, { text, ...note }] of await drafts(cfg.server)) {
+  for (const [key, { text, ...note }] of await drafts(ownerOf(cfg))) {
     try {
       if (note.path)
         await putNote(api, note, text).catch((err) => {
