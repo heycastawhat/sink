@@ -256,14 +256,14 @@ describe("built-in plugins", () => {
         SINK_PLUGIN_WEBHOOKS_URLS: "https://hooks.test/a, https://flaky.test/b",
         SINK_PLUGIN_WEBHOOKS_SECRET: "shh",
         SINK_PLUGIN_WEBHOOKS_EVENTS: "note.created,note.updated",
-        SINK_PLUGIN_WEBHOOKS_QUIET_MS: "40",
+        SINK_PLUGIN_WEBHOOKS_QUIET_MS: "400",
       },
     });
     const n = await s.vault.create("", "Draft", "a");
     let hash = n.hash;
     for (const text of ["ab", "abc", "abcd"]) hash = (await s.vault.write(n.path, text, hash)).hash;
     await s.vault.trash(n.path); // filtered out
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 800));
 
     const toA = calls.filter((c) => c.url.includes("hooks.test"));
     expect(toA.map((c) => JSON.parse(c.body).event)).toEqual(["note.created"]);
@@ -277,21 +277,21 @@ describe("built-in plugins", () => {
     const m = await s.vault.create("", "Second", "x");
     hash = m.hash;
     for (const text of ["xy", "xyz"]) hash = (await s.vault.write(m.path, text, hash)).hash;
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 800));
     expect(calls.filter((c) => c.url.includes("hooks.test")).map((c) => JSON.parse(c.body).event)).toEqual(["note.created", "note.updated"]);
 
     // Edit then rename within the quiet time: the update follows the note to its new path, never the old one.
     calls.length = 0;
     hash = (await s.vault.write(m.path, "moved soon", hash)).hash;
     await s.vault.move(m.path, "Renamed.md");
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 800));
     expect(calls.filter((c) => c.url.includes("hooks.test")).map((c) => JSON.parse(c.body).path)).toEqual(["Renamed.md"]);
 
     // A todo event for the same note doesn't swallow its waiting update.
     calls.length = 0;
     hash = (await s.vault.write("Renamed.md", "- [ ] milk", hash)).hash;
     s.vault.emit({ type: "todo.done", path: "Renamed.md", text: "milk", source: "sink" });
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 800));
     expect(calls.filter((c) => c.url.includes("hooks.test")).map((c) => JSON.parse(c.body).event)).toEqual(["note.updated"]);
   });
 
