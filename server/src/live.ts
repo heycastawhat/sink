@@ -31,6 +31,8 @@ const SAVE_DELAY_MS = 1000;
 const MAX_SAVE_WAIT_MS = 10_000;
 /** How often a shared note's changes are put on disk, and so passed on, at most: each time waits for the disk. */
 const LOG_EVERY_MS = 50;
+/** How long to wait when they couldn't be: a full disk, say. */
+const LOG_RETRY_MS = 2000;
 /** How long a room with nobody in it stays open, so a quick reload picks up where it was. */
 const IDLE_CLOSE_MS = 30_000;
 const MAX_PEERS = 50;
@@ -44,6 +46,7 @@ export const SYNC_STEP1 = 0;
 export const SYNC_STEP2 = 1;
 export const UPDATE = 2;
 const ACK = JSON.stringify({ t: "ack" });
+const CANT_SAVE = JSON.stringify({ t: "status", error: "Can't save, retrying" });
 
 /** Where a change came from, besides a client: the file changed elsewhere, the other view's document, or an undo of a refused change. */
 const FILE = Symbol("file");
@@ -391,9 +394,14 @@ export class Room {
     this.bodyStr = this.str.slice(this.hidden);
     body.transact(() => textOf(body).applyDelta(diffDelta(textOf(body).toString(), this.bodyStr)), BRIDGE);
     this.savedBody = this.bodyNow();
-    this.store();
-    // What the note's document took in before there was a second one to keep it in step with.
-    if (this.dirty) this.logged = this.hub.log(this.doc.guid, this.unsaved(), null);
+    try {
+      this.store();
+      // What the note's document took in before there was a second one to keep it in step with.
+      if (this.dirty) this.logged = this.hub.log(this.doc.guid, this.unsaved(), null);
+    } catch (err) {
+      this.body = null;
+      throw err;
+    }
     textOf(body).observe((e, tr) => this.bodyChanged(e.delta as Delta, tr.origin));
     body.on("update", (update: Uint8Array, origin: unknown) => this.relay("body", update, origin));
     return body;
@@ -473,6 +481,8 @@ export class Room {
     try {
       if (data[0] === SYNC_STEP1) {
         this.publish();
+        // Couldn't be kept yet, so not to be handed out: the client comes back for it.
+        if (this.outgoing.length) return peer.close();
         peer.send(frame(SYNC_STEP2, Y.encodeStateAsUpdate(doc, data.subarray(1))));
       } else if (data[0] === SYNC_STEP2 || data[0] === UPDATE) {
         // A reader's copy has nothing of its own to give; anything it sends is ignored.
@@ -591,7 +601,6 @@ export class Room {
     if (this.publishTimer) clearTimeout(this.publishTimer);
     this.publishTimer = null;
     const out = this.outgoing;
-    this.outgoing = [];
     if (this.body && out.length) {
       const started = performance.now();
       const of = (view: LiveView) => {
@@ -601,12 +610,18 @@ export class Room {
       try {
         this.logged = this.hub.log(this.doc.guid, of("full"), of("body"));
       } catch (err) {
-        console.warn(`[live] couldn't keep a change: ${(err as Error).message}`);
+        // Not passed on or confirmed until it's kept: whoever made it still has it to send again.
+        console.warn(`[live] couldn't keep a change, retrying: ${(err as Error).message}`);
+        this.publishAfter = performance.now() + LOG_RETRY_MS;
+        this.publishTimer = setTimeout(() => this.publish(), LOG_RETRY_MS);
+        for (const peer of this.peers.values()) peer.send(CANT_SAVE);
+        return;
       }
       // A slow disk gets longer: the server does nothing else while it waits for it.
       const now = performance.now();
       this.publishAfter = now + Math.max(LOG_EVERY_MS, 5 * (now - started));
     }
+    this.outgoing = [];
     for (const { view, update, origin } of out) {
       const msg = frame(UPDATE, update);
       for (const peer of this.peers.values()) if (peer.view === view && peer !== origin) peer.send(msg);
@@ -748,50 +763,52 @@ export class Room {
   private async write(): Promise<void> {
     this.publish();
     // Known before the file has it, or a crash in between makes the file's text an edit from elsewhere: there twice.
-    if (!this.body && this.str !== this.savedText) this.logged = this.hub.log(this.doc.guid, this.unsaved(), null);
+    if (!this.body && this.str !== this.savedText) {
+      try {
+        this.logged = this.hub.log(this.doc.guid, this.unsaved(), null);
+      } catch (err) {
+        // The file matters more.
+        console.warn(`[live] couldn't keep a change: ${(err as Error).message}`);
+      }
+    }
     const written = this.logged;
     const path = this.path;
     const text = this.str;
     const state = Y.encodeStateAsUpdate(this.doc);
     const body = this.bodyNow();
     const hidden = this.hidden;
-    if (text === this.savedText) {
-      this.dirty = false;
-      this.savedState = state;
-      this.savedBody = body;
-      this.savedHidden = hidden;
-      this.store(written);
-      return this.sendSaved();
-    }
     // Someone new editing (a share link's visitor, or a second person after the first) keeps what was there as a
     // version, so the owner can undo it. One person typing on their own gets the usual one version per sitting.
     const fresh = [...this.editors].some((e) => !this.lastEditors.has(e) && (this.lastEditors.size > 0 || e.startsWith("share:")));
     try {
-      const saved = await this.hub.vault.write(path, text, this.savedHash, { keepVersion: this.keepVersion || fresh });
-      this.savedText = text;
-      this.savedHash = saved.hash;
+      if (text !== this.savedText) {
+        const saved = await this.hub.vault.write(path, text, this.savedHash, { keepVersion: this.keepVersion || fresh });
+        this.savedText = text;
+        this.savedHash = saved.hash;
+        if (this.editors.size) this.lastEditors = this.editors;
+        this.editors = new Set();
+        this.keepVersion = false;
+      }
       this.savedState = state;
       this.savedBody = body;
       this.savedHidden = hidden;
       this.store(written);
       this.dirty = this.str !== text;
-      if (this.editors.size) this.lastEditors = this.editors;
-      this.editors = new Set();
-      this.keepVersion = false;
       this.failures = 0;
       this.sendSaved();
     } catch (err) {
-      if (!(err instanceof VaultError)) throw err;
-      if (err.status === 409 && err.current && "content" in err.current) {
+      if (!(err instanceof VaultError)) console.warn(`[live] couldn't save: ${(err as Error).message}`);
+      const status = err instanceof VaultError ? err.status : 503;
+      if (err instanceof VaultError && status === 409 && err.current && "content" in err.current) {
         // Changed elsewhere since the room last wrote it: take that in, then write again on top of it. As part of this
         // save: whoever waits for it (shutting down, "save now") needs the text in the file.
         this.absorb(err.current);
         return this.write();
       } else if (this.path !== path) this.scheduleSave(0);
-      else if (err.status === 404 || err.status === 409) this.gone();
+      else if (status === 404 || status === 409) this.gone();
       else {
         this.failures++;
-        for (const peer of this.peers.values()) peer.send(JSON.stringify({ t: "status", error: err.status === 400 ? err.message : "Can't save, retrying" }));
+        for (const peer of this.peers.values()) peer.send(status === 400 ? JSON.stringify({ t: "status", error: (err as Error).message }) : CANT_SAVE);
         this.scheduleSave(Math.min(30_000, 2000 * 2 ** Math.min(this.failures, 4)));
       }
     }

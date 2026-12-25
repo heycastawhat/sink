@@ -798,6 +798,52 @@ describe("live editing", () => {
     expect(writes).toBeLessThan(25);
   });
 
+  test("a change that can't be kept is neither passed on nor confirmed until it is, and files are written meanwhile", async () => {
+    await put("Full.md", "abc\n");
+    await put("Alone.md", "abc\n");
+    const { id } = await share("Full.md");
+    const [owner, alone] = [await open("Full.md"), await open("Alone.md")];
+    const kim = await openShare(id, "Kim");
+    const hub = liveFor(s.vault);
+    const log = hub.log;
+    hub.log = () => {
+      throw new Error("database or disk is full");
+    };
+    const acks = kim.acks;
+    kim.insert(0, "one ");
+    kim.insert(4, "two ");
+    alone.insert(0, "mine ");
+    await until(() => file("Alone.md") === "mine abc\n", "the note that isn't shared");
+    expect([kim.acks, owner.text]).toEqual([acks, "abc\n"]);
+    expect(kim.messages.some((m) => m.t === "status" && m.error)).toBe(true);
+    // Someone who comes in now isn't given it either.
+    const lee = new Client().connect(`${s.ws}/api/public/share/${id}/live?name=Lee`);
+    clients.push(lee);
+    await until(() => lee.closed, "sent away");
+    expect(lee.text).toBe("");
+    hub.log = log;
+    await until(() => owner.text === "one two abc\n" && kim.acks === acks + 2, "passed on once it's kept", 4000);
+    await save(kim);
+    expect(file("Full.md")).toBe("one two abc\n");
+  });
+
+  test("a write that couldn't be noted is, later", async () => {
+    await put("Noted.md", "abc\n");
+    const owner = await open("Noted.md");
+    const hub = liveFor(s.vault);
+    const store = hub.store;
+    hub.store = () => {
+      throw new Error("database or disk is full");
+    };
+    owner.insert(0, "one ");
+    await until(() => owner.messages.some((m) => m.t === "status" && m.error), "can't save");
+    hub.store = store;
+    await save(owner);
+    expect(file("Noted.md")).toBe("one abc\n");
+    expect(hub.room("Noted.md")!.dirty).toBe(false);
+    expect(s.db.query("SELECT * FROM live_updates").all()).toEqual([]);
+  });
+
   describe("properties stay out of a share link while their block is broken", () => {
     const PROPS = "---\nsecret: hunter2\ntags: [a]\n---\n";
     const setup = async (path: string, body = "abc\n") => {
