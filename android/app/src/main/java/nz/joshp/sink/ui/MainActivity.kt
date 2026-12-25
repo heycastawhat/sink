@@ -662,10 +662,11 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        // Outside the sheet: it closes before the note is made, and would take the request's answer with it.
+        val scope = androidx.compose.runtime.rememberCoroutineScope()
         if (switching.value) {
             val state by notesVm.state.collectAsState()
             val opened by notesVm.opened.collectAsState()
-            val scope = androidx.compose.runtime.rememberCoroutineScope()
             QuickSwitcherSheet(
                 state.notes,
                 opened,
