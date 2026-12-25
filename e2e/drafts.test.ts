@@ -13,6 +13,8 @@ const append = async (page: Page, text: string) => {
 };
 const saved = (page: Page) => page.locator("#note-status", { hasText: "Saved" }).waitFor();
 const draftKey = (path: string) => `sink:account-unsaved:${JSON.stringify(["e2e-user", path])}`;
+const put = (page: Page, path: string, draft: object) =>
+  page.evaluate(([k, v]) => localStorage.setItem(k!, v!), [draftKey(path), JSON.stringify(draft)]);
 const hashOf = async (path: string) => ((await s.sink.api(`/notes/file?path=${encodeURIComponent(path)}`)) as { hash: string }).hash;
 
 /** A profile whose live socket can stop hearing the server (`deaf`) or lose both ways (`dead`), without closing. */
@@ -161,3 +163,50 @@ s.it("a full browser store still keeps the draft, without its document", async (
   await mine.open("#/notes");
   await eventually(() => expect(texts("Full")).toEqual(["# N\n\nStart MORE"]));
 });
+
+s.it("moving a note onto a path that still has a draft keeps both", async () => {
+  await s.sink.note("Onto/From.md", "from");
+  const mine = await profile();
+  const page = await mine.open("#/settings");
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await mine.context.route(/\/api\/auth\/me/, (route) => route.abort());
+  await put(page, "Onto/From.md", { base: await hashOf("Onto/From.md"), text: "from edited", at: 2 });
+  await put(page, "Onto/To.md", { base: "gone", text: "left behind", at: 1 });
+  await s.sink.api("/notes/move", { method: "POST", json: { from: "Onto/From.md", to: "Onto/To.md" } });
+  await eventually(async () => expect(await page.evaluate((k) => localStorage.getItem(k), draftKey("Onto/From.md"))).toBeNull());
+  await mine.context.unroute(/\/api\/auth\/me/);
+  await page.locator("#sync-retry").click();
+  await eventually(() => expect(texts("Onto")).toEqual(["from edited", "left behind"]));
+});
+
+s.it("a rename heard of late leaves the draft of a newer note with the old name alone", async () => {
+  const mine = await profile();
+  await mine.context.addInitScript(() => {
+    const Real = EventSource;
+    window.EventSource = class extends Real {
+      constructor(url: string) {
+        super(url);
+        Object.assign(window, { changes: this });
+      }
+    };
+  });
+  await s.sink.note("Late/Note.md", "old");
+  const page = await mine.open("#/settings");
+  await page.locator("#sync-status", { hasText: "Synced" }).waitFor();
+  await s.sink.note("Late/Other.md", "other");
+  await Bun.sleep(300);
+  await mine.context.route(/\/api\/notes\/file/, (route) => (route.request().method() === "PUT" ? route.abort() : route.fallback()));
+  await page.evaluate(() => {
+    const { changes } = window as unknown as { changes: EventSource };
+    changes.close();
+    changes.dispatchEvent(new Event("error"));
+  });
+  await s.sink.api("/notes/move", { method: "POST", json: { from: "Late/Note.md", to: "Late/Renamed.md" } });
+  await s.sink.note("Late/Note.md", "new");
+  await put(page, "Late/Note.md", { base: await hashOf("Late/Note.md"), text: "new edited", at: Date.now() });
+  await page.locator("#sync-status", { hasText: "Synced" }).or(page.locator("#sync-status", { hasText: "waiting" })).waitFor();
+  await Bun.sleep(6500);
+  await mine.context.unroute(/\/api\/notes\/file/);
+  await page.locator("#sync-retry").click();
+  await eventually(() => expect(texts("Late")).toEqual(["new edited", "old", "other"]));
+}, 40_000);

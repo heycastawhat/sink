@@ -1685,13 +1685,22 @@ function clearSaved() {
   if (raw === screen.stashed || (!closed && tab === tabId)) clearUnsaved(screen.path);
 }
 function moveUnsaved(from, to) {
-  const raw = rawUnsaved(from);
-  if (raw == null) return;
+  let raw = rawUnsaved(from);
+  if (raw == null || from === to) return;
   try {
-    localStorage.setItem(draftKey(to), raw);
+    // One there already, of an earlier note there or typed since the move: the older is kept as a note of its own.
+    const [ours, theirs] = [parseUnsaved(raw), readUnsaved(to)];
+    if (ours && theirs && ours.text !== theirs.text) {
+      const older = ours.at > theirs.at ? theirs : ours;
+      if (draftOwner == null) return;
+      queue(draftOwner, newId(), { kind: 'note', folder: folderOf(to), title: conflictTitle(to), text: older.text });
+      if (older === ours) raw = null;
+    }
+    if (raw) localStorage.setItem(draftKey(to), raw);
     clearUnsaved(from);
   } catch {}
 }
+
 function parseUnsaved(raw) {
   try {
     const draft = JSON.parse(raw);
@@ -2506,6 +2515,33 @@ let changes = null;
 let lastChange = '';
 // The stream was up and dropped: renames made since aren't known yet.
 let missingChanges = false;
+
+/** Moved elsewhere (another tab, the phone, Obsidian): follow it, or the next save would hit the old path. */
+function follow(from, path) {
+  repathRevision(from, path);
+  moveUnsaved(from, path);
+  if (!screen.path || screen.path !== from) return;
+  opened.rename(from, path);
+  Object.assign(screen, { path, folder: folderOf(path) });
+  history.replaceState(history.state, '', noteHash(path));
+  applyLook();
+  // Back from a dropped connection, the live session can look at the old path, and call it deleted, before this.
+  if (screen.deletedGuid && screen.editor) {
+    screen.live = startLive({ expectedGuid: screen.deletedGuid });
+    // The draft here is this tab's own: it can go once it's sent.
+    if (rawUnsaved(screen.path) === screen.stashed) screen.restoredLiveDraft = screen.stashed;
+    screen.editor.view.dispatch({ effects: liveExtension.reconfigure(screen.live.extension) });
+  }
+}
+
+/** A move heard of late: by now the old name can be a newer note's, and what's unsent there made on that one. */
+async function followLate(from, path) {
+  const base = screen.path === from ? screen.hash : readUnsaved(from)?.base;
+  const hash = (path) => api.note(path).then((note) => note.hash, () => null);
+  if (base && (await hash(from)) === base && (await hash(path)) !== base) return;
+  follow(from, path);
+}
+
 /** Starts listening, once signed in (a signed-out stream is refused and the browser gives up on it). */
 export function listenForChanges(again = false) {
   if ((changes && !again) || typeof EventSource === 'undefined') return;
@@ -2528,33 +2564,25 @@ export function listenForChanges(again = false) {
       return;
     }
     if (change.type === 'note.deleted') recentRevisions.delete(change.path);
+    const show = () => {
+      if (screen.path && (change.path === screen.path || change.from === screen.path)) refreshOpenNote();
+      else if (screen.editor && change.path) screen.editor.refreshEmbed?.(change.from ?? change.path);
+      refreshSoon();
+    };
     if (change.type === 'note.moved') {
-      repathRevision(change.from, change.path);
-      moveUnsaved(change.from, change.path);
+      // One at a time: a note can have moved twice.
+      if (missingChanges) return void (following = following.then(() => followLate(change.from, change.path)).then(show, show));
+      follow(change.from, change.path);
     }
-    // Moved elsewhere (another tab, the phone, Obsidian): follow it, or the next save would hit the old path.
-    if (screen.path && change.type === 'note.moved' && change.from === screen.path) {
-      opened.rename(screen.path, change.path);
-      Object.assign(screen, { path: change.path, folder: folderOf(change.path) });
-      history.replaceState(history.state, '', noteHash(change.path));
-      applyLook();
-      // Back from a dropped connection, the live session can look at the old path, and call it deleted, before this.
-      if (screen.deletedGuid && screen.editor) {
-        screen.live = startLive({ expectedGuid: screen.deletedGuid });
-        // The draft here is this tab's own: it can go once it's sent.
-        if (rawUnsaved(screen.path) === screen.stashed) screen.restoredLiveDraft = screen.stashed;
-        screen.editor.view.dispatch({ effects: liveExtension.reconfigure(screen.live.extension) });
-      }
-    }
-    if (screen.path && (change.path === screen.path || change.from === screen.path)) refreshOpenNote();
-    else if (screen.editor && change.path) screen.editor.refreshEmbed?.(change.from ?? change.path);
-    refreshSoon();
+    show();
   });
+  let following = Promise.resolve();
   // Every connection starts with "ready". After the first, the stream dropped and came back, and whatever changed
   // in between was never sent: catch up on everything shown.
   let connected = again;
-  source.addEventListener('ready', (e) => {
+  source.addEventListener('ready', async (e) => {
     lastChange = e.lastEventId;
+    await following;
     missingChanges = false;
     status('online');
     retryPendingMeta();
