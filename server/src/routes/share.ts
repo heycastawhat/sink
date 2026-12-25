@@ -110,15 +110,28 @@ const EMBED =
 
 /** What a note embeds (![[name]] or ![](name)): all a public page may fetch besides the note itself. */
 export function embedsOf(content: string): Set<string> {
-  return new Set(
-    [...content.matchAll(EMBED)].map((m) => {
-      let ref = (m[1] ?? m[2] ?? m[3] ?? "").trim();
-      try {
-        ref = decodeURIComponent(ref);
-      } catch {}
-      return ref.replace(/^(\.{1,2}\/)+/, "");
-    }),
-  );
+  return new Set([...content.matchAll(EMBED)].map(embedded));
+}
+function embedded(m: RegExpMatchArray): string {
+  let ref = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+  try {
+    ref = decodeURIComponent(ref);
+  } catch {}
+  return ref.replace(/^(\.{1,2}\/)+/, "");
+}
+
+/**
+ * Whether a visitor's change touches the note's properties. If their block was broken when it was made, it may close it again
+ * (all of it is before `hidden`), or change text that only reads as properties because of that, but not add any.
+ */
+function changesProperties(before: string, after: string, hidden: number): boolean {
+  const [old, yaml] = [splitFrontmatter(before).yaml, splitFrontmatter(after).yaml];
+  if (yaml === old || yaml === null) return false;
+  if (!hidden) return true;
+  const beyond = (content: string, yaml: string | null) =>
+    (yaml === null ? "" : content.slice(hidden, content.indexOf("\n") + 1 + yaml.length)).split("\n").filter((l) => /^\s*(?:- |["']?[\w-]+["']?\s*:)/.test(l));
+  const had = new Set(beyond(before, old));
+  return beyond(after, yaml).some((l) => !had.has(l));
 }
 
 /** Embeds a visitor's edit may have (lower-cased): what the note already embeds, and images pasted in through the link. */
@@ -146,11 +159,23 @@ export function publicShareRoutes(spaces: () => Space[]) {
     }
     return null;
   };
-  const shared = async (id: string) => {
+  /** `use` on a share's note; once more if the note was being renamed just then, when it's at neither path for a moment. */
+  const here = async <T>(id: string, use: (found: NonNullable<ReturnType<typeof find>>) => Promise<T>): Promise<T | null> => {
     const found = find(id);
     if (!found) return null;
     try {
-      return { ...found, note: await found.vault.read(found.share.path) };
+      return await use(found);
+    } catch (err) {
+      if (!(err instanceof VaultError && err.status === 404)) throw err;
+      await found.vault.settled(found.share.path);
+      const now = find(id);
+      if (!now || now.share.path === found.share.path) throw err;
+      return use(now);
+    }
+  };
+  const shared = async (id: string) => {
+    try {
+      return await here(id, async (found) => ({ ...found, note: await found.vault.read(found.share.path) }));
     } catch (err) {
       if (err instanceof VaultError) return null;
       throw err;
@@ -162,7 +187,8 @@ export function publicShareRoutes(spaces: () => Space[]) {
     if (!found) return c.json({ error: "not found" }, 404);
     const { note } = found;
     const editable = !!found.share.editable;
-    return c.json({ title: note.title, content: splitFrontmatter(note.content).body, mtime: note.mtime, editable, hash: editable ? note.hash : undefined });
+    const hidden = await liveFor(found.vault).hidden(found.share.path, note);
+    return c.json({ title: note.title, content: note.content.slice(hidden), mtime: note.mtime, editable, hash: editable ? note.hash : undefined });
   });
 
   app.put("/share/:id", async (c) => {
@@ -171,12 +197,12 @@ export function publicShareRoutes(spaces: () => Space[]) {
     const { db, vault, note, share } = found;
     const body = editBody.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid body" }, 400);
-    const { body: text } = splitFrontmatter(note.content);
+    const hidden = await liveFor(vault).hidden(share.path, note);
     // A closing `---` with no newline after it would join the visitor's first line onto it.
-    let frontmatter = note.content.slice(0, note.content.length - text.length);
-    if (frontmatter && !frontmatter.endsWith("\n")) frontmatter += "\n";
+    let frontmatter = note.content.slice(0, hidden);
+    if (splitFrontmatter(note.content).yaml !== null && !frontmatter.endsWith("\n")) frontmatter += "\n";
     // Text that reads as frontmatter would set the note's properties (`publish: true`, say).
-    if (splitFrontmatter(frontmatter + body.data.content).yaml !== splitFrontmatter(note.content).yaml) return c.json({ error: "the text can't change the note's properties" }, 400);
+    if (changesProperties(note.content, frontmatter + body.data.content, hidden)) return c.json({ error: "the text can't change the note's properties" }, 400);
     // The attachment route serves what the note embeds, so a visitor adding an embed could fetch any file in the vault.
     const embeds = allowedEmbeds(db, share.id, note.content);
     if ([...embedsOf(body.data.content)].some((e) => !embeds.has(e.toLowerCase()))) return c.json({ error: "images can't be added to a shared note" }, 400);
@@ -189,7 +215,8 @@ export function publicShareRoutes(spaces: () => Space[]) {
     } catch (err) {
       if (!(err instanceof VaultError)) throw err;
       // The current text, without its frontmatter, so the editor can catch up.
-      const current = err.current && "content" in err.current && { content: splitFrontmatter(err.current.content).body, hash: err.current.hash };
+      const now = err.current && "content" in err.current && err.current;
+      const current = now && { content: now.content.slice(await liveFor(vault).hidden(share.path, now)), hash: now.hash };
       return c.json({ error: err.message, current }, err.status);
     }
   });
@@ -198,14 +225,21 @@ export function publicShareRoutes(spaces: () => Space[]) {
   const allowFor = (db: Database, shareId: string) => {
     // What this visitor took out themselves may go back in: they're moving an image, or undoing.
     const removed = new Set<string>();
-    return (before: string, after: string) => {
-      if (splitFrontmatter(after).yaml !== splitFrontmatter(before).yaml) return "the text can't change the note's properties";
+    const allow = (before: string, after: string, hidden: number) => {
+      if (changesProperties(before, after, hidden)) return "the text can't change the note's properties";
       const embeds = allowedEmbeds(db, shareId, before);
       const left = new Set([...embedsOf(after)].map((e) => e.toLowerCase()));
       if ([...left].some((e) => !embeds.has(e) && !removed.has(e))) return "only images pasted here can be added to a shared note";
       for (const e of embedsOf(before)) if (!left.has(e.toLowerCase())) removed.add(e.toLowerCase());
       return null;
     };
+    const notAllowed = (before: string, after: string): [number, number][] => {
+      const embeds = allowedEmbeds(db, shareId, before);
+      return [...after.matchAll(EMBED)]
+        .filter((m) => !embeds.has(embedded(m).toLowerCase()) && !removed.has(embedded(m).toLowerCase()))
+        .map((m) => [m.index, m.index + m[0].length]);
+    };
+    return { allow, notAllowed };
   };
 
   // An editable link's visitor pasting or dropping an image: it goes in attachments/ under a name nobody else's file
@@ -239,18 +273,16 @@ export function publicShareRoutes(spaces: () => Space[]) {
   // Live: everyone on the link sees changes as they're made. A visitor who gave a name can edit, if the link allows it.
   app.get("/share/:id/live", async (c) => {
     const id = c.req.param("id");
-    let found = find(id);
-    if (!found) return c.json({ error: "not found" }, 404);
-    let room: Room;
+    let room: Room | null;
     try {
-      room = await liveFor(found.vault).open(found.share.path);
+      room = await here(id, ({ vault, share }) => liveFor(vault).open(share.path));
     } catch (err) {
       if (err instanceof LiveError || err instanceof VaultError) return c.json({ error: "not found" }, 404);
       throw err;
     }
     // Stopped, or made read-only, while the note was opening: nobody in the room yet to be told.
-    found = find(id);
-    if (!found) return c.json({ error: "not found" }, 404);
+    const found = find(id);
+    if (!room || !found) return c.json({ error: "not found" }, 404);
     const { db, share } = found;
     const name = (c.req.query("name") ?? "").trim().slice(0, 60);
     let recorded = 0;
@@ -259,7 +291,7 @@ export function publicShareRoutes(spaces: () => Space[]) {
       name: name || "Viewer",
       view: "body",
       editor: !!share.editable && !!name,
-      allow: allowFor(db, id),
+      ...allowFor(db, id),
       shareId: id,
       // Who edited last, for the owner's share dialog (as a PUT records it), at most once a minute.
       onEdit: () => {

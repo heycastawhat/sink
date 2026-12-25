@@ -505,6 +505,15 @@ export const migrations: string[] = [
   `
   UPDATE notes SET mtime = 0;
   `,
+  // What a live note's two documents (the note's and its share link's) took in since the file was last written.
+  `
+  CREATE TABLE live_updates (id INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT NOT NULL, state BLOB, body_state BLOB);
+  CREATE INDEX live_updates_guid ON live_updates (guid);
+  `,
+  // How much of the start of a live note its share link doesn't show (its properties, also while their block is broken).
+  `
+  ALTER TABLE live_docs ADD COLUMN hidden INTEGER;
+  `,
 ];
 
 export function openDb(path: string): Database {

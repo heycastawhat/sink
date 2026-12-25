@@ -1286,6 +1286,11 @@ export class Vault {
     }
   }
 
+  /** Waits for what's being done to `path` (a rename, say). */
+  settled(path: string): Promise<void> {
+    return this.locked(path, async () => {});
+  }
+
   /**
    * The locks of all these paths and of the notes in the first when it's a folder: a save under way there would put the
    * folder back with a second copy of its note. Always taken in the same order, so two moves can't wait for each other.

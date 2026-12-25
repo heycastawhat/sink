@@ -9,7 +9,7 @@ import { Oidc } from "./oidc";
 import { createApp } from "./app";
 import { Users } from "./users";
 import { Vault, VaultError } from "./notes";
-import { diffDelta, liveFor, liveSocket, SYNC_STEP1, SYNC_STEP2, UPDATE } from "./live";
+import { diffDelta, liveFor, LiveHub, liveSocket, SYNC_STEP1, SYNC_STEP2, UPDATE } from "./live";
 
 const PUBLIC = "https://sink.test";
 
@@ -662,6 +662,303 @@ describe("live editing", () => {
     await save(kim);
     expect(kim.messages.filter((m) => m.t === "refused")).toEqual([]);
     expect(file("Move.md")).toBe("text\n![[map.png]]\n");
+  });
+
+  /** The server dies: the room goes as it is, unwritten. */
+  const crash = async (path: string) => {
+    const hub = liveFor(s.vault) as any;
+    const room = hub.room(path);
+    room.closed = true;
+    clearTimeout(room.saveTimer);
+    hub.rooms.delete(path);
+    for (const c of clients) c.close();
+    await until(() => clients.every((c) => c.closed), "everyone cut off");
+  };
+
+  test("a crash doesn't double what a share link's visitor and the owner both have", async () => {
+    await put("Crash.md", "---\nsecret: x\n---\nabc\n");
+    const { id } = await share("Crash.md");
+    const owner = await open("Crash.md");
+    // Typed before the share link's document was made, and after.
+    owner.insert(18, "early ");
+    await until(() => owner.acks > 1, "ack");
+    const kim = await openShare(id, "Kim");
+    owner.insert(18, "mine ");
+    kim.insert(0, "kim's ");
+    await until(() => owner.text === kim.text.replace(/^/, "---\nsecret: x\n---\n") && /mine/.test(kim.text) && /kim/.test(owner.text), "both in step");
+    const text = owner.text;
+    await crash("Crash.md");
+    expect(file("Crash.md")).toBe("---\nsecret: x\n---\nabc\n");
+    const back = new Client(kim.doc).connect(`${s.ws}/api/public/share/${id}/live?name=Kim`);
+    clients.push(back);
+    await until(() => back.synced, "sync");
+    const again = await open("Crash.md", owner.doc);
+    await save(again);
+    expect(again.text).toBe(text);
+    expect(file("Crash.md")).toBe(text);
+    expect(back.text).toBe(text.slice(18));
+    expect(s.db.query("SELECT * FROM live_updates").all()).toEqual([]);
+  });
+
+  test("what a crash kept from the file goes in at the next start, among edits made to the file meanwhile", async () => {
+    await put("Next.md", "abc\n");
+    const { id } = await share("Next.md");
+    const kim = await openShare(id, "Kim");
+    kim.insert(0, "kim's ");
+    await until(() => kim.acks > 1, "ack");
+    await crash("Next.md");
+    writeFileSync(join(s.vaultDir, "Next.md"), "abc\nfrom elsewhere\n");
+    const hub = new LiveHub(s.vault);
+    await until(() => !!hub.room("Next.md"), "opened by itself");
+    await hub.flush();
+    expect(file("Next.md")).toBe("kim's abc\nfrom elsewhere\n");
+  });
+
+  test("a crash between writing the file and noting it doesn't double the text", async () => {
+    await put("Between.md", "abc\n");
+    const { id } = await share("Between.md");
+    const kim = await openShare(id, "Kim");
+    kim.insert(0, "one ");
+    await until(() => kim.acks > 1, "ack");
+    writeFileSync(join(s.vaultDir, "Between.md"), "one abc\n");
+    kim.insert(0, "two ");
+    await until(() => kim.acks > 2, "ack");
+    await crash("Between.md");
+    const back = await open("Between.md");
+    await save(back);
+    expect(file("Between.md")).toBe("two one abc\n");
+  });
+
+  describe("properties stay out of a share link while their block is broken", () => {
+    const PROPS = "---\nsecret: hunter2\ntags: [a]\n---\n";
+    const setup = async (path: string, body = "abc\n") => {
+      await put(path, PROPS + body);
+      const { id } = await share(path);
+      const owner = await open(path);
+      const kim = await openShare(id, "Kim");
+      const seen: string[] = [];
+      kim.doc.getText("t").observe(() => seen.push(kim.text));
+      const page = async () => ((await (await s.app.request(`/api/public/share/${id}`)).json()) as any).content as string;
+      return { id, owner, kim, seen, page };
+    };
+
+    test("the closing line joined to the next by a Backspace, and split again", async () => {
+      const { id, owner, kim, seen, page } = await setup("Join.md");
+      owner.delete(PROPS.length - 1, 1);
+      kim.insert(3, "!");
+      await until(() => owner.text.endsWith("abc!\n") && kim.text === "abc!\n", "both");
+      await save(owner);
+      expect(file("Join.md")).toBe(PROPS.slice(0, -1) + "abc!\n");
+      expect(await page()).toBe("abc!\n");
+      // The old way of saving, meanwhile, keeps what's hidden too.
+      const { hash } = (await (await s.app.request(`/api/public/share/${id}`)).json()) as any;
+      const res = await s.app.request(`/api/public/share/${id}`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "abc!?\n", base_hash: hash, name: "Kim" }) });
+      expect(res.status).toBe(200);
+      expect(file("Join.md")).toBe(PROPS.slice(0, -1) + "abc!?\n");
+      await until(() => owner.text.endsWith("!?\n"), "the owner has it");
+      // Also with the room gone and nobody to ask.
+      for (const c of clients) c.close();
+      await until(() => clients.every((c) => c.closed), "closed");
+      await idle("Join.md");
+      expect(await page()).toBe("abc!?\n");
+      const again = await open("Join.md", owner.doc);
+      const lee = await openShare(id, "Lee");
+      expect(lee.text).toBe("abc!?\n");
+      again.insert(PROPS.length - 1, "\n");
+      lee.insert(0, "Hi ");
+      await until(() => again.text === PROPS + "Hi abc!?\n" && lee.text === "Hi abc!?\n", "whole again");
+      again.delete(4, 7);
+      again.insert(PROPS.length - 7, "x");
+      await until(() => lee.text === "xHi abc!?\n", "in step");
+      expect(seen.join()).not.toMatch(/hunter2|tags/);
+    });
+
+    test("a visitor typing at the start, and closing the block themselves", async () => {
+      const { owner, kim, seen } = await setup("Close.md");
+      owner.delete(PROPS.length - 1, 1);
+      await until(() => owner.acks > 1, "ack");
+      kim.insert(0, "x");
+      await until(() => owner.text.includes("xabc"), "typed");
+      kim.insert(0, "\n");
+      await until(() => owner.text === PROPS + "xabc\n" && kim.text === "xabc\n", "closed");
+      kim.insert(0, "y");
+      await until(() => owner.text === PROPS + "yxabc\n", "typed after it");
+      expect(kim.messages.filter((m) => m.t === "refused")).toEqual([]);
+      expect(seen.join()).not.toContain("hunter2");
+    });
+
+    test("deleted from the top a letter at a time, a room later too, until it's all gone", async () => {
+      const { id, owner, kim, seen, page } = await setup("Top.md");
+      for (let i = 0; i < 9; i++) owner.delete(0, 1);
+      await save(owner);
+      expect(await page()).toBe("abc\n");
+      for (const c of clients) c.close();
+      await until(() => clients.every((c) => c.closed), "closed");
+      await idle("Top.md");
+      expect(await page()).toBe("abc\n");
+      const again = await open("Top.md", owner.doc);
+      const lee = await openShare(id, "Lee");
+      expect(lee.text).toBe("abc\n");
+      again.delete(0, PROPS.length - 9);
+      again.insert(0, "Title: mine\n");
+      await until(() => lee.text === "Title: mine\nabc\n", "text for everyone");
+      expect(seen.join() + kim.text).not.toMatch(/ret|hunter2|tags/);
+    });
+
+    test("deleted from the end a letter at a time", async () => {
+      const { owner, kim, seen } = await setup("End.md");
+      for (let i = PROPS.length - 1; i >= 0; i--) owner.delete(i, 1);
+      owner.insert(0, "new ");
+      await until(() => kim.text === "new abc\n", "gone");
+      expect(seen.join()).not.toMatch(/secret|tags/);
+    });
+
+    test("two people replace it at once", async () => {
+      const { owner, kim, seen, page } = await setup("Two.md");
+      const other = await open("Two.md");
+      const swap = (c: Client, text: string) =>
+        c.doc.transact(() => {
+          c.delete(0, PROPS.length);
+          c.insert(0, text);
+        });
+      swap(owner, "---\nsecret: hunter3\n---\n");
+      swap(other, "---\nsecret: hunter4\n---\n");
+      await until(() => owner.text === other.text && /3[^]*4|4[^]*3/.test(owner.text), "both in");
+      kim.insert(0, "x");
+      await until(() => owner.text.endsWith("xabc\n"), "kim's");
+      expect(kim.text).toBe("xabc\n");
+      await save(owner);
+      expect(await page()).toBe("xabc\n");
+      expect(seen.join()).not.toContain("hunter");
+    });
+
+    test("replaced while someone types at the start of the body", async () => {
+      const { owner, kim, seen } = await setup("Swap.md");
+      owner.close();
+      await until(() => owner.closed, "owner away");
+      kim.insert(0, "x");
+      await until(() => kim.acks > 1, "ack");
+      owner.doc.transact(() => {
+        owner.delete(0, PROPS.length);
+        owner.insert(0, "---\nsecret: hunter3\n---\n");
+      });
+      const again = await open("Swap.md", owner.doc);
+      await until(() => /x/.test(again.text), "kim's typing");
+      kim.insert(kim.text.length, "end\n");
+      await until(() => again.text.endsWith("abc\nend\n"), "in step");
+      expect(kim.text).toMatch(/^x?abc\nend\n$/);
+      expect(seen.join()).not.toContain("hunter");
+    });
+
+    test("a visitor's own text that looks like properties is just text", async () => {
+      const { owner, kim } = await setup("Yaml.md");
+      kim.insert(0, "---\nexample: 1\n---\n");
+      await until(() => owner.text === PROPS + "---\nexample: 1\n---\nabc\n", "in");
+      owner.insert(owner.text.length, "end\n");
+      await until(() => kim.text === "---\nexample: 1\n---\nabc\nend\n", "still theirs");
+    });
+
+    test("a line across the body closes it instead", async () => {
+      const { owner, kim, seen } = await setup("Rule.md", "abc\n\n---\nend\n");
+      owner.delete(PROPS.length - 1, 1);
+      await until(() => owner.acks > 1, "ack");
+      kim.insert(3, " def");
+      await until(() => owner.text.includes("abc def"), "typed");
+      expect(kim.text).toBe("abc def\n\n---\nend\n");
+      // That line is read as properties now, so these are still refused.
+      kim.insert(7, "\npublish: true");
+      expect((await kim.next("refused")).error).toMatch(/properties/);
+      expect(seen.join()).not.toContain("hunter2");
+    });
+
+    test("joined outside Sink, in a note no room has had", async () => {
+      await put("Cold.md", PROPS.slice(0, -1) + "abc\n");
+      const { id } = await share("Cold.md");
+      expect(((await (await s.app.request(`/api/public/share/${id}`)).json()) as any).content).toBe("abc\n");
+    });
+
+    test("joined outside Sink with the note open, with \\r\\n line ends", async () => {
+      const { kim, page, seen } = await setup("Crlf.md");
+      writeFileSync(join(s.vaultDir, "Crlf.md"), (PROPS.slice(4, -1) + "abc\nmore\n").replaceAll("\n", "\r\n"));
+      expect(await page()).toBe("abc\r\nmore\r\n");
+      await until(() => kim.text === "abc\nmore\n", "kim");
+      expect(seen.join()).not.toContain("hunter2");
+    });
+  });
+
+  test("one image that isn't allowed doesn't take a visitor's offline typing with it", async () => {
+    await put("Part.md", "---\nsecret: x\n---\none two\n![[map.png]]\n");
+    const { id } = await share("Part.md");
+    const owner = await open("Part.md");
+    const kim = await openShare(id, "Kim");
+    kim.close();
+    await until(() => kim.closed, "closed");
+    kim.insert(3, " and a half");
+    kim.delete(0, 1);
+    kim.insert(0, "O");
+    kim.insert(kim.text.length, "before ![[secret.png]] after ![x](other.png)\n![[map.png]]\n");
+    // Brackets around what was there already: only the brackets go.
+    kim.insert(kim.text.indexOf("two") + 3, "]]");
+    kim.insert(kim.text.indexOf("two"), "![[");
+    const again = new Client(kim.doc).connect(`${s.ws}/api/public/share/${id}/live?name=Kim`);
+    clients.push(again);
+    expect((await again.next("refused")).error).toMatch(/images/);
+    const want = "One and a half two\n![[map.png]]\nbefore  after \n![[map.png]]\n";
+    await until(() => again.text === want && owner.text === "---\nsecret: x\n---\n" + want, "the rest kept");
+    again.insert(0, "> ");
+    await save(owner);
+    expect(file("Part.md")).toBe("---\nsecret: x\n---\n> " + want);
+    // Taking one out mustn't leave another.
+    again.insert(0, "![[![[a.png]]b.png]]");
+    await again.next("refused");
+    await until(() => again.text === "> " + want, "undone");
+  });
+
+  test("a client that comes back in the middle of a rename, or after it, gets the note where it went", async () => {
+    await put("Old.md", "abc\n");
+    const { id } = await share("Old.md");
+    const during: Promise<unknown>[] = [];
+    const get = async (url: string, headers = {}) => s.app.request(url, { headers });
+    const results: number[] = [];
+    const fsMove = s.vault.move("Old.md", "New.md");
+    for (let i = 0; i < 30; i++) {
+      during.push(
+        get("/api/live?path=Old.md", { authorization: `Bearer ${s.token}` }).then((r) => results.push(r.status)),
+        get(`/api/public/share/${id}`, { "cf-connecting-ip": `10.0.0.${i}` }).then((r) => results.push(r.status === 200 ? 426 : r.status)),
+      );
+      await new Promise((r) => setImmediate(r));
+    }
+    await fsMove;
+    await Promise.all(during);
+    expect(new Set(results)).toEqual(new Set([426]));
+    const back = await open("Old.md");
+    expect((await back.next("moved")).path).toBe("New.md");
+    back.insert(0, "x");
+    await save(back);
+    expect(file("New.md")).toBe("xabc\n");
+    // Something else is there now: that's what's asked for. And a note that's gone is gone.
+    await put("Old.md", "other\n");
+    expect((await open("Old.md")).text).toBe("other\n");
+    await s.vault.trash("New.md");
+    await s.vault.trash("Old.md");
+    expect((await get("/api/live?path=Old.md", { authorization: `Bearer ${s.token}` })).status).toBe(404);
+    expect((await get(`/api/public/share/${id}`)).status).toBe(404);
+  });
+
+  test("a live save that waits for a room as it closes isn't told the note was deleted", async () => {
+    const { hash } = await put("Closing.md", "abc\n");
+    const c = await open("Closing.md");
+    const room = liveFor(s.vault).room("Closing.md") as any;
+    c.close();
+    await until(() => c.closed, "closed");
+    c.insert(0, "x");
+    const update = Y.encodeStateAsUpdate(c.doc);
+    room.close();
+    expect((await room.saveFallback("Closing.md", "xabc\n", hash, c.doc.guid, update)).hash).toBeTruthy();
+    expect(file("Closing.md")).toBe("xabc\n");
+    const err = await room.saveFallback("Closing.md", "yabc\n", hash, c.doc.guid, update).catch((e: unknown) => e);
+    expect(err.status).toBe(409);
+    expect(err.current.content).toBe("xabc\n");
   });
 
   test("a share link full of readers doesn't keep the owner out", async () => {
