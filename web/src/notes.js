@@ -650,22 +650,26 @@ function renderDrafts() {
 
 /** Breadcrumb, this folder's actions, and tiles for the folders inside it. */
 function renderFolderBar() {
-  // The title already names this folder; the crumbs are the way back up (and places to drop a note).
-  const parts = state.folder ? state.folder.split('/') : [];
-  const item = (path, label, icon, current) =>
-    `<m3e-breadcrumb-item data-crumb="${esc(path)}" data-drop-folder="${esc(path)}"${current ? ' current="page"' : ''}>${ic(icon, 'icon')}${esc(label)}</m3e-breadcrumb-item>`;
-  // Only the way back up: the title names the folder you're in, so it isn't repeated as a last crumb.
-  $('folder-crumbs').innerHTML =
-    item('', 'Notes', 'home', false) + parts.slice(0, -1).map((name, i) => item(parts.slice(0, i + 1).join('/'), name, 'folder', false)).join('');
-  $('folder-crumbs').hidden = !parts.length;
-  const btn = (act, icon, label) =>
-    `<m3e-icon-button data-folder-act="${act}" aria-label="${label}" title="${label}">${ic(icon)}</m3e-icon-button>`;
-  $('folder-actions').innerHTML = state.folder
-    ? btn('new', 'create_new_folder', 'New folder here') +
-      btn('rename', 'drive_file_rename_outline', 'Rename folder') +
-      btn('move', 'drive_file_move', 'Move folder') +
-      btn('delete', 'delete', 'Delete folder')
-    : btn('new', 'create_new_folder', 'New folder');
+  // Only when the folder changes: rebuilt, these have no height for a moment, and a page scrolled to its end would jump.
+  if ($('folder-crumbs').folder !== state.folder) {
+    $('folder-crumbs').folder = state.folder;
+    // The title already names this folder; the crumbs are the way back up (and places to drop a note).
+    const parts = state.folder ? state.folder.split('/') : [];
+    const item = (path, label, icon, current) =>
+      `<m3e-breadcrumb-item data-crumb="${esc(path)}" data-drop-folder="${esc(path)}"${current ? ' current="page"' : ''}>${ic(icon, 'icon')}${esc(label)}</m3e-breadcrumb-item>`;
+    // Only the way back up: the title names the folder you're in, so it isn't repeated as a last crumb.
+    $('folder-crumbs').innerHTML =
+      item('', 'Notes', 'home', false) + parts.slice(0, -1).map((name, i) => item(parts.slice(0, i + 1).join('/'), name, 'folder', false)).join('');
+    $('folder-crumbs').hidden = !parts.length;
+    const btn = (act, icon, label) =>
+      `<m3e-icon-button data-folder-act="${act}" aria-label="${label}" title="${label}">${ic(icon)}</m3e-icon-button>`;
+    $('folder-actions').innerHTML = state.folder
+      ? btn('new', 'create_new_folder', 'New folder here') +
+        btn('rename', 'drive_file_rename_outline', 'Rename folder') +
+        btn('move', 'drive_file_move', 'Move folder') +
+        btn('delete', 'delete', 'Delete folder')
+      : btn('new', 'create_new_folder', 'New folder');
+  }
 
   const children = state.results ? [] : childFolders(state.folder);
   $('folder-tiles').innerHTML = children
@@ -1567,10 +1571,16 @@ function startLive({ expectedGuid, restored, resume } = {}) {
       if (session.guid && dirty()) api.note(screen.path).catch(followMoved(screen.path));
       else if (session.guid) refreshOpenNote();
     },
+    onMoved: (path) => {
+      if (screen.live === session && screen.path !== path) follow(screen.path, path);
+    },
     onUnavailable: () => {
       if (screen.live !== session) return;
       renderPeople($('note-people'), []);
-      if (dirty()) save();
+      if (dirty()) return save();
+      // The failed try left "Reconnecting…" up.
+      const { mtime } = recentRevisions.get(screen.path) ?? {};
+      setStatus(mtime ? `Edited ${relative(mtime)}` : 'Saved');
     },
   });
   return session;

@@ -304,7 +304,8 @@ export function liveSession(opts) {
   function status() {
     if (Date.now() < holdStatus) return;
     if (!connected) return opts.onStatus?.(navigator.onLine ? 'Reconnecting…' : 'Offline, will sync', 'error');
-    opts.onStatus?.(pending() ? 'Saving…' : 'Saved');
+    // Until the first sync, what's typed hasn't gone anywhere yet.
+    if (bound) opts.onStatus?.(pending() ? 'Saving…' : 'Saved');
   }
 
   function send(data) {
