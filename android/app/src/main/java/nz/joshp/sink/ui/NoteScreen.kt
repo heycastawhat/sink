@@ -284,12 +284,14 @@ fun NoteScreen(
     onOpenNote: (String) -> Unit,
     /** Opens the quick switcher. */
     onSwitch: () -> Unit = {},
-    /** For a new note: text to start with, e.g. shared from another app. */
-    initialText: String = "",
+    /** For a new note: its id until it has a file. Text to start with is under it in [SharedFiles.text]. */
+    draftKey: String,
     /** For a new note: photos and PDFs shared from another app (copies in the cache), uploaded and embedded. */
     sharedFiles: List<File> = emptyList(),
     /** Set to this note's save-then-continue, for a list beside it that swaps in another note. */
     flusher: NoteFlusher? = null,
+    /** Told where the note is now, as it's first saved, renamed or moved. */
+    onPath: (String?) -> Unit = {},
     /** The card this note grows out of and shrinks back into (see [morphBounds]). */
     morphKey: String? = null,
     /**
@@ -308,7 +310,6 @@ fun NoteScreen(
     val motion = MaterialTheme.motionScheme
     val snackbar = remember { SnackbarHostState() }
     val store = remember { NoteStore(context) }
-    val draftKey = rememberSaveable { NoteSaver.newDraftKey() }
     val main = remember { Handler(Looper.getMainLooper()) }
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
@@ -320,6 +321,7 @@ fun NoteScreen(
     // Where the note is now (it moves when a new one is first saved, renamed or filed), for the toolbar's name and folder.
     // Kept through a rotation, so a new note's screen carries on in its file.
     var shownPath by rememberSaveable { mutableStateOf(path) }
+    LaunchedEffect(shownPath) { onPath(shownPath) }
     // A new note goes in the folder being browsed, unless it was opened for a specific one. One rebuilt after it was
     // renamed or filed carries on where it went, not where it was opened.
     val ed = remember(path) { Editing(path?.let { shownPath }, draftKey, if (path == null && folder.isEmpty()) vm.state.value.folder else folder) }
@@ -454,16 +456,7 @@ fun NoteScreen(
      */
     suspend fun saveNow(saveContext: Context = context) {
         if (ed.liveMode) return
-        // A new note queued offline that the sync worker has since created: carry on in that file, not a second one.
-        if (ed.path == null && ed.queued != null) {
-            store.takeCreated(ed.key)?.let(store::note)?.let { n ->
-                ed.path = n.path
-                ed.hash = n.hash
-                if (n.content == ed.queued?.text) ed.saved = n.content
-                ed.queued = null
-                shownPath = n.path
-            }
-        }
+        if (ed.path == null && ed.queued != null && ed.adoptCreated(store)) shownPath = ed.path
         // With nothing to send, there is no save call to return the worker's outcome.
         val p = ed.path
         if (p != null && ed.queued != null && !ed.dirty) {
@@ -495,6 +488,7 @@ fun NoteScreen(
                     if (ed.path == null) {
                         ed.path = result.meta.path
                         shownPath = result.meta.path
+                        store.clearPending(ed.draftKey)
                     }
                     ed.hash = result.meta.hash
                     ed.saved = edit.text
@@ -544,7 +538,8 @@ fun NoteScreen(
             store.putPending(it)
             ed.kept = it
         }
-        if (ed.dirty || ed.queued != null) {
+        // Undone while a save of it is on its way, it only differs from the saved text once that's done.
+        if (ed.dirty || ed.queued != null || saveLock.isLocked) {
             val app = context.applicationContext
             NoteSaver.scope.launch(Dispatchers.Main.immediate) {
                 // After any save still in flight, so the hash is the one it got back.
@@ -811,7 +806,7 @@ fun NoteScreen(
         if (path == null) {
             // Rebuilt (a rotation, or back from another note) after this draft was saved or queued: starting blank again
             // under the same key would write over it.
-            val made = (shownPath ?: store.takeCreated(draftKey))?.let(store::note)
+            val made = (shownPath ?: store.created(draftKey))?.let(store::note)
             val queued = store.pending(draftKey)
             if (made != null || queued != null) {
                 if (made != null) {
@@ -849,11 +844,12 @@ fun NoteScreen(
                 val what = failed.singleOrNull()?.let { "“$it”" } ?: "${failed.size} files"
                 scope.launch { snackbar.showSnackbar("Couldn't upload $what. Share again when you're online.") }
             }
-            val start = listOf(initialText.trimEnd(), embeds.joinToString("\n")).filter { it.isNotEmpty() }.joinToString("\n\n")
+            val text = SharedFiles.text(context, draftKey)
+            val start = listOf(if (text.isFile) text.readText().trimEnd() else "", embeds.joinToString("\n")).filter { it.isNotEmpty() }.joinToString("\n\n")
                 .let { if (it.isEmpty()) it else it + "\n" }
             ed.loaded = true
             ed.current = start
-            sharedFiles.forEach(SharedFiles::discard)
+            (sharedFiles + text).forEach(SharedFiles::discard)
             loadedNote = start
             if (start.isNotBlank()) scheduleSave()
             return@LaunchedEffect

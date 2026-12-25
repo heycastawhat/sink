@@ -628,11 +628,8 @@ class NoteStore internal constructor(private val filesDir: File) {
     /** A new note's draft [key] became [path], so its screen can carry on in that file, even rebuilt after it was closed. */
     fun rememberCreated(key: String, path: String) = atomic(File(createdDir, id(key)), path)
 
-    /** Where the draft [key] was saved, once; null if it hasn't been. */
-    fun takeCreated(key: String): String? {
-        val f = File(createdDir, id(key))
-        return f.takeIf { it.isFile }?.readText()?.also { f.delete() }
-    }
+    /** Where the draft [key] was saved; null if it hasn't been. */
+    fun created(key: String): String? = File(createdDir, id(key)).takeIf { it.isFile }?.readText()
 
     fun putPending(p: PendingEdit) = atomic(File(pendingDir, id(p.key)), json.encodeToString(PendingEdit.serializer(), p))
     fun clearPending(key: String) {
@@ -825,7 +822,15 @@ object NoteSaver {
                 api.saveNote(edit.path, edit.text, edit.baseHash, live = edit.live)
             }
             store.saveNote(Note(meta.path, meta.title, meta.hash, edit.text, meta.mtime, meta.pinned, meta.color))
+            val waiting = store.pending(edit.key)
             store.clearSaved(edit)
+            // The same text kept again while this was on its way (leaving, a rotation): a screen rebuilt from that one is
+            // waiting to hear about it, and would save its next edit over the old hash.
+            if (waiting != null && waiting != edit && waiting.text == edit.text) {
+                val saved = QueuedSave.Saved(waiting, meta.path, meta.hash)
+                outcomes[edit.key] = saved
+                scope.launch { _completed.emit(saved) }
+            }
             // Tell the new note's screen which file it is now: one still open behind the worker, or one Android closed before
             // it heard and rebuilds later. Starting blank, that one's next save would go over this file.
             if (edit.path == null) store.rememberCreated(edit.key, meta.path)

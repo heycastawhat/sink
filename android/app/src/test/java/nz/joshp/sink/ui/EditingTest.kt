@@ -4,6 +4,7 @@ import nz.joshp.sink.data.LiveHandoff
 import nz.joshp.sink.data.LiveState
 import nz.joshp.sink.data.Note
 import nz.joshp.sink.data.NoteMeta
+import nz.joshp.sink.data.NoteStore
 import nz.joshp.sink.data.PendingEdit
 import nz.joshp.sink.data.QueuedSave
 import nz.joshp.sink.data.SaveResult
@@ -11,9 +12,35 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class EditingTest {
+    @get:Rule val files = TemporaryFolder()
+
+    @Test fun `a new note the worker made is never left queued to be made again`() {
+        for (typed in listOf("New note", "New note and more")) {
+            val store = NoteStore(files.newFolder())
+            val editing = Editing(null, "draft:1", "").apply {
+                loaded = true
+                current = "New note"
+                queued = pendingEdit()
+            }
+            store.saveNote(Note("New note.md", hash = "h1", content = "New note"))
+            store.rememberCreated("draft:1", "New note.md")
+
+            // Leaving, before the screen has heard of the file.
+            editing.current = typed
+            editing.pendingEdit()?.let(store::putPending)
+            assertTrue(editing.adoptCreated(store))
+
+            assertEquals(null, store.pending("draft:1"))
+            assertEquals(typed.takeIf { it != "New note" }, store.pending("New note.md")?.text)
+            assertEquals("h1", editing.hash)
+        }
+    }
+
     private val path = "Scratch.md"
     private val edit = PendingEdit(path, path, baseHash = "before", text = "Offline edit")
     private val ack = QueuedSave.Saved(edit, path, "after-sync")
