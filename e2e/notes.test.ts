@@ -68,3 +68,18 @@ for (const id of ["classic", "keep", "split", "tabs"]) {
     await layout("classic");
   });
 }
+
+s.it("a change elsewhere redraws the cards without moving the page or taking focus", async () => {
+  const page = await s.browser.open("#/notes/Focus");
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await page.locator('.note-card[data-path="Focus/Note 2.md"]').focus();
+  await page.waitForTimeout(400);
+  const scroll = () => page.evaluate(() => document.getElementById("main")!.scrollTop + scrollY);
+  const before = await scroll();
+  expect(before).toBeGreaterThan(200);
+  await s.sink.note("Focus/Another.md", "# Another");
+  await page.locator('.note-card[data-path="Focus/Another.md"]').waitFor({ state: "attached" });
+  await page.waitForTimeout(300);
+  expect(await focusedCard(page)).toBe("Focus/Note 2.md");
+  expect(await scroll()).toBe(before);
+});

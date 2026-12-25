@@ -437,6 +437,7 @@ document.addEventListener('error', (e) => e.target.matches?.('.note-image') && e
 // Cards that weren't on screen before pop in, one after another; the ones already there stay put, so a live change
 // or a keystroke in search doesn't make the whole grid flash.
 let shownCards = new Set();
+let shownList = null;
 function popInNewCards() {
   const now = new Set();
   let i = 0;
@@ -457,6 +458,7 @@ const cardSizes = new ResizeObserver((entries) => {
   for (const { target, borderBoxSize } of entries) {
     target.style.gridRowEnd = `span ${Math.ceil((borderBoxSize[0].blockSize + margin) / 2)}`;
   }
+  $('notes').style.minHeight = '';
 });
 function masonry() {
   cardSizes.disconnect();
@@ -503,6 +505,10 @@ function renderGrid() {
   $('notes-pinned-head').hidden = !pinned.length;
   $('notes-others-head').hidden = !pinned.length || !others.length;
   const focused = document.activeElement?.closest('#notes-pinned .note-card, #notes-grid .note-card')?.dataset.path;
+  // New cards have no height until they're measured. The same list keeps its place meanwhile; another starts at the top.
+  const showing = JSON.stringify([state.folder, state.q]);
+  root.style.minHeight = showing === shownList && list.length + docs.length ? `${root.offsetHeight}px` : '';
+  shownList = showing;
   $('notes-pinned').innerHTML = pinned.map(cardHtml).join('');
   $('notes-grid').innerHTML = others.map((n) => (isPdf(n.path) ? pdfCardHtml(n) : cardHtml(n))).join('');
   trimClamped($('notes-pinned'));
