@@ -3131,7 +3131,7 @@ m3e-theme[data-dark] {
 
 .crumb {
   /* A path too long for the bar gives up the folders above first. */
-  flex: 0 1000 auto;
+  flex: 0 1 auto;
   min-width: 1.5em;
   overflow: hidden;
   color: var(--md-sys-color-on-surface-variant);
@@ -3145,7 +3145,8 @@ a.crumb:hover {
 }
 
 .crumb.current {
-  flex-shrink: 1;
+  flex-shrink: 0;
+  max-width: 100%;
   color: var(--md-sys-color-on-surface);
   font-weight: 650;
 }

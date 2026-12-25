@@ -118,7 +118,9 @@ s.it("searching from Todos on a wide layout shows the results", async () => {
 
 s.it("a session that ends while Settings is open leads to sign-in, not an empty message", async () => {
   const page = await s.browser.open("#/settings");
-  await page.locator("#calendar-create").waitFor();
+  // Everything Settings loads is in, so the button is what finds out.
+  await page.locator("#connect-tokens .token-row").first().waitFor();
+  await page.locator("#server-info .fact").first().waitFor();
   await page.context().clearCookies();
   await page.locator("#calendar-create").click();
   await page.locator("#login").waitFor();
