@@ -110,15 +110,14 @@ const EMBED =
 
 /** What a note embeds (![[name]] or ![](name)): all a public page may fetch besides the note itself. */
 export function embedsOf(content: string): Set<string> {
-  return new Set(
-    [...content.matchAll(EMBED)].map((m) => {
-      let ref = (m[1] ?? m[2] ?? m[3] ?? "").trim();
-      try {
-        ref = decodeURIComponent(ref);
-      } catch {}
-      return ref.replace(/^(\.{1,2}\/)+/, "");
-    }),
-  );
+  return new Set([...content.matchAll(EMBED)].map(embedded));
+}
+function embedded(m: RegExpMatchArray): string {
+  let ref = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+  try {
+    ref = decodeURIComponent(ref);
+  } catch {}
+  return ref.replace(/^(\.{1,2}\/)+/, "");
 }
 
 /**
@@ -214,7 +213,7 @@ export function publicShareRoutes(spaces: () => Space[]) {
   const allowFor = (db: Database, shareId: string) => {
     // What this visitor took out themselves may go back in: they're moving an image, or undoing.
     const removed = new Set<string>();
-    return (before: string, after: string, hidden: number) => {
+    const allow = (before: string, after: string, hidden: number) => {
       if (changesProperties(before, after, hidden)) return "the text can't change the note's properties";
       const embeds = allowedEmbeds(db, shareId, before);
       const left = new Set([...embedsOf(after)].map((e) => e.toLowerCase()));
@@ -222,6 +221,13 @@ export function publicShareRoutes(spaces: () => Space[]) {
       for (const e of embedsOf(before)) if (!left.has(e.toLowerCase())) removed.add(e.toLowerCase());
       return null;
     };
+    const notAllowed = (before: string, after: string): [number, number][] => {
+      const embeds = allowedEmbeds(db, shareId, before);
+      return [...after.matchAll(EMBED)]
+        .filter((m) => !embeds.has(embedded(m).toLowerCase()) && !removed.has(embedded(m).toLowerCase()))
+        .map((m) => [m.index, m.index + m[0].length]);
+    };
+    return { allow, notAllowed };
   };
 
   // An editable link's visitor pasting or dropping an image: it goes in attachments/ under a name nobody else's file
@@ -275,7 +281,7 @@ export function publicShareRoutes(spaces: () => Space[]) {
       name: name || "Viewer",
       view: "body",
       editor: !!share.editable && !!name,
-      allow: allowFor(db, id),
+      ...allowFor(db, id),
       shareId: id,
       // Who edited last, for the owner's share dialog (as a PUT records it), at most once a minute.
       onEdit: () => {

@@ -886,6 +886,34 @@ describe("live editing", () => {
     });
   });
 
+  test("one image that isn't allowed doesn't take a visitor's offline typing with it", async () => {
+    await put("Part.md", "---\nsecret: x\n---\none two\n![[map.png]]\n");
+    const { id } = await share("Part.md");
+    const owner = await open("Part.md");
+    const kim = await openShare(id, "Kim");
+    kim.close();
+    await until(() => kim.closed, "closed");
+    kim.insert(3, " and a half");
+    kim.delete(0, 1);
+    kim.insert(0, "O");
+    kim.insert(kim.text.length, "before ![[secret.png]] after ![x](other.png)\n![[map.png]]\n");
+    // Brackets around what was there already: only the brackets go.
+    kim.insert(kim.text.indexOf("two") + 3, "]]");
+    kim.insert(kim.text.indexOf("two"), "![[");
+    const again = new Client(kim.doc).connect(`${s.ws}/api/public/share/${id}/live?name=Kim`);
+    clients.push(again);
+    expect((await again.next("refused")).error).toMatch(/images/);
+    const want = "One and a half two\n![[map.png]]\nbefore  after \n![[map.png]]\n";
+    await until(() => again.text === want && owner.text === "---\nsecret: x\n---\n" + want, "the rest kept");
+    again.insert(0, "> ");
+    await save(owner);
+    expect(file("Part.md")).toBe("---\nsecret: x\n---\n> " + want);
+    // Taking one out mustn't leave another.
+    again.insert(0, "![[![[a.png]]b.png]]");
+    await again.next("refused");
+    await until(() => again.text === "> " + want, "undone");
+  });
+
   test("a share link full of readers doesn't keep the owner out", async () => {
     await put("Popular.md", "x\n");
     const { id } = await share("Popular.md");

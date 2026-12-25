@@ -68,6 +68,8 @@ export type Peer = {
   cursor: Cursor | null;
   /** Checks a share client's change: an error message, or null if it may go in. */
   allow?: (before: string, after: string, hidden: number) => string | null;
+  /** Where in `after` the parts are that make `allow` refuse it, if it's down to parts. */
+  notAllowed?: (before: string, after: string) => [from: number, to: number][];
   shareId?: string;
   onEdit?: () => void;
   budget: { start: number; count: number };
@@ -224,6 +226,19 @@ function shiftDelta(delta: Delta, by: number): Delta {
   const rest = lead ? delta.slice(1) : delta;
   return lead + by > 0 ? [{ retain: lead + by }, ...rest] : rest;
 }
+/** What `delta` put into `ranges` of the text it made, last first. */
+function inserted(delta: Delta, ranges: [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  let at = 0;
+  for (const step of delta) {
+    if ("delete" in step) continue;
+    const end = at + ("insert" in step ? step.insert.length : step.retain);
+    if ("insert" in step) for (const [from, to] of ranges) if (from < end && to > at) out.push([Math.max(from, at), Math.min(to, end)]);
+    at = end;
+  }
+  return out.reverse();
+}
+const peerRefused = (peer: Peer, error: string) => peer.send(JSON.stringify({ t: "refused", error }));
 const firstChange = (delta: Delta) => (delta[0] && "retain" in delta[0] ? delta[0].retain : 0);
 const isPeer = (origin: unknown): origin is Peer => typeof origin === "object" && origin !== null && "conn" in origin;
 
@@ -513,11 +528,24 @@ export class Room {
     const gap = fm && frontmatterLength(this.str) === fm && this.bodyStr && this.str[fm - 1] !== "\n" ? "\n" : "";
     const full = this.str.slice(0, fm) + gap + this.bodyStr;
     const refused = full.length > MAX_NOTE_BYTES ? "note too large" : (origin.allow?.(this.str, full, fm) ?? null);
-    if (refused) return this.refuse(origin, this.body!, this.bodyStr, before, refused);
+    // A visitor back from offline sends all they typed as one change: only what they added to the refused parts goes.
+    let cut: [number, number][] = [];
+    if (refused) {
+      const start = fm + gap.length;
+      cut = inserted(shiftDelta(delta, start), origin.notAllowed?.(this.str, full) ?? []);
+      let left = full;
+      for (const [from, to] of cut) left = left.slice(0, from) + left.slice(to);
+      const nothingElse = left.replace(/\s/g, "") === this.str.replace(/\s/g, "");
+      if (!cut.length || nothingElse || left.length > MAX_NOTE_BYTES || origin.allow?.(this.str, left, fm)) return this.refuse(origin, this.body!, this.bodyStr, before, refused);
+      peerRefused(origin, refused);
+      const body = this.body!;
+      queueMicrotask(() => body.transact(() => cut.forEach(([from, to]) => textOf(body).delete(from - start, to - from)), REVERT));
+    }
     this.editingAs = origin.principal;
     this.doc.transact(() => {
       if (gap) this.text.insert(fm, gap);
       this.text.applyDelta(shiftDelta(delta, fm + gap.length));
+      for (const [from, to] of cut) this.text.delete(from, to - from);
     }, BRIDGE);
     this.editingAs = null;
     // It made the properties whole: what closes them is no longer part of the body.
@@ -527,7 +555,7 @@ export class Room {
 
   /** Undoes a change that isn't allowed, for everyone (as soon as the change that made it has finished). */
   private refuse(peer: Peer, doc: Y.Doc, now: string, before: string, error: string) {
-    peer.send(JSON.stringify({ t: "refused", error }));
+    peerRefused(peer, error);
     const undo = diffDelta(now, before);
     queueMicrotask(() => doc.transact(() => textOf(doc).applyDelta(undo), REVERT));
   }
