@@ -319,6 +319,7 @@ export function realDate(d: string): boolean {
   const t = new Date(Date.UTC(y, m - 1, day));
   return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === day;
 }
+const clockTime = z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/);
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(realDate);
 
 /** Month arithmetic the way Tasks (moment) does it: the 31st plus a month is the last day of a short month. */
@@ -465,13 +466,13 @@ const editBody = z.object({
   raw: z.string().max(10_000),
   text: z.string().trim().min(1).max(2000).optional(),
   due: isoDate.nullable().optional(),
-  time: z.string().regex(/^\d{1,2}:\d{2}$/).nullable().optional(),
+  time: clockTime.nullable().optional(),
   status: z.enum(["open", "done", "cancelled"]).optional(),
 });
 const addBody = z.object({
   text: z.string().trim().min(1).max(2000),
   due: isoDate.optional(),
-  time: z.string().regex(/^\d{1,2}:\d{2}$/).optional(),
+  time: clockTime.optional(),
   path: z.string().max(1024).optional(),
   // Read a date, time or repeat off the end of the text ("call mum tomorrow 6pm") when none is given.
   natural: z.boolean().optional(),

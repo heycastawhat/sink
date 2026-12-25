@@ -2279,6 +2279,9 @@ describe("todos", () => {
     expect((await send(token, "POST", "/api/todos/toggle", { path: "Home.md", line: 0, raw: "# Home", done: true })).status).toBe(400);
     // A day the month doesn't have is refused, not written as 📅 2026-02-31.
     expect((await send(token, "POST", "/api/todos/edit", { path: "Home.md", line: 3, raw: edited.raw, due: "2026-02-31" })).status).toBe(400);
+    // So is a time no clock has: the todo would never remind.
+    expect((await send(token, "POST", "/api/todos/edit", { path: "Home.md", line: 3, raw: edited.raw, time: "25:99" })).status).toBe(400);
+    expect((await send(token, "POST", "/api/todos", { text: "x", due: "2026-11-01", time: "9:60" })).status).toBe(400);
   });
 
   test("priority, start and scheduled dates; cancelling", () => {
