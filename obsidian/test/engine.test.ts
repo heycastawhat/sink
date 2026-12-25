@@ -460,9 +460,10 @@ test("a server that takes a request and never answers counts as offline, and the
   let hung: string | null = "/api/notes?brief=true";
   const http = bridge(s, (req) => (hung && req.url.endsWith(hung) ? new Promise<void>(() => {}) : undefined));
   const local = new DirLocal();
-  const engine = new SyncEngine(local, new SinkApi("https://sink.test", s.token, http, undefined, 20), emptyState());
+  const state = emptyState();
+  const sync = (timeoutMs?: number) => new SyncEngine(local, new SinkApi("https://sink.test", s.token, http, undefined, timeoutMs), state).sync();
   local.edit("a.md", "a");
-  expect((await engine.sync()).offline).toBe(true);
+  expect((await sync(20)).offline).toBe(true);
   hung = null;
-  expect(await engine.sync()).toMatchObject({ offline: false, pushed: 1 });
+  expect(await sync()).toMatchObject({ offline: false, pushed: 1 });
 });
