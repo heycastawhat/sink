@@ -165,7 +165,7 @@ fun noteTint(color: String?, base: Color = MaterialTheme.colorScheme.surfaceCont
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: String) -> Unit, onSettings: () -> Unit) {
+fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: String) -> Unit, onNewTodo: () -> Unit, onSettings: () -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
     val queuedEdits by vm.queuedEdits.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.refresh() }
@@ -522,6 +522,7 @@ fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: Stri
                 state.folder,
                 snackbar,
                 onNewNote = onNew,
+                onNewTodo = onNewTodo,
                 onOpen = onOpen,
                 modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(bottom = TOOLBAR_BOTTOM - 16.dp + 4.dp),
             )

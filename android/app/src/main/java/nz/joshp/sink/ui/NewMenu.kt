@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -50,12 +51,12 @@ fun NewMenuFab(
     folder: String,
     snackbar: SnackbarHostState,
     onNewNote: (text: String) -> Unit,
+    onNewTodo: () -> Unit,
     onOpen: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
-    var todo by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf(false) }
     var templating by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
@@ -95,7 +96,7 @@ fun NewMenuFab(
             text = { Text("From template") },
         )
         FloatingActionButtonMenuItem(
-            onClick = { pick { todo = true } },
+            onClick = { pick(onNewTodo) },
             icon = { Icon(Icons.Outlined.AddTask, null) },
             text = { Text("Todo") },
         )
@@ -137,15 +138,6 @@ fun NewMenuFab(
             onDismiss = { templating = false },
         )
     }
-    if (todo) {
-        TodoDialog(
-            onAdd = { text, due ->
-                todo = false
-                scope.launch { snackbar.showSnackbar(vm.addTodo(text, due, null) ?: "Added to Todo.md") }
-            },
-            onDismiss = { todo = false },
-        )
-    }
     if (naming) {
         NameDialog(
             title = if (folder.isEmpty()) "New folder" else "New folder in ${folder.substringAfterLast('/')}",
@@ -171,8 +163,8 @@ fun TodoDialog(
 ) {
     val haptics = rememberHaptics()
     var pickDate by remember { mutableStateOf(false) }
-    var text by remember { mutableStateOf("") }
-    var due by remember { mutableStateOf<LocalDate?>(null) }
+    var text by rememberSaveable { mutableStateOf("") }
+    var due by rememberSaveable { mutableStateOf<LocalDate?>(null) }
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("New todo") },

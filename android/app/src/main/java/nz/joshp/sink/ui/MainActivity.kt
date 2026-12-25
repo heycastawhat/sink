@@ -17,6 +17,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.graphics.Color
@@ -86,7 +87,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -147,7 +150,22 @@ private val NoteTargetSaver = listSaver<NoteTarget?, String>(
     },
 )
 
+/**
+ * What was asked for from outside the app: a note to open, the new-todo dialog, a sign-in to finish. In a view model so
+ * that a rotation neither forgets it nor stops the work that leads to it (copying a shared file, clipping a link).
+ */
+internal class Asked : ViewModel() {
+    val openNote = mutableStateOf<NoteTarget?>(null)
+    val addingTodo = mutableStateOf(false)
+    val addTodoBusy = mutableStateOf(false)
+    val addTodoError = mutableStateOf<String?>(null)
+    val signingIn = mutableStateOf(false)
+    val signInError = mutableStateOf<String?>(null)
+}
+
 class MainActivity : ComponentActivity() {
+    private val asked: Asked by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -160,8 +178,8 @@ class MainActivity : ComponentActivity() {
         // Only once: a rotation recreates the activity, and Recents relaunches it, with the same intent.
         val fresh = savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
         if (fresh) openNote.value = noteTarget(intent)
-        addingTodo.value = fresh && intent.getBooleanExtra(EXTRA_NEW_TODO, false)
         if (fresh) {
+            addingTodo.value = intent.getBooleanExtra(EXTRA_NEW_TODO, false)
             handleSharedFiles(intent)
             handleSharedLink(intent)
         }
@@ -229,16 +247,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val signingIn = mutableStateOf(false)
-    private val signInError = mutableStateOf<String?>(null)
+    private val signingIn get() = asked.signingIn
+    private val signInError get() = asked.signInError
 
     // A note route from a todo reminder, the Take a note tile or widget, or text and files shared from another app.
-    private val openNote = mutableStateOf<NoteTarget?>(null)
+    private val openNote get() = asked.openNote
 
-    // The new-todo dialog, asked for by the Add todo tile or widget.
-    private val addingTodo = mutableStateOf(false)
-    private val addTodoBusy = mutableStateOf(false)
-    private val addTodoError = mutableStateOf<String?>(null)
+    // The new-todo dialog, asked for by the Add todo tile or widget, or the New menu.
+    private val addingTodo get() = asked.addingTodo
+    private val addTodoBusy get() = asked.addTodoBusy
+    private val addTodoError get() = asked.addTodoError
 
     /**
      * Sends the new todo. The dialog stays up until the server has it, and on failure keeps its text and says why. It runs in
@@ -252,8 +270,8 @@ class MainActivity : ComponentActivity() {
         app.appScope.launch {
             val result = vm.tryAddTodo(text, due, null)
             addTodoBusy.value = false
-            // The activity was recreated meanwhile (so the dialog has gone): a toast is the only place left to say so.
-            val gone = isDestroyed || isFinishing
+            // The app was closed meanwhile (and the dialog with it): a toast is the only place left to say so.
+            val gone = isFinishing
             result.onSuccess {
                 addingTodo.value = false
                 android.widget.Toast.makeText(app, it ?: "Added to Todo.md", android.widget.Toast.LENGTH_SHORT).show()
@@ -309,11 +327,12 @@ class MainActivity : ComponentActivity() {
         val url = sharedLink(intent) ?: return
         val fallback = sharedText(intent)
         android.widget.Toast.makeText(this, "Clipping…", android.widget.Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val session = (application as SinkApp).settings.session.first()
+        val app = application as SinkApp
+        asked.viewModelScope.launch {
+            val session = app.settings.session.first()
             val result = if (session == null) Result.failure(Exception("Signed out")) else runCatching { Api(session).clipUrl(url) }
             result.onSuccess { openNote.value = NoteTarget(it.path) }.onFailure {
-                android.widget.Toast.makeText(this@MainActivity, "Couldn't clip: ${it.message}", android.widget.Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(app, "Couldn't clip: ${it.message}", android.widget.Toast.LENGTH_LONG).show()
                 openNote.value = NoteTarget(null, text = fallback)
             }
         }
@@ -331,8 +350,14 @@ class MainActivity : ComponentActivity() {
         val uris = SharedFiles.uris(intent)
         if (uris.isEmpty()) return
         val text = sharedText(intent)
-        lifecycleScope.launch {
-            val files = withContext(Dispatchers.IO) { SharedFiles.copy(applicationContext, uris) }
+        val app = application
+        asked.viewModelScope.launch {
+            val files = withContext(Dispatchers.IO) { SharedFiles.copy(app, uris) }
+            val missed = uris.size - files.size
+            if (missed > 0) {
+                val what = if (uris.size == 1) "the file" else "$missed of ${uris.size} files"
+                android.widget.Toast.makeText(app, "Couldn't read $what", android.widget.Toast.LENGTH_LONG).show()
+            }
             if (files.isNotEmpty() || text.isNotEmpty()) openNote.value = NoteTarget(null, text = text, files = files)
         }
     }
@@ -351,10 +376,12 @@ class MainActivity : ComponentActivity() {
     private fun handleSignIn(intent: Intent) {
         val uri = intent.data
         if (!SignIn.isCallback(uri)) return
-        lifecycleScope.launch {
-            val settings = (application as SinkApp).settings
+        val settings = (application as SinkApp).settings
+        asked.viewModelScope.launch {
             // Signed in another way since: an old browser tab mustn't swap the account.
             if (settings.session() != null) return@launch
+            // The same intent again after a rotation.
+            if (signingIn.value) return@launch
             signingIn.value = true
             signInError.value = null
             signInError.value = SignIn.complete(settings, uri!!)
@@ -560,6 +587,7 @@ class MainActivity : ComponentActivity() {
                             notesVm,
                             onOpen = { if (on("notes") && it != beside?.path) open(NoteTarget(it, from = morph.take())) },
                             onNew = { text -> if (on("notes")) open(NoteTarget(null, folder = notesVm.state.value.folder, text = text)) },
+                            onNewTodo = { addingTodo.value = true },
                             onSettings = { flusher.flush { nav.navigate("settings") } },
                         )
                     }
