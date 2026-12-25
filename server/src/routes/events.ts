@@ -40,7 +40,8 @@ export function eventRoutes(vault: Vault, active: (tokenId: string) => boolean, 
         open = false;
       });
       const last = Number(c.req.header("last-event-id") || c.req.query("since") || Infinity);
-      for (const m of moves) if (m.id > last) send(m.e, m.id);
+      // Not to a limited token: a note may have been made private since. Only signed-in apps have a note open anyway.
+      if (!limited) for (const m of moves) if (m.id > last) send(m.e, m.id);
       await stream.writeSSE({ event: "ready", data: "{}", id: String(id) });
       try {
         while (open && active(c.get("tokenId"))) {
