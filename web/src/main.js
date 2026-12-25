@@ -309,6 +309,7 @@ function applyRoute() {
   }
   const viewChanged = route.view !== state.view;
   state.view = route.view;
+  if (viewChanged) clearTimeout(searchTimer);
   // A note's address has no folder in it: the grid beside or behind it (Keep, Split, Tabs' Home) stays where it was.
   if (!route.note) state.folder = route.folder;
   renderChrome();
@@ -417,17 +418,21 @@ $('search').addEventListener('input', () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     state.q = $('search').value.trim();
+    if (state.q && state.view !== 'notes') showResults();
     notes.setQuery(state.q);
   }, 220);
 });
-// A tag in the sidebar: search for it from the top of Notes.
+/** From Todos, Trash or Settings (the wide layouts' search bar is always there) to Notes, where results show. */
+function showResults() {
+  // Already Notes as far as the route goes, or arriving there would clear the search.
+  state.view = 'notes';
+  location.hash = '#/notes';
+}
 /** A tag in the sidebar or the details panel: search for it from the top of Notes. */
 function searchTag(tag) {
   const q = `#${tag}`;
   $('search').value = state.q = q;
-  // From Todos, Trash or Settings: already Notes as far as the route goes, or arriving there would clear the search.
-  state.view = 'notes';
-  location.hash = '#/notes';
+  showResults();
   notes.setQuery(q);
 }
 $('nav-tags').addEventListener('click', (e) => {

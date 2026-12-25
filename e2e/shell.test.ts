@@ -101,3 +101,17 @@ s.it("opening Settings after the session ended goes to the sign-in screen", asyn
   await page.evaluate(() => (location.hash = "#/settings"));
   await page.locator("#login").waitFor();
 });
+
+s.it("searching from Todos on a wide layout shows the results", async () => {
+  await s.sink.note("Zebra.md", "# Zebra\n\nstripes\n");
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "keep", layoutChosen: true } });
+  const page = await s.browser.open("#/todos");
+  await page.locator("#top-search #search").click();
+  await page.keyboard.type("zebr", { delay: 30 });
+  await page.locator(".note-card", { hasText: "Zebra" }).waitFor();
+  // Still in the box, so typing carries on.
+  await page.keyboard.type("a");
+  expect(await page.locator("#search").inputValue()).toBe("zebra");
+  expect(await page.evaluate(() => location.hash)).toBe("#/notes");
+  await s.sink.api("/prefs", { method: "PATCH", json: { layout: "classic" } });
+});
