@@ -645,7 +645,15 @@ export class Room {
 
   async saveFallback(path: string, content: string, baseHash: string, guid: string, update: Uint8Array, keepVersion?: boolean): Promise<NoteMeta> {
     while (this.saving) await this.saving;
-    if (this.closed || path !== this.path) throw new VaultError(409, "note changed since it was read");
+    if (this.closed || path !== this.path) {
+      // Closed (or renamed) while this waited: with the current note, as any other conflict, or it reads as deleted.
+      const current = await this.hub.vault.read(path).catch((err: unknown) => {
+        if (err instanceof VaultError && err.status === 404) throw new VaultError(409, "note was deleted");
+        throw err;
+      });
+      if (current.hash === baseHash) return (await this.hub.open(path)).saveFallback(path, content, baseHash, guid, update, keepVersion);
+      throw new VaultError(409, "note changed since it was read", current);
+    }
     const write = this.writeFallback(path, content, baseHash, guid, update, keepVersion);
     this.saving = write.then(() => {}, () => {});
     try {
@@ -862,6 +870,8 @@ export class Room {
 export class LiveHub {
   private rooms = new Map<string, Room>();
   private opening = new Map<string, Promise<Room>>();
+  /** Where notes were moved to lately, for clients still asking for the old path. */
+  private moves = new Map<string, string>();
   stopping = false;
 
   constructor(readonly vault: Vault) {
@@ -874,6 +884,8 @@ export class LiveHub {
 
   private onEvent(e: VaultEvent) {
     if (e.type === "note.moved") {
+      this.moves.set(e.from, e.path);
+      if (this.moves.size > 1000) this.moves.delete(this.moves.keys().next().value!);
       this.vault.db.query("DELETE FROM live_docs WHERE path = ?").run(e.path);
       this.vault.db.query("UPDATE live_docs SET path = ? WHERE path = ?").run(e.path, e.from);
       const room = this.rooms.get(e.from);
@@ -946,6 +958,19 @@ export class LiveHub {
     return opening;
   }
 
+  /** Where the note at `path` is now: there, or where it was just moved to (or is being moved to right now). */
+  async locate(path: string): Promise<string> {
+    path = cleanPath(path, "note");
+    await this.vault.settled(path);
+    for (const seen = new Set<string>(); ; ) {
+      const err = await this.vault.read(path).then(() => null, (err) => err);
+      if (!err) return path;
+      const to = this.moves.get(path);
+      if (!(err instanceof VaultError && err.status === 404) || !to || seen.has(to)) throw err;
+      seen.add((path = to));
+    }
+  }
+
   /**
    * How much of the start of a note its share link leaves out: its properties, and what's left of them if an edit broke
    * their block. The last room to have the note knows where they ended, or can work it out if the file changed since.
@@ -1007,7 +1032,7 @@ export const liveSocket = {
  * Upgrades the request to a live socket in `room`. A plain GET (no upgrade) gets 426: the client asks that way after a
  * socket fails, to tell "live editing is here, the connection dropped" from a refusal.
  */
-export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, "send" | "close">, active: () => boolean = () => true) {
+export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, "send" | "close">, active: () => boolean = () => true, asked = room.path) {
   const server = c.env as Server<SocketData> | undefined;
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket" || typeof server?.upgrade !== "function")
     return c.json({ error: "live editing needs a WebSocket" }, 426);
@@ -1016,6 +1041,8 @@ export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, 
     open(ws) {
       try {
         peer = room.join({ ...init, send: (d) => void (active() ? ws.send(d) : ws.close()), close: () => ws.close() });
+        // Renamed while the client was away.
+        if (init.view === "full" && room.path !== asked) peer.send(JSON.stringify({ t: "moved", path: room.path }));
       } catch (err) {
         if (!(err instanceof LiveError)) throw err;
         ws.send(JSON.stringify({ t: "refused", error: err.message, status: err.status }));
@@ -1035,7 +1062,7 @@ export function liveSocketResponse(c: Context, room: Room, init: Omit<PeerInit, 
 export async function signedInSocket(c: Context, vault: Vault, subject: string, name: string, publicUrls: string[], active: () => boolean) {
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
     // A browser can't see why its socket was refused, so a note deleted meanwhile has to answer 404 here.
-    const err = await vault.read(c.req.query("path") ?? "").then(() => null, (err) => err);
+    const err = await liveFor(vault).locate(c.req.query("path") ?? "").then(() => null, (err) => err);
     if (err && !(err instanceof VaultError)) throw err;
     return err ? c.json({ error: err.message }, err.status) : c.json({ error: "live editing needs a WebSocket" }, 426);
   }
@@ -1043,11 +1070,17 @@ export async function signedInSocket(c: Context, vault: Vault, subject: string, 
   const origin = c.req.header("origin");
   if (!c.req.header("authorization") && !(origin && publicUrls.includes(origin))) return c.json({ error: "cross-origin request refused" }, 403);
   let room: Room;
+  let asked: string;
   try {
-    room = await liveFor(vault).open(c.req.query("path") ?? "");
+    asked = cleanPath(c.req.query("path") ?? "", "note");
+    const hub = liveFor(vault);
+    room = await hub.open(asked).catch(async (err) => {
+      if (err instanceof VaultError && err.status === 404) return hub.open(await hub.locate(asked));
+      throw err;
+    });
   } catch (err) {
     if (err instanceof LiveError || err instanceof VaultError) return c.json({ error: err.message }, err.status);
     throw err;
   }
-  return liveSocketResponse(c, room, { principal: `owner:${subject}`, name, view: "full", editor: true }, active);
+  return liveSocketResponse(c, room, { principal: `owner:${subject}`, name, view: "full", editor: true }, active, asked);
 }

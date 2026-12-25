@@ -914,6 +914,53 @@ describe("live editing", () => {
     await until(() => again.text === "> " + want, "undone");
   });
 
+  test("a client that comes back in the middle of a rename, or after it, gets the note where it went", async () => {
+    await put("Old.md", "abc\n");
+    const { id } = await share("Old.md");
+    const during: Promise<unknown>[] = [];
+    const get = async (url: string, headers = {}) => s.app.request(url, { headers });
+    const results: number[] = [];
+    const fsMove = s.vault.move("Old.md", "New.md");
+    for (let i = 0; i < 30; i++) {
+      during.push(
+        get("/api/live?path=Old.md", { authorization: `Bearer ${s.token}` }).then((r) => results.push(r.status)),
+        get(`/api/public/share/${id}`, { "cf-connecting-ip": `10.0.0.${i}` }).then((r) => results.push(r.status === 200 ? 426 : r.status)),
+      );
+      await new Promise((r) => setImmediate(r));
+    }
+    await fsMove;
+    await Promise.all(during);
+    expect(new Set(results)).toEqual(new Set([426]));
+    const back = await open("Old.md");
+    expect((await back.next("moved")).path).toBe("New.md");
+    back.insert(0, "x");
+    await save(back);
+    expect(file("New.md")).toBe("xabc\n");
+    // Something else is there now: that's what's asked for. And a note that's gone is gone.
+    await put("Old.md", "other\n");
+    expect((await open("Old.md")).text).toBe("other\n");
+    await s.vault.trash("New.md");
+    await s.vault.trash("Old.md");
+    expect((await get("/api/live?path=Old.md", { authorization: `Bearer ${s.token}` })).status).toBe(404);
+    expect((await get(`/api/public/share/${id}`)).status).toBe(404);
+  });
+
+  test("a live save that waits for a room as it closes isn't told the note was deleted", async () => {
+    const { hash } = await put("Closing.md", "abc\n");
+    const c = await open("Closing.md");
+    const room = liveFor(s.vault).room("Closing.md") as any;
+    c.close();
+    await until(() => c.closed, "closed");
+    c.insert(0, "x");
+    const update = Y.encodeStateAsUpdate(c.doc);
+    room.close();
+    expect((await room.saveFallback("Closing.md", "xabc\n", hash, c.doc.guid, update)).hash).toBeTruthy();
+    expect(file("Closing.md")).toBe("xabc\n");
+    const err = await room.saveFallback("Closing.md", "yabc\n", hash, c.doc.guid, update).catch((e: unknown) => e);
+    expect(err.status).toBe(409);
+    expect(err.current.content).toBe("xabc\n");
+  });
+
   test("a share link full of readers doesn't keep the owner out", async () => {
     await put("Popular.md", "x\n");
     const { id } = await share("Popular.md");

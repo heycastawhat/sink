@@ -159,11 +159,23 @@ export function publicShareRoutes(spaces: () => Space[]) {
     }
     return null;
   };
-  const shared = async (id: string) => {
+  /** `use` on a share's note; once more if the note was being renamed just then, when it's at neither path for a moment. */
+  const here = async <T>(id: string, use: (found: NonNullable<ReturnType<typeof find>>) => Promise<T>): Promise<T | null> => {
     const found = find(id);
     if (!found) return null;
     try {
-      return { ...found, note: await found.vault.read(found.share.path) };
+      return await use(found);
+    } catch (err) {
+      if (!(err instanceof VaultError && err.status === 404)) throw err;
+      await found.vault.settled(found.share.path);
+      const now = find(id);
+      if (!now || now.share.path === found.share.path) throw err;
+      return use(now);
+    }
+  };
+  const shared = async (id: string) => {
+    try {
+      return await here(id, async (found) => ({ ...found, note: await found.vault.read(found.share.path) }));
     } catch (err) {
       if (err instanceof VaultError) return null;
       throw err;
@@ -261,18 +273,16 @@ export function publicShareRoutes(spaces: () => Space[]) {
   // Live: everyone on the link sees changes as they're made. A visitor who gave a name can edit, if the link allows it.
   app.get("/share/:id/live", async (c) => {
     const id = c.req.param("id");
-    let found = find(id);
-    if (!found) return c.json({ error: "not found" }, 404);
-    let room: Room;
+    let room: Room | null;
     try {
-      room = await liveFor(found.vault).open(found.share.path);
+      room = await here(id, ({ vault, share }) => liveFor(vault).open(share.path));
     } catch (err) {
       if (err instanceof LiveError || err instanceof VaultError) return c.json({ error: "not found" }, 404);
       throw err;
     }
     // Stopped, or made read-only, while the note was opening: nobody in the room yet to be told.
-    found = find(id);
-    if (!found) return c.json({ error: "not found" }, 404);
+    const found = find(id);
+    if (!room || !found) return c.json({ error: "not found" }, 404);
     const { db, share } = found;
     const name = (c.req.query("name") ?? "").trim().slice(0, 60);
     let recorded = 0;
