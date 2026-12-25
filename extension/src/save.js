@@ -1,3 +1,9 @@
+export const fileName = (path) => path.split('/').pop().replace(/\.md$/i, '');
+export const folderOf = (path) => path.split('/').slice(0, -1).join('/');
+
+/** The new note that keeps `text` when it can't be saved to the note it's from. */
+export const copyOf = (note, text) => ({ folder: folderOf(note.path), title: `${fileName(note.path).slice(0, 189)} (conflict)`, content: text });
+
 /** What a new note is called: its first heading, or its first line. */
 export function titleOf(text) {
   const heading = /^#\s+(.+)$/m.exec(text)?.[1];
@@ -37,7 +43,12 @@ export async function sendDrafts() {
   };
   for (const [key, { text, ...note }] of await drafts(cfg.server)) {
     try {
-      if (note.path) await putNote(api, note, text);
+      if (note.path)
+        await putNote(api, note, text).catch((err) => {
+          // Private now, so this token will never be let at it.
+          if (err.status !== 404) throw err;
+          return api('/notes', { method: 'POST', body: { ...copyOf(note, text), client_id: key } });
+        });
       else {
         const made = await api('/notes', { method: 'POST', body: { folder: cfg.folder, title: titleOf(text), content: text, client_id: note.id } });
         // Made by an earlier try, with what was written by then.

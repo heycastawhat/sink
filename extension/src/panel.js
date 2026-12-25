@@ -11,7 +11,7 @@ import { createEditor } from '../../web/src/editor.js';
 import { decodeLink, normalizeLineEndings } from '../../web/src/util.js';
 import { demoApi } from './demo.js';
 import { grab } from './grab.js';
-import { drafts, putNote, sendDrafts, titleOf } from './save.js';
+import { copyOf, drafts, fileName, folderOf, putNote, sendDrafts, titleOf } from './save.js';
 import './panel.css';
 
 const $ = (id) => document.getElementById(id);
@@ -136,8 +136,6 @@ async function signOut(expired = false) {
 
 // ---------- notes ----------
 
-const fileName = (path) => path.split('/').pop().replace(/\.md$/i, '');
-const folderOf = (path) => path.split('/').slice(0, -1).join('/');
 const blank = (text) => !text.replace(/(^|\s)\/[\w-]*$/, '').replace(/^#+[ \t]*$/gm, '').trim();
 
 async function loadNotes() {
@@ -240,7 +238,17 @@ async function flush() {
   if (timer || saving) await save();
   if (!editor) return true;
   const text = editor.getText();
-  return text === note.saved || (!note.path && blank(text));
+  if (text === note.saved || (!note.path && blank(text))) return true;
+  // The server won't take this note's text (see doSave), and never will: leaving it makes a copy, or there'd be no way out.
+  if (!note.refused) return false;
+  try {
+    const copy = await api('/notes', { method: 'POST', body: copyOf(note, text) });
+    toast(`This note is private now. Your version is in "${fileName(copy.path)}".`);
+  } catch {
+    return false;
+  }
+  note.saved = text;
+  return true;
 }
 
 async function doSave() {
@@ -264,16 +272,21 @@ async function doSave() {
     } else {
       const saved = await putNote(api, note, text);
       if (source !== editor) return;
-      note = { ...note, hash: saved.hash, saved: text, sent: undefined };
+      note = { ...note, hash: saved.hash, saved: text, sent: undefined, refused: false };
     }
     if (source !== editor) return;
     setStatus(editor.getText() === note.saved ? 'Saved' : 'Editing…');
   } catch (err) {
     if (source !== editor) return;
+    // Marked private (perhaps just now, here), which this token may not touch.
+    if (err.status === 404 && note.path) {
+      note.refused = true;
+      return setStatus("Private: can't save from here", 'error');
+    }
     // Keep editing the copy so typing during the request is saved there too.
     if (err.status === 409 && note.path) {
       // If the copy can't be made, fall through and retry: the retry meets the same conflict and tries again.
-      const copy = await api('/notes', { method: 'POST', body: { folder: folderOf(note.path), title: `${fileName(note.path).slice(0, 189)} (conflict)`, content: text } }).catch(() => null);
+      const copy = await api('/notes', { method: 'POST', body: copyOf(note, text) }).catch(() => null);
       if (source !== editor) return;
       if (copy) {
         note = { path: copy.path, hash: copy.hash, saved: text };

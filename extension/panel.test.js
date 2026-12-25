@@ -4,11 +4,11 @@ import { expect, mock, test } from 'bun:test';
 for (const name of ['theme', 'button', 'icon', 'icon-button', 'form-field', 'search', 'snackbar']) {
   mock.module('@m3e/web/' + name, () => ({}));
 }
-mock.module('./src/demo.js', () => ({ demoApi() {} }));
+mock.module('./src/demo.js', () => ({ demoApi: () => ({ notes: [] }) }));
 let editor;
 mock.module('../web/src/editor.js', () => ({
-  createEditor({ doc, onChange }) {
-    return (editor = { getText: () => doc, edit(text) { doc = text; onChange(text); }, destroy() {}, focus() {},
+  createEditor({ doc, onChange, resolveEmbed }) {
+    return (editor = { resolveEmbed, getText: () => doc, edit(text) { doc = text; onChange(text); }, destroy() {}, focus() {},
       view: { state: { selection: { main: { head: 0 } }, doc: { sliceString: () => '' } }, dispatch({ changes }) { doc = changes.insert + doc; onChange(doc); }, focus() {} } });
   },
 }));
@@ -258,4 +258,26 @@ test("a window still on an old token doesn't sign out the account signed in sinc
   await element('new').click();
   expect(element('draft').value).toBe('typed here');
   expect(local.cfg.token).toBe('newer');
+});
+
+test('typing in a note that just became private ends in one copy, not a panel that can never leave it', async () => {
+  const local = { ...signedIn(), last: 'Trip.md' };
+  const server = fakeServer('socks');
+  const { api } = server;
+  server.api = (route, body) => (route.startsWith('PUT') ? Response.json({ error: 'note not found' }, { status: 404 }) : api(route, body));
+  const on = await openPanel({ local, api: server.api });
+  const before = editor;
+  editor.edit('---\nprivate: true\n---\nsocks');
+  await element('new').click();
+  expect(editor).not.toBe(before);
+  expect(server.posted).toEqual(['---\nprivate: true\n---\nsocks']);
+
+  // The same when the panel closes on it.
+  Object.assign(local, { last: 'Trip.md' });
+  const again = await openPanel({ local, api: server.api });
+  editor.edit('typed later');
+  again.pagehide();
+  await openPanel({ local, api: server.api });
+  expect(server.posted.slice(1)).toEqual(['typed later']);
+  expect(editor.getText()).toBe('socks');
 });
