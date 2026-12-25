@@ -20,7 +20,9 @@ import { assistantWrites, cleanPath, isBoard, MAX_NOTE_BYTES, splitFrontmatter, 
  *
  * Share links see the body only (frontmatter can hold things not meant for readers), so they get a second document
  * holding just the body, kept in step with the first both ways. A share client's change is checked like an editable
- * share's PUT: it can't add properties or embeds, and one that tries is undone.
+ * share's PUT: it can't add properties or embeds, and one that tries is undone. The two documents hold the same typing
+ * under different identities, so what goes from one to the other is kept in the database before anyone is told of it: after a
+ * crash both come back with it, and clients sending theirs again add nothing.
  */
 
 /** How long typing has to pause before the room writes the file. */
@@ -51,6 +53,7 @@ type Cursor = { anchor: unknown; head: unknown };
 /** A saved document: its identity, and its Yjs state. */
 type Saved = { guid: string; state: Uint8Array };
 type Stored = Saved & { hash: string; body: Saved | null };
+type Logged = { id: number; state: Uint8Array | null; body_state: Uint8Array | null };
 type Delta = ({ retain: number } | { insert: string } | { delete: number })[];
 
 export type Peer = {
@@ -211,6 +214,9 @@ export class Room {
   private failures = 0;
   /** An outside change turned up while a write was out: look at the file again once it's done. */
   private recheck = false;
+  /** Changes not passed on yet, and the last one kept in the database (see publish). */
+  private outgoing: { view: LiveView; update: Uint8Array; origin: unknown }[] = [];
+  private logged = 0;
   /** Who changed the note since the last write, and who did before: someone new means the old text is kept as a version. */
   private editors = new Set<string>();
   private lastEditors = new Set<string>();
@@ -228,21 +234,45 @@ export class Room {
     public path: string,
     note: Note,
     stored: Stored | null,
+    log: Logged[] = [],
   ) {
     const content = normalize(note.content);
     this.doc = new Y.Doc(stored ? { guid: stored.guid } : {});
     this.text = textOf(this.doc);
     if (stored) Y.applyUpdate(this.doc, stored.state, FILE);
-    // Changed since the room last saw it (or never opened before): the file's text, as an edit on what was there.
-    const had = this.text.toString();
-    if (had !== content) this.doc.transact(() => this.text.applyDelta(diffDelta(had, content)), FILE);
-    this.str = this.savedText = content;
-    this.savedHash = note.hash;
-    this.savedState = Y.encodeStateAsUpdate(this.doc);
     this.savedBody = stored?.body ?? null;
-    if (stored?.hash !== note.hash || had !== content) this.store();
+    this.savedState = Y.encodeStateAsUpdate(this.doc);
+    const had = (this.savedText = this.text.toString());
+    if (stored && log.length) {
+      // The server went down before it wrote these. The file may be from just after one of them: written, but not noted.
+      let known = had === content;
+      for (const { state, body_state } of log) {
+        if (state) Y.applyUpdate(this.doc, state, FILE);
+        if (body_state && this.savedBody) this.savedBody = { ...this.savedBody, state: Y.mergeUpdates([this.savedBody.state, body_state]) };
+        if (known || this.text.toString() !== content) continue;
+        known = true;
+        this.savedText = content;
+        this.savedState = Y.encodeStateAsUpdate(this.doc);
+      }
+      this.logged = log.at(-1)!.id;
+      this.savedHash = known ? note.hash : stored.hash;
+      this.str = this.text.toString();
+      this.dirty = this.str !== this.savedText;
+      // Nobody can say whose they were.
+      this.keepVersion = true;
+    } else {
+      // Changed since the room last saw it (or never opened before): the file's text, as an edit on what was there.
+      if (had !== content) this.doc.transact(() => this.text.applyDelta(diffDelta(had, content)), FILE);
+      this.str = this.savedText = content;
+      this.savedHash = note.hash;
+      this.savedState = Y.encodeStateAsUpdate(this.doc);
+      if (stored?.hash !== note.hash || had !== content) this.store();
+    }
     this.text.observe((e, tr) => this.fullChanged(e.delta as Delta, tr.origin));
     this.doc.on("update", (update: Uint8Array, origin: unknown) => this.relay("full", update, origin));
+    if (this.savedHash !== note.hash) this.absorb(note);
+    else if (this.dirty) this.scheduleSave(SAVE_DELAY_MS);
+    else if (log.length) this.storeAll();
   }
 
   private docOf(view: LiveView): Y.Doc {
@@ -254,6 +284,8 @@ export class Room {
     body.transact(() => textOf(body).applyDelta(diffDelta(textOf(body).toString(), this.bodyStr)), BRIDGE);
     this.savedBody = this.bodyNow();
     this.store();
+    // What the note's document took in before there was a second one to keep it in step with.
+    if (this.dirty) this.logged = this.hub.log(this.doc.guid, Y.encodeStateAsUpdate(this.doc, Y.encodeStateVectorFromUpdate(this.savedState)), null);
     textOf(body).observe((e, tr) => this.bodyChanged(e.delta as Delta, tr.origin));
     body.on("update", (update: Uint8Array, origin: unknown) => this.relay("body", update, origin));
     return body;
@@ -263,9 +295,20 @@ export class Room {
     return this.body ? { guid: this.body.guid, state: Y.encodeStateAsUpdate(this.body) } : this.savedBody;
   }
 
-  /** Keeps the documents that go with the file as last written, for the next room (see the constructor). */
-  private store() {
-    this.hub.store(this.path, { guid: this.doc.guid, state: this.savedState, hash: this.savedHash, body: this.savedBody });
+  /**
+   * Keeps the documents that go with the file as last written, for the next room (see the constructor). They hold every
+   * change logged up to `written`.
+   */
+  private store(written = 0) {
+    this.hub.store(this.path, { guid: this.doc.guid, state: this.savedState, hash: this.savedHash, body: this.savedBody }, written);
+  }
+
+  /** Everything the room holds is in the file. */
+  private storeAll() {
+    this.publish();
+    this.savedState = Y.encodeStateAsUpdate(this.doc);
+    this.savedBody = this.bodyNow();
+    this.store(this.logged);
   }
 
   join(init: PeerInit): Peer {
@@ -318,6 +361,7 @@ export class Room {
       else if (data[0] === SYNC_STEP2 || data[0] === UPDATE) {
         // A reader's copy has nothing of its own to give; anything it sends is ignored.
         if (peer.editor) Y.applyUpdate(doc, data.subarray(1), peer);
+        this.publish();
         peer.send(ACK);
       }
     } catch {
@@ -397,10 +441,31 @@ export class Room {
     queueMicrotask(() => doc.transact(() => textOf(doc).applyDelta(undo), REVERT));
   }
 
-  /** A change to one view's document, to everyone else on it. */
+  /** A change to one view's document, to everyone else on it, once what it changed in the other is in too. */
   private relay(view: LiveView, update: Uint8Array, origin: unknown) {
-    const msg = frame(UPDATE, update);
-    for (const peer of this.peers.values()) if (peer.view === view && peer !== origin) peer.send(msg);
+    if (this.outgoing.push({ view, update, origin }) === 1) queueMicrotask(() => this.publish());
+  }
+
+  /** Passes on the changes made, kept in the database first if there are two documents to come back in step. */
+  private publish() {
+    const out = this.outgoing;
+    if (!out.length) return;
+    this.outgoing = [];
+    if (this.body) {
+      const of = (view: LiveView) => {
+        const updates = out.filter((u) => u.view === view).map((u) => u.update);
+        return updates.length ? Y.mergeUpdates(updates) : null;
+      };
+      try {
+        this.logged = this.hub.log(this.doc.guid, of("full"), of("body"));
+      } catch (err) {
+        console.warn(`[live] couldn't keep a change: ${(err as Error).message}`);
+      }
+    }
+    for (const { view, update, origin } of out) {
+      const msg = frame(UPDATE, update);
+      for (const peer of this.peers.values()) if (peer.view === view && peer !== origin) peer.send(msg);
+    }
   }
 
   /** Someone's cursor as a position in `view`'s document. */
@@ -514,14 +579,16 @@ export class Room {
     this.savedState = state;
     Y.applyUpdate(this.doc, state, FILE);
     this.dirty = this.str !== this.savedText;
-    if (!this.dirty) this.savedBody = this.bodyNow();
-    this.store();
+    if (this.dirty) this.store();
+    else this.storeAll();
     if (this.dirty) this.scheduleSave(SAVE_DELAY_MS);
     this.sendSaved();
     return saved;
   }
 
   private async write(): Promise<void> {
+    this.publish();
+    const written = this.logged;
     const path = this.path;
     const text = this.str;
     const state = Y.encodeStateAsUpdate(this.doc);
@@ -530,7 +597,7 @@ export class Room {
       this.dirty = false;
       this.savedState = state;
       this.savedBody = body;
-      this.store();
+      this.store(written);
       return this.sendSaved();
     }
     // Someone new editing (a share link's visitor, or a second person after the first) keeps what was there as a
@@ -542,7 +609,7 @@ export class Room {
       this.savedHash = saved.hash;
       this.savedState = state;
       this.savedBody = body;
-      this.store();
+      this.store(written);
       this.dirty = this.str !== text;
       if (this.editors.size) this.lastEditors = this.editors;
       this.editors = new Set();
@@ -567,6 +634,7 @@ export class Room {
   }
 
   private sendSaved() {
+    this.publish();
     const msg = JSON.stringify({ t: "saved", hash: this.savedHash, dirty: this.dirty });
     for (const peer of this.peers.values()) peer.send(msg);
   }
@@ -594,8 +662,8 @@ export class Room {
     this.savedText = theirs;
     this.savedHash = current.hash;
     this.dirty = this.str !== theirs;
-    if (!this.dirty) this.savedBody = this.bodyNow();
-    this.store();
+    if (this.dirty) this.store();
+    else this.storeAll();
     if (this.dirty) this.scheduleSave(SAVE_DELAY_MS);
     this.sendSaved();
   }
@@ -674,6 +742,10 @@ export class LiveHub {
 
   constructor(readonly vault: Vault) {
     vault.events.on("event", (e: VaultEvent) => this.onEvent(e));
+    vault.db.exec("DELETE FROM live_updates WHERE guid NOT IN (SELECT guid FROM live_docs)");
+    // Typing the server went down with: into the files now, not whenever someone opens those notes again.
+    for (const { path } of vault.db.query<{ path: string }, []>("SELECT path FROM live_docs WHERE guid IN (SELECT guid FROM live_updates)").all())
+      this.open(path).catch(() => {}); // in the trash, say: it waits there with the note
   }
 
   private onEvent(e: VaultEvent) {
@@ -696,10 +768,28 @@ export class LiveHub {
     else if (e.type === "note.updated" || e.type === "note.created") void assistantWrites.exit(() => room.checkFile());
   }
 
-  store(path: string, { guid, state, hash, body }: Stored) {
-    this.vault.db
-      .query("INSERT OR REPLACE INTO live_docs (path, guid, state, hash, body_guid, body_state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(path, guid, state, hash, body?.guid ?? null, body?.state ?? null, Date.now());
+  store(path: string, { guid, state, hash, body }: Stored, written: number) {
+    const { db } = this.vault;
+    db.transaction(() => {
+      db.query("INSERT OR REPLACE INTO live_docs (path, guid, state, hash, body_guid, body_state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(path, guid, state, hash, body?.guid ?? null, body?.state ?? null, Date.now());
+      if (written) db.query("DELETE FROM live_updates WHERE guid = ? AND id <= ?").run(guid, written);
+    })();
+  }
+
+  /** Keeps a change until the file has it. Not waiting for the disk: it's for the server dying, and this is every keystroke. */
+  log(guid: string, state: Uint8Array | null, body: Uint8Array | null): number {
+    const { db } = this.vault;
+    db.exec("PRAGMA synchronous = NORMAL");
+    try {
+      return Number(db.query("INSERT INTO live_updates (guid, state, body_state) VALUES (?, ?, ?)").run(guid, state, body).lastInsertRowid);
+    } finally {
+      db.exec("PRAGMA synchronous = FULL");
+    }
+  }
+
+  private unwritten(guid: string): Logged[] {
+    return this.vault.db.query<Logged, [string]>("SELECT id, state, body_state FROM live_updates WHERE guid = ? ORDER BY id").all(guid);
   }
 
   private stored(path: string): Stored | null {
@@ -721,7 +811,8 @@ export class LiveHub {
       opening = this.vault
         .read(path)
         .then((note) => {
-          const room = this.rooms.get(path) ?? new Room(this, path, note, this.stored(path));
+          const stored = this.stored(path);
+          const room = this.rooms.get(path) ?? new Room(this, path, note, stored, stored ? this.unwritten(stored.guid) : []);
           this.rooms.set(path, room);
           return room;
         })

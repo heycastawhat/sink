@@ -9,7 +9,7 @@ import { Oidc } from "./oidc";
 import { createApp } from "./app";
 import { Users } from "./users";
 import { Vault, VaultError } from "./notes";
-import { diffDelta, liveFor, liveSocket, SYNC_STEP1, SYNC_STEP2, UPDATE } from "./live";
+import { diffDelta, liveFor, LiveHub, liveSocket, SYNC_STEP1, SYNC_STEP2, UPDATE } from "./live";
 
 const PUBLIC = "https://sink.test";
 
@@ -662,6 +662,71 @@ describe("live editing", () => {
     await save(kim);
     expect(kim.messages.filter((m) => m.t === "refused")).toEqual([]);
     expect(file("Move.md")).toBe("text\n![[map.png]]\n");
+  });
+
+  /** The server dies: the room goes as it is, unwritten. */
+  const crash = async (path: string) => {
+    const hub = liveFor(s.vault) as any;
+    const room = hub.room(path);
+    room.closed = true;
+    clearTimeout(room.saveTimer);
+    hub.rooms.delete(path);
+    for (const c of clients) c.close();
+    await until(() => clients.every((c) => c.closed), "everyone cut off");
+  };
+
+  test("a crash doesn't double what a share link's visitor and the owner both have", async () => {
+    await put("Crash.md", "---\nsecret: x\n---\nabc\n");
+    const { id } = await share("Crash.md");
+    const owner = await open("Crash.md");
+    // Typed before the share link's document was made, and after.
+    owner.insert(18, "early ");
+    await until(() => owner.acks > 1, "ack");
+    const kim = await openShare(id, "Kim");
+    owner.insert(18, "mine ");
+    kim.insert(0, "kim's ");
+    await until(() => owner.text === kim.text.replace(/^/, "---\nsecret: x\n---\n") && /mine/.test(kim.text) && /kim/.test(owner.text), "both in step");
+    const text = owner.text;
+    await crash("Crash.md");
+    expect(file("Crash.md")).toBe("---\nsecret: x\n---\nabc\n");
+    const back = new Client(kim.doc).connect(`${s.ws}/api/public/share/${id}/live?name=Kim`);
+    clients.push(back);
+    await until(() => back.synced, "sync");
+    const again = await open("Crash.md", owner.doc);
+    await save(again);
+    expect(again.text).toBe(text);
+    expect(file("Crash.md")).toBe(text);
+    expect(back.text).toBe(text.slice(18));
+    expect(s.db.query("SELECT * FROM live_updates").all()).toEqual([]);
+  });
+
+  test("what a crash kept from the file goes in at the next start, among edits made to the file meanwhile", async () => {
+    await put("Next.md", "abc\n");
+    const { id } = await share("Next.md");
+    const kim = await openShare(id, "Kim");
+    kim.insert(0, "kim's ");
+    await until(() => kim.acks > 1, "ack");
+    await crash("Next.md");
+    writeFileSync(join(s.vaultDir, "Next.md"), "abc\nfrom elsewhere\n");
+    const hub = new LiveHub(s.vault);
+    await until(() => !!hub.room("Next.md"), "opened by itself");
+    await hub.flush();
+    expect(file("Next.md")).toBe("kim's abc\nfrom elsewhere\n");
+  });
+
+  test("a crash between writing the file and noting it doesn't double the text", async () => {
+    await put("Between.md", "abc\n");
+    const { id } = await share("Between.md");
+    const kim = await openShare(id, "Kim");
+    kim.insert(0, "one ");
+    await until(() => kim.acks > 1, "ack");
+    writeFileSync(join(s.vaultDir, "Between.md"), "one abc\n");
+    kim.insert(0, "two ");
+    await until(() => kim.acks > 2, "ack");
+    await crash("Between.md");
+    const back = await open("Between.md");
+    await save(back);
+    expect(file("Between.md")).toBe("two one abc\n");
   });
 
   test("a share link full of readers doesn't keep the owner out", async () => {
