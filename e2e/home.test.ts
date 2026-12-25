@@ -281,3 +281,25 @@ s.it("Back and Forward while a new note is saving come back to that note", async
   await page.keyboard.type(" and more");
   await eventually(() => expect(s.sink.read("Forward/First words.md")).toBe("# First words and more"));
 });
+
+s.it("deleting a new note while its first save is on the way deletes it", async () => {
+  const context = await s.browser.profile();
+  let posted = false;
+  await context.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() === "POST") {
+      posted = true;
+      await Bun.sleep(700);
+    }
+    await route.continue();
+  });
+  const page = await s.browser.page(context);
+  await page.goto(`${s.sink.url}/#/new?folder=Oops`);
+  await page.locator(editor).waitFor();
+  await page.keyboard.type("# Oops");
+  await eventually(() => expect(posted).toBe(true));
+  await page.evaluate(() => document.getElementById("note-delete")!.click());
+  await page.locator("#note-screen").waitFor({ state: "hidden" });
+  await Bun.sleep(1200);
+  expect(s.sink.files().filter((f) => f.startsWith("Oops/"))).toEqual([]);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes("Oops")))).toEqual([]);
+});

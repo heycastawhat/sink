@@ -2892,6 +2892,8 @@ function wireScreen() {
   });
 
   $('note-delete').addEventListener('click', async () => {
+    // Its first save may be making the file right now.
+    if (!screen.path) await screen.saving;
     if (!screen.path) {
       clearNewDraft();
       screen.editor.setText('');
