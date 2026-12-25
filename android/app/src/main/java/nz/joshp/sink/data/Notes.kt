@@ -33,6 +33,7 @@ import okhttp3.MultipartBody
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.ByteString.Companion.encodeUtf8
+import nz.joshp.sink.reminders.ReminderSync
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -491,13 +492,15 @@ suspend fun Api.editTodo(
 @Serializable
 data class Added(val path: String = TODO_NOTE, val due: String? = null, val time: String? = null)
 
-suspend fun Api.addTodo(text: String, due: String?, time: String?, clientId: String): Added {
+/** [today]: the day it was typed, if that was offline, for "tomorrow" to count from. */
+suspend fun Api.addTodo(text: String, due: String?, time: String?, clientId: String, today: String? = null): Added {
     val body = buildJsonObject {
         put("client_id", clientId)
         put("text", text)
         due?.let { put("due", it) }
         if (due != null) time?.let { put("time", it) }
         put("natural", true)
+        today?.let { put("today", it) }
     }
     return call(request("/api/todos").post(jsonBody(body)).build()) { json.decodeFromString<Added>(it) }
 }
@@ -519,6 +522,10 @@ data class PendingEdit(
     val conflictCopy: Boolean = false,
     val live: LiveHandoff? = null,
 )
+
+/** A todo not yet on the server. [id] is the same on every try, so it's added once; [refused] is why it never will be. */
+@Serializable
+data class QueuedTodo(val id: String, val text: String, val due: String?, val time: String?, val today: String, val at: Long, val refused: String? = null)
 
 /** A [PendingEdit] the server refused for good, by its key. */
 @Serializable
@@ -693,6 +700,18 @@ class NoteStore internal constructor(private val filesDir: File) {
         Unit
     }
 
+    private val todosDir = File(dir, "todos").apply { mkdirs() }
+
+    /** Todos waiting to be sent, oldest first. */
+    fun todos(): List<QueuedTodo> =
+        todosDir.listFiles().orEmpty().filterNot { it.name.endsWith(".tmp") }
+            .mapNotNull { runCatching { json.decodeFromString<QueuedTodo>(it.readText()) }.getOrNull() }.sortedBy { it.at }
+
+    fun putTodo(t: QueuedTodo) = atomic(File(todosDir, id(t.id)), json.encodeToString(QueuedTodo.serializer(), t))
+    fun clearTodo(id: String) {
+        File(todosDir, id(id)).delete()
+    }
+
     // Beside the edits, not in them: the badge looks every two seconds, and a refused one can be huge.
     private val refusedDir = File(dir, "refused").apply { mkdirs() }
 
@@ -736,6 +755,9 @@ class NoteStore internal constructor(private val filesDir: File) {
         val LOCK = Any()
     }
 }
+
+/** The server will never take it, however often it's sent. */
+internal fun isRefusal(e: Throwable) = e is ApiException && (e.code == 400 || e.code == 413)
 
 /** What a save came to. */
 internal sealed interface SaveResult {
@@ -890,6 +912,25 @@ object NoteSaver {
         return result
     }
 
+    /**
+     * Sends a queued todo. A failure leaves it queued, unless the server refused it. Null if it's not queued any more:
+     * another try got it through, or it was taken back. [typedNow]: the server goes by its own today.
+     */
+    internal suspend fun sendTodo(store: NoteStore, api: Api, id: String, typedNow: Boolean = false): Result<Added>? = withContext(NonCancellable + Dispatchers.IO) {
+        todoLock.withLock {
+            val todo = store.todos().find { it.id == id } ?: return@withLock null
+            runCatching { api.addTodo(todo.text, todo.due, todo.time, todo.id, todo.today.takeUnless { typedNow }) }
+                .onSuccess { store.clearTodo(id) }
+                .onFailure { if (isRefusal(it)) store.putTodo(todo.copy(refused = it.message)) }
+        }
+    }
+
+    /** Takes a todo back out of the queue; false if it was sent meanwhile. */
+    internal suspend fun takeTodo(store: NoteStore, id: String): Boolean = todoLock.withLock {
+        store.todos().any { it.id == id }.also { store.clearTodo(id) }
+    }
+    private val todoLock = Mutex()
+
     internal suspend fun changeMeta(context: Context, api: Api, path: String, change: MetaChange): MetaResult =
         withContext(NonCancellable + Dispatchers.IO) {
             lock.withLock {
@@ -940,7 +981,7 @@ object NoteSaver {
         }
         fun offline() = SaveResult.Offline.also { keep() }
         fun failed(e: ApiException) = SaveResult.Failed(e.message ?: "Couldn't save").also {
-            if (e.code == 400 || e.code == 413) store.refuse(edit, if (e.code == 413) "It's too big for the server" else it.message) else keep()
+            if (isRefusal(e)) store.refuse(edit, if (e.code == 413) "It's too big for the server" else it.message) else keep()
         }
         return try {
             // Taken for deleted when the live session ended; it may only have been moved.
@@ -1046,6 +1087,11 @@ class NoteSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         for (path in store.allMetaPaths(api).filter { store.refused(it) == null }) {
             if (NoteSaver.syncMeta(applicationContext, api, path) == MetaResult.Offline) retry = true
         }
+        val todos = store.todos().filter { it.refused == null }
+        for (todo in todos) {
+            if (NoteSaver.sendTodo(store, api, todo.id)?.exceptionOrNull().let { it != null && !isRefusal(it) }) retry = true
+        }
+        if (todos.isNotEmpty()) ReminderSync.now(applicationContext)
         if (retry) Result.retry() else Result.success()
     }
 }

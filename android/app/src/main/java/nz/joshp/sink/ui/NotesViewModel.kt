@@ -41,9 +41,11 @@ import nz.joshp.sink.data.NoteMeta
 import nz.joshp.sink.data.NoteSaver
 import nz.joshp.sink.data.NoteStore
 import nz.joshp.sink.data.NoteSync
+import nz.joshp.sink.data.Added
+import nz.joshp.sink.data.QueuedTodo
+import nz.joshp.sink.data.isRefusal
 import nz.joshp.sink.data.RefusedEdit
 import nz.joshp.sink.data.Todo
-import nz.joshp.sink.data.addTodo
 import nz.joshp.sink.data.createFolder
 import nz.joshp.sink.data.createNote
 import nz.joshp.sink.data.fillTemplate
@@ -117,7 +119,8 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
     val todoBadge: StateFlow<Int> = _todoBadge.asStateFlow()
     val loggedOut = MutableStateFlow(false)
     val trashed = MutableStateFlow<TrashedNote?>(null)
-    private val _queuedEdits = MutableStateFlow(store.pendingCount())
+    private fun waitingCount() = store.pendingCount() + store.todos().count { it.refused == null && System.currentTimeMillis() - it.at >= 3_000 }
+    private val _queuedEdits = MutableStateFlow(waitingCount())
     val queuedEdits: StateFlow<Int> = _queuedEdits.asStateFlow()
 
     /** Edits the server won't take, for the list to say so and offer a way out. */
@@ -183,8 +186,13 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         // keeps the home screen honest after a background save without coupling the editor to the list screen.
         viewModelScope.launch {
             while (true) {
-                _queuedEdits.value = store.pendingCount()
+                _queuedEdits.value = waitingCount()
                 _refusedEdits.value = store.allRefused()
+                val todos = store.todos()
+                if (todos != _queuedTodos.value) {
+                    _queuedTodos.value = todos
+                    if (_todos.value.loaded) loadTodos()
+                }
                 delay(2_000)
             }
         }
@@ -589,19 +597,50 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The last todo that failed, and its id: trying it again mustn't add it twice if only the answer was lost. */
+    /** The last todo that failed or was taken back, and its id: trying it again mustn't add it twice if only the answer was lost. */
     private var unsentTodo: Pair<Triple<String, String?, String?>, String>? = null
+
+    /** Todos still on the phone, for the list to show. */
+    private val _queuedTodos = MutableStateFlow(store.todos())
+    val queuedTodos: StateFlow<List<QueuedTodo>> = _queuedTodos.asStateFlow()
+
+    /** Puts a waiting todo back in the add field, to change or drop. */
+    fun takeBackTodo(t: QueuedTodo) {
+        if (todoDraft.text.isNotBlank()) {
+            todoMessage.value = "Add what you're typing first"
+            return
+        }
+        viewModelScope.launch {
+            if (NoteSaver.takeTodo(store, t.id)) {
+                unsentTodo = Triple(t.text, t.due, t.time) to t.id
+                todoDraft = TodoDraft(t.text, t.due?.let(LocalDate::parse), t.time?.let(LocalTime::parse))
+            }
+            _queuedTodos.value = store.todos()
+        }
+    }
 
     /**
      * Adds a todo; the server reads a date off the end of the text when none is picked ("call mum tomorrow 6pm").
-     * Returns the error, or what to tell the user: "Added for Sat 31 Oct, 18:00" when a date was read, else null.
+     * Returns the error, or what to tell the user: "Added for Sat 31 Oct, 18:00" when a date was read, else null. It's
+     * queued on the phone first, and stays there if the server can't be reached.
      */
     suspend fun tryAddTodo(text: String, due: String?, time: String?): Result<String?> {
         val api = api() ?: return Result.failure(Exception("Signed out"))
         val todo = Triple(text, due, time)
         val id = unsentTodo?.takeIf { it.first == todo }?.second ?: java.util.UUID.randomUUID().toString()
-        val added = runCatching { api.addTodo(text, due, time, id) }
-        unsentTodo = if (added.isFailure) todo to id else null
+        store.putTodo(QueuedTodo(id, text, due, time, LocalDate.now().toString(), System.currentTimeMillis()))
+        // The sync worker may have sent it first.
+        val added = NoteSaver.sendTodo(store, api, id, typedNow = true) ?: Result.success(Added())
+        val refused = added.exceptionOrNull()?.let(::isRefusal) == true
+        // Back to the person to change.
+        if (refused) store.clearTodo(id)
+        unsentTodo = if (refused) todo to id else null
+        _queuedTodos.value = store.todos()
+        if (added.isFailure && !refused) {
+            NoteSync.enqueue(getApplication())
+            loadTodos()
+            return Result.success("Can't reach the server. It'll be added when it's back.")
+        }
         loadTodos()
         if (added.getOrNull()?.due != null) ReminderSync.now(getApplication())
         return added.fold(

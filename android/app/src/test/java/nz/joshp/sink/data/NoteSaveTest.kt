@@ -56,6 +56,48 @@ class NoteSaveTest {
 
     private fun liveBody() = JsonObject(plainBody + ("live" to json.encodeToJsonElement(LiveHandoff.serializer(), handoff)))
 
+    @Test fun `a todo made offline is sent once it can be, as the same one, from its own account`() = runBlocking {
+        val sent = CopyOnWriteArrayList<JsonObject>()
+        val statuses = ArrayDeque(listOf(502, 201, 400))
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/todos") { exchange ->
+            sent.add(json.decodeFromString(exchange.requestBody.bufferedReader().use { it.readText() }))
+            val status = statuses.removeFirst()
+            val reply = (if (status == 201) """{"path":"Todo.md","due":"2026-12-26"}""" else """{"error":"no"}""").toByteArray()
+            exchange.sendResponseHeaders(status, reply.size.toLong())
+            exchange.responseBody.use { it.write(reply) }
+        }
+        server.start()
+        try {
+            val api = Api(Session("http://127.0.0.1:${server.address.port}", "test-token"))
+            val ann = NoteStore(files.root).switchTo("home\nann")
+            val todo = QueuedTodo("id-1", "Call mum tomorrow", null, null, "2026-12-25", 1)
+            ann.putTodo(todo)
+            val offline = Api(Session("http://127.0.0.1:1", "test-token"))
+            assertTrue(NoteSaver.sendTodo(ann, offline, "id-1")!!.isFailure)
+            assertTrue(NoteSaver.sendTodo(ann, api, "id-1")!!.isFailure)
+            assertEquals(listOf(todo), ann.todos())
+
+            val ben = ann.switchTo("home\nben")
+            assertEquals(emptyList<QueuedTodo>(), ben.todos())
+            val back = ben.switchTo("home\nann")
+            assertEquals("2026-12-26", NoteSaver.sendTodo(back, api, "id-1")!!.getOrThrow().due)
+            assertEquals(emptyList<QueuedTodo>(), back.todos())
+            assertEquals(null, NoteSaver.sendTodo(back, api, "id-1"))
+            assertEquals(2, sent.size)
+            assertEquals(sent[0], sent[1])
+            assertEquals(listOf("id-1", "2026-12-25"), listOf("client_id", "today").map { (sent[1][it] as JsonPrimitive).content })
+
+            back.putTodo(todo.copy(id = "id-2"))
+            NoteSaver.sendTodo(back, api, "id-2")
+            assertEquals(listOf("no"), back.todos().map { it.refused })
+            assertTrue(NoteSaver.takeTodo(back, "id-2"))
+            assertTrue(!NoteSaver.takeTodo(back, "id-2"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun `a tick says which version of the note it was on`() = runBlocking {
         val sent = CopyOnWriteArrayList<JsonObject>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
