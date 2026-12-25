@@ -687,6 +687,7 @@ fun NoteScreen(
         if (web === w) web = null
         (w.parent as? ViewGroup)?.removeView(w)
         destroyPage(w)
+        if (ed.unsentLive(live.state)) ed.liveMode = false
         saveInBackground()
         Toast.makeText(context, "The editor stopped, so the note was closed. Open it again to carry on.", Toast.LENGTH_LONG).show()
         if (!ed.closed) onBack()

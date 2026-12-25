@@ -143,4 +143,14 @@ class EditingTest {
         editor.queued = undone
         assertNull(editor.pendingEdit())
     }
+
+    @Test
+    fun aDeadPageLeavesOnlyWhatItsLiveSocketDidNotTake() {
+        val editor = offlineEditor("Typed offline").apply { queued = null; liveMode = true }
+        val offline = LiveState(connected = false, bound = true, pending = true)
+        assertTrue(editor.unsentLive(offline))
+        assertTrue(editor.unsentLive(offline.copy(connected = true, bound = false)))
+        assertFalse(editor.unsentLive(offline.copy(connected = true)))
+        assertFalse(editor.unsentLive(offline.copy(pending = false)))
+    }
 }

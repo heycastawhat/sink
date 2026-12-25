@@ -34,6 +34,9 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
 
     fun needsLiveFallback(state: LiveState): Boolean = liveMode && state.pending
 
+    /** Typed text that only the page had, now that the page is gone. What a live socket took reaches the server itself. */
+    fun unsentLive(state: LiveState): Boolean = liveMode && state.pending && !(state.connected && state.bound)
+
     fun pendingEdit(): PendingEdit? {
         // Back at the saved text (undone) with an edit still queued: that has to go too, or the queued one brings it back.
         if (!loaded || (current == saved && (queued?.text ?: current) == current) || (path == null && current.isBlank())) return null
