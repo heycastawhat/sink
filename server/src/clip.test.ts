@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { mkdtempSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuthEnv } from "./auth";
@@ -146,7 +148,7 @@ describe("clip safety", () => {
       "http://[::1]/",
       "http://[::ffff:127.0.0.1]/",
       "http://[fd00::1]/",
-      "http://[fe80::1]/",
+      "http://[64:ff9b:1::a00:1]/", "http://[fec0::1]/", "http://[fe80::1]/",
       "http://localhost/",
     ]) {
       await refused(url);
@@ -181,6 +183,41 @@ describe("clip safety", () => {
     const closed = await fetchPage("http://127.0.0.1:1/", "127.0.0.1").catch((e) => e);
     expect(closed).toBeInstanceOf(ClipError);
     expect(closed.message).toBe("couldn't fetch that page");
+  });
+
+  test("a server that never answers runs out of time", async () => {
+    const silent = createServer((s) => s.on("error", () => {})).listen(0, "127.0.0.1");
+    await new Promise((r) => silent.once("listening", r));
+    try {
+      const late = await fetchPage(`http://127.0.0.1:${(silent.address() as AddressInfo).port}/`, "127.0.0.1", 200).catch((e) => e);
+      expect(late.message).toBe("the page took too long to load");
+    } finally {
+      silent.close();
+    }
+  });
+
+  test("a page sent compressed without being asked is unpacked, within the size cap", async () => {
+    const pages: Record<string, [string, Uint8Array]> = {
+      "/gzip": ["gzip", gzipSync("<p>Hello</p>")],
+      "/br": ["br", brotliCompressSync("<p>Hello</p>")],
+      "/bomb": ["gzip", gzipSync(Buffer.alloc(20 * 1024 * 1024))],
+    };
+    const packed = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const [encoding, body] = pages[new URL(req.url).pathname]!;
+        return new Response(body, { headers: { "content-type": "text/html", "content-encoding": encoding } });
+      },
+    });
+    const at = (path: string) => fetchPage(`http://127.0.0.1:${packed.port}${path}`, "127.0.0.1");
+    try {
+      expect((await at("/gzip")).html).toBe("<p>Hello</p>");
+      expect((await at("/br")).html).toBe("<p>Hello</p>");
+      expect((await at("/bomb").catch((e) => e)).status).toBe(413);
+    } finally {
+      packed.stop(true);
+    }
   });
 
   test("is rate limited per account", async () => {

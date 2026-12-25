@@ -3,6 +3,7 @@ import { lookup } from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import { BlockList, isIP } from "node:net";
+import { brotliDecompressSync, unzipSync } from "node:zlib";
 import { parseHTML } from "linkedom";
 import { htmlToMarkdown, pageText } from "./html";
 
@@ -26,7 +27,7 @@ for (const [net, bits] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
   ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ] as const) internal.addSubnet(net, bits, "ipv4");
-for (const [net, bits] of [["::", 128], ["::1", 128], ["64:ff9b::", 96], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) {
+for (const [net, bits] of [["::", 128], ["::1", 128], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8]] as const) {
   internal.addSubnet(net, bits, "ipv6");
 }
 // BlockList reads ::ffff:a.b.c.d as the IPv4 address, so mapped addresses are covered by the IPv4 rules.
@@ -54,12 +55,14 @@ const get = (url: URL, allowHost: string | undefined, signal: AbortSignal) =>
       resolve,
     );
     req.on("error", reject);
+    // Bun gives a request aborted before its answer no "error", only this.
+    req.on("close", () => reject(new Error("closed")));
     req.end();
   });
 
 /** The HTML at `input` and the URL it ended up at. Redirects are followed by hand so every hop is checked. */
-export async function fetchPage(input: string, allowHost?: string): Promise<{ html: string; url: string }> {
-  const signal = AbortSignal.timeout(TIMEOUT_MS);
+export async function fetchPage(input: string, allowHost?: string, timeoutMs = TIMEOUT_MS): Promise<{ html: string; url: string }> {
+  const signal = AbortSignal.timeout(timeoutMs);
   let url: URL;
   try {
     url = new URL(input);
@@ -89,7 +92,15 @@ export async function fetchPage(input: string, allowHost?: string): Promise<{ ht
         if (size > MAX_BYTES) throw new ClipError(413, "that page is too large");
         chunks.push(chunk);
       }
-      const body = Buffer.concat(chunks);
+      // Some servers (files stored compressed) send it compressed whatever was asked for.
+      const encoding = res.headers["content-encoding"]?.trim().toLowerCase();
+      const unpack = encoding === "br" ? brotliDecompressSync : /^(x-)?gzip$|^deflate$/.test(encoding ?? "") ? unzipSync : null;
+      let body: Buffer = Buffer.concat(chunks);
+      try {
+        if (unpack) body = unpack(body, { maxOutputLength: MAX_BYTES });
+      } catch (err) {
+        throw (err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE" ? new ClipError(413, "that page is too large") : err;
+      }
       const charset = (/charset=["']?([\w-]+)/i.exec(type) ?? /<meta[^>]+charset=["']?([\w-]+)/i.exec(body.toString("latin1", 0, 1024)))?.[1];
       const decoder = (() => {
         try {
