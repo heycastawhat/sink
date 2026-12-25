@@ -33,6 +33,9 @@ if (config.imap.host && !config.imap.authservId) {
 const auth = new Auth(db);
 const oidc = new Oidc(config.oidc);
 
+// Left alone, a promise nobody waits for that fails (in a plugin, say) ends the process. A failure while starting up
+// still does: that's this module's own.
+process.on("unhandledRejection", (err) => console.error("[sink] unhandled rejection:", err));
 const plugins = new PluginHost(vault, { timeZone: config.timeZone, dir: config.pluginsDir, disabled: config.pluginsDisabled });
 await plugins.load(builtinPlugins());
 const users = new Users(db, { db, vault }, {

@@ -33,7 +33,7 @@ just a stylesheet.
 
 ## Server part
 
-`server.ts` (or `.js`) runs once at start. Its default export gets `sink`:
+`server.ts` (or `.js`) runs once at start, and is skipped if that takes over 30 seconds. Its default export gets `sink`:
 
 ```ts
 export default function setup(sink) {
