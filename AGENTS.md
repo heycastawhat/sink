@@ -84,6 +84,7 @@ database loses nothing a rescan can't rebuild.
   editors via `opts.loadEmbed`: depth 2, never a note above itself; share links get the name only, public pages
   only published notes). Must keep `root: document` (the page lives in
   `<m3e-theme>`'s shadow root; without it the caret desyncs).
+- `links-parser.js` wraps two of the markdown parser's own steps, which took quadratic time in a paragraph of many links.
 - `live.js` the client side of `live.ts`: a Yjs copy kept in step with the editor (its own small binding: remote
   changes aren't undoable, so Ctrl+Z only undoes your own typing), other people's cursors as Yjs relative positions
   drawn on layers, and the socket. Edits made while disconnected stay in the copy and sync on reconnect; on the first
