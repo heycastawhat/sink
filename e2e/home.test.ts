@@ -83,3 +83,55 @@ s.it("the page loads without script errors", async () => {
   await page.locator("#notes:not([hidden])").waitFor();
   expect(errors).toEqual([]);
 });
+
+const editor = "#note-editor .cm-content";
+const go = (page: import("playwright-core").Page, hash: string) => page.evaluate((h) => void (location.hash = h), hash);
+/** A page whose matching requests are answered `ms` late, though the server has done them. */
+async function slowPage(hash: string, method: string, url: RegExp, ms: number) {
+  const context = await s.browser.profile();
+  await context.route(url, async (route) => {
+    if (route.request().method() !== method) return route.continue();
+    const response = await route.fetch();
+    await Bun.sleep(ms);
+    await route.fulfill({ response }).catch(() => {});
+  });
+  const page = await s.browser.page(context);
+  await page.goto(`${s.sink.url}/${hash}`);
+  return page;
+}
+
+for (const [button, said] of [["note-archive", "Archived"], ["note-delete", "Moved to trash"]] as const) {
+  s.it(`${button}: opening another note before the server answers leaves that one open`, async () => {
+    await s.sink.note(`${button}/A.md`, "# A\n\naaa");
+    await s.sink.note(`${button}/B.md`, "# B\n\nbbb");
+    const page = await slowPage(`#/n/${button}/A.md`, button === "note-delete" ? "DELETE" : "POST", /\/api\/notes\/(file|move)/, 1200);
+    await page.locator("#note-status", { hasText: /Edited|Saved/ }).waitFor();
+    await page.evaluate((id) => document.getElementById(id)!.click(), button);
+    await Bun.sleep(200);
+    await go(page, `#/n/${button}/B.md`);
+    await page.locator("m3e-snackbar", { hasText: said }).waitFor({ state: "attached" });
+    await Bun.sleep(300);
+    expect(await page.evaluate(() => location.hash)).toBe(`#/n/${button}/B.md`);
+    expect(await page.locator(editor).innerText()).toContain("bbb");
+  });
+}
+
+s.it("trashing a note and leaving before the server answers still offers Undo", async () => {
+  await s.sink.note("Leave/Gone.md", "# Gone\n\nx");
+  const page = await slowPage("#/n/Leave/Gone.md", "DELETE", /\/api\/notes\/file/, 1000);
+  await page.locator("#note-status", { hasText: /Edited|Saved/ }).waitFor();
+  await page.evaluate(() => document.getElementById("note-delete")!.click());
+  await Bun.sleep(200);
+  await go(page, "#/notes");
+  await page.locator("m3e-snackbar", { hasText: "Moved to trash" }).getByText("Undo").click();
+  await eventually(() => expect(s.sink.read("Leave/Gone.md")).toBe("# Gone\n\nx"));
+});
+
+s.it("moving the open note keeps when it was opened, for Recent", async () => {
+  await s.sink.note("Opened.md", "# Opened\n\nx");
+  const page = await s.browser.open("#/n/Opened.md");
+  await page.locator("#note-status", { hasText: /Edited|Saved/ }).waitFor();
+  await page.evaluate(() => document.getElementById("note-archive")!.click());
+  await page.locator("m3e-snackbar", { hasText: "Archived" }).waitFor({ state: "attached" });
+  expect(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem("sink:opened")!)))).toEqual(["Archive/Opened.md"]);
+});

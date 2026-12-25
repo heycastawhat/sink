@@ -609,7 +609,7 @@ const opened = {
   },
   rename(from, to) {
     const map = this.read();
-    if (!(from in map)) return;
+    if (from === to || !(from in map)) return;
     map[to] = map[from];
     delete map[from];
     this.write(map);
@@ -1739,13 +1739,21 @@ export const insertImages = (files) => screen.editor?.insertFiles?.(files);
 export async function moveOpenNote(folder) {
   await flush();
   if (!screen.path || folder === screen.folder) return;
-  const moved = await moveNoteTo(screen.path, folder);
-  if (!moved) return applyLook();
-  opened.rename(screen.path, moved);
-  Object.assign(screen, { path: moved, folder: folderOf(moved) });
-  history.replaceState(history.state, '', noteHash(moved));
-  applyLook();
+  const from = screen.path;
+  const moved = await moveNoteTo(from, folder);
+  if (moved) relocate(from, moved);
+  else applyLook();
   loadNotes();
+}
+
+/** The open note's file moved. False if it isn't the open one any more: you can leave while the move is on its way. */
+function relocate(from, path) {
+  // The change stream may have said so first.
+  if (screen.path !== from && screen.path !== path) return false;
+  Object.assign(screen, { path, folder: folderOf(path) });
+  history.replaceState(history.state, '', noteHash(path));
+  applyLook();
+  return true;
 }
 
 /** A note that doesn't start with a heading has no title on the page: show its name above it, as Obsidian does. */
@@ -2640,12 +2648,6 @@ function wireScreen() {
     setMeta({ color: b.dataset.color || null });
   });
 
-  const relocate = (path) => {
-    opened.rename(screen.path, path);
-    Object.assign(screen, { path, folder: folderOf(path) });
-    history.replaceState(history.state, '', noteHash(path));
-    applyLook();
-  };
   // Keep's Archive: one tap moves the note into Archive/ and goes back to the grid, with Undo. In Archive, it
   // moves the note back to the top level.
   // The less used actions live in a menu under ⋮, so the bar fits a phone.
@@ -2679,10 +2681,11 @@ function wireScreen() {
     const archived = /^archive\//i.test(from);
     const moved = await moveNoteTo(from, archived ? '' : 'Archive');
     if (!moved) return;
-    relocate(moved);
-    // Back to the grid it came from, not into Archive.
-    screen.folder = folderOf(from);
-    back();
+    if (relocate(from, moved)) {
+      // Back to the grid it came from, not into Archive.
+      screen.folder = folderOf(from);
+      back();
+    }
     await loadNotes();
     toast(archived ? 'Unarchived' : 'Archived', {
       action: 'Undo',
@@ -2703,9 +2706,10 @@ function wireScreen() {
       createFolder: (path) => api.createFolder(path),
     });
     if (dest === null || dest === screen.folder) return;
-    const moved = await moveNoteTo(screen.path, dest);
+    const from = screen.path;
+    const moved = await moveNoteTo(from, dest);
     if (moved) {
-      relocate(moved);
+      relocate(from, moved);
       toast(`Moved to ${dest ? dest.split('/').pop() : 'Notes'}`);
     }
   });
@@ -2736,8 +2740,9 @@ function wireScreen() {
     try {
       const { path } = await api.moveNote(from, to);
       repathRevision(from, path);
-      clearUnsaved(from);
-      relocate(path);
+      moveUnsaved(from, path);
+      opened.rename(from, path);
+      relocate(from, path);
     } catch (err) {
       toast(err.status === 409 ? `There's already a note called “${name}” here` : err.status === 400 ? 'Names can’t start with a dot or contain \\ : * ? " < > |' : err.message);
     }
@@ -2829,13 +2834,17 @@ function wireScreen() {
     }
     // No "are you sure?": the snackbar's Undo (and the Trash page) put it back.
     await flush();
+    const { path, editor } = screen;
     try {
-      const { trashed_to } = await api.trashNote(screen.path);
-      recentRevisions.delete(screen.path);
-      clearUnsaved(screen.path);
-      screen.saved = screen.editor.getText();
+      const { trashed_to } = await api.trashNote(path);
+      recentRevisions.delete(path);
+      clearUnsaved(path);
       toast('Moved to trash', { action: 'Undo', onAction: () => restore(trashed_to) });
-      back();
+      // Unless you've gone somewhere else while it was on its way.
+      if (screen.editor === editor) {
+        screen.saved = editor.getText();
+        back();
+      }
       loadNotes();
     } catch (err) {
       toast(err.message);
