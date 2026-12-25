@@ -1,6 +1,7 @@
 package nz.joshp.sink.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -508,7 +509,11 @@ class MainActivity : ComponentActivity() {
                 u,
                 onDownload = {
                     update = null
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl)))
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.apkUrl)))
+                    } catch (_: ActivityNotFoundException) {
+                        android.widget.Toast.makeText(this, "No browser to download it with", android.widget.Toast.LENGTH_LONG).show()
+                    }
                 },
                 onSkip = {
                     update = null

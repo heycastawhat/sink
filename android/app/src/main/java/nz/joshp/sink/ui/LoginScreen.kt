@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.foundation.layout.width
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -79,7 +80,14 @@ fun LoginScreen(settings: Settings, initialServer: String?, busy: Boolean, error
     fun submit() {
         if (busy || server.isBlank()) return
         haptics.confirm()
-        scope.launch { SignIn.start(context, settings, normalizeServerUrl(server)) }
+        scanError = null
+        scope.launch {
+            try {
+                SignIn.start(context, settings, normalizeServerUrl(server))
+            } catch (_: ActivityNotFoundException) {
+                scanError = "Signing in needs a web browser on this phone, or scan a code instead"
+            }
+        }
     }
 
     // The scanner is the app's own (QrScanner), so it needs the camera permission but not Google Play services.
