@@ -4,7 +4,7 @@ import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { migrations, openDb } from "./db";
-import { parseNote, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
+import { inlineTags, parseNote, setFrontmatterKey, toFtsQuery, Vault } from "./notes";
 
 const day = 86_400_000;
 let dir: string;
@@ -321,4 +321,8 @@ test("todos leave the list when their note moves into Templates, and come back w
   await vault.move("Templates/Trip.md", "Trip.md");
   await vault.move("Templates/Lists", "Lists");
   expect(listed()).toEqual(["Lists/Shop.md", "Trip.md"]);
+});
+
+test("a # in any kind of code block isn't a tag", () => {
+  expect(inlineTags("~~~\n#one\n~~~\n````\n```\n#two\n````\n> ```\n> #three\n> ```\n#four\n\n```\n#five")).toEqual(["four"]);
 });

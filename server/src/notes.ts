@@ -227,7 +227,8 @@ const CODE_OR_COMMENT = new RegExp(`(?<code>${CODE.source})|%%[\\s\\S]*?(?:%%|(?
 
 /** `#tags` in the text, Obsidian rules: not in code, not all digits, may nest with `/`. */
 export function inlineTags(body: string): string[] {
-  const text = body.replace(/```[\s\S]*?```|`[^`\n]*`/g, " ");
+  // The second pass is for fences in a quote or callout, which don't start their line.
+  const text = body.replace(CODE, " ").replace(/```[\s\S]*?```|`[^`\n]*`/g, " ");
   const tags = [...text.matchAll(/(?:^|[\s(])#([\p{L}\p{N}_\-/]+)/gu)].map((m) => m[1]!.replace(/\/+$/, ""));
   return tags.filter((t) => t && !/^[\d/]+$/.test(t));
 }
