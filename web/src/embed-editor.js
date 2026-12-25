@@ -140,7 +140,19 @@ window.sink = {
         clearTimeout(timer);
         timer = setTimeout(() => bridge.changed(preserveUnchangedText(t)), 250);
       },
-      onOpenLink: (target) => bridge.openLink(target),
+      onOpenLink: (target, { path } = {}) => {
+        // [[#Heading]]: further up or down this note, not one the app would make.
+        if (target.startsWith('#')) {
+          const heading = target.split('#').pop().trim().toLowerCase();
+          const at = markdown.getText().split('\n').findIndex((l) => /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(l)?.[1].toLowerCase() === heading);
+          if (at >= 0) markdown.goToLine(at);
+          return;
+        }
+        // The app has no way to open one from here, and would make a note of that name.
+        if (/\.pdf(#|$)/i.test(target)) return;
+        const known = links.some((l) => `${l.detail ? `${l.detail}/` : ''}${l.label}.md` === path);
+        bridge.openLink(known ? path : target);
+      },
       // Only when the app can take them (an older app can't, and a pasted image then goes the browser's way).
       uploadFile: bridge.uploadImage ? uploadFile : undefined,
       onError: (err) => bridge.haptic?.('reject'),

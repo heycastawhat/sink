@@ -72,6 +72,23 @@ export const copyText = async (text) => navigator.clipboard.writeText(text);
 /** Keeps an open menu's last items reachable in a short window (a phone on its side): it scrolls there. */
 export const fitMenu = (menu) => (menu.style.maxHeight = `${innerHeight - menu.getBoundingClientRect().top - 8}px`);
 
+/**
+ * A markdown link to another note or a PDF (`[x](../Other%20note.md#Part)`) as the target of a [[link]], and the vault
+ * path it means seen from the note at `from`. Null for anything else.
+ */
+export function noteLink(href, from) {
+  if (!/^(?![a-z][\w+.-]*:|\/\/).*?(\.(md|pdf)(#.*)?|^#.+)$/i.test(href)) return null;
+  const link = decodeLink(href);
+  const target = link.replace(/^(\.{0,2}\/)+/, '');
+  if (!from || /^[#/]/.test(link)) return { target };
+  const parts = folderOf(from).split('/').filter(Boolean);
+  for (const part of link.replace(/#.*$/, '').split('/')) {
+    if (part === '..') parts.pop();
+    else if (part && part !== '.') parts.push(part);
+  }
+  return { target, path: parts.join('/') };
+}
+
 /** A link's %-escapes decoded, or the link as written when they don't decode (`50%off.png`). */
 export function decodeLink(href) {
   try {

@@ -386,17 +386,53 @@ function gapUnder(state) {
   const { head, empty } = state.selection.main;
   const line = state.doc.lineAt(head);
   if (!empty || head !== line.to || state.readOnly || state.field(activeCell)) return '';
-  if (unfinished(state, head)) return '';
+  if (unfinished(state, head) || state.field(typedRow) != null) return '';
   const end = line.length ? head : line.from - 1;
   return end > 0 && tableNode(state, end)?.to === end ? (line.length ? '\n\n' : '\n') : '';
 }
 
+const inserted = (tr) => {
+  let text = '';
+  tr.changes.iterChanges((_a, _b, _c, _d, t) => (text += t));
+  return text;
+};
+/** Lines that all start with a pipe, and aren't a table of their own: more rows for the table above. */
+const isRows = (text) => {
+  const lines = text.trim().split('\n');
+  return lines.every((l) => /^\s*\|/.test(l)) && !/^[\s|:-]*-[\s|:-]*$/.test(lines[1] ?? '');
+};
+
+/** Where the row being typed under a table by hand (`| 1 | 2 |`) starts, until the caret goes elsewhere. */
+export const typedRow = StateField.define({
+  create: () => null,
+  update(from, tr) {
+    if (!tr.docChanged) return tr.selection ? null : from;
+    const { head } = tr.state.selection.main;
+    const { from: line, text } = tr.state.doc.lineAt(head);
+    if (from != null) return tr.changes.mapPos(from, -1) === line && /^\s*\|/.test(text) ? line : null;
+    return tr.isUserEvent('input.type') && gapUnder(tr.startState) && isRows(inserted(tr)) ? line : null;
+  },
+});
+
 // Markdown reads a line right under a table as another row, so the first letter typed there would jump into the table
-// and take the caret with it. It gets a blank line first.
+// and take the caret with it. It gets a blank line first, and so does a paste. A row's `|` is meant for the table.
 const typeUnder = [
   EditorState.transactionFilter.of((tr) => {
-    const insert = tr.isUserEvent('input.type') && gapUnder(tr.startState);
-    return insert ? [tr, { changes: { from: tr.startState.selection.main.head, insert }, sequential: true }] : tr;
+    const { head } = tr.startState.selection.main;
+    let insert = (tr.isUserEvent('input.type') || tr.isUserEvent('input.paste')) && gapUnder(tr.startState);
+    if (!insert) return tr;
+    const text = inserted(tr);
+    if (!text) return tr;
+    if (!isRows(text)) insert = insert.slice(/^\n*/.exec(text)[0].length);
+    else {
+      insert = insert.slice(1);
+      // Text right under the caret's line would become a row as well.
+      const { doc } = tr.startState;
+      const line = doc.lineAt(head);
+      if (!text.endsWith('\n') && line.number < doc.lines && doc.line(line.number + 1).text.trim())
+        return [tr, { changes: [{ from: head, insert }, { from: tr.changes.mapPos(head, 1), insert: '\n' }], sequential: true }];
+    }
+    return insert ? [tr, { changes: { from: head, insert }, sequential: true }] : tr;
   }),
   // Before an input method starts on a word: moving the text it's composing would cut the word off.
   EditorView.domEventHandlers({
@@ -407,4 +443,4 @@ const typeUnder = [
   }),
 ];
 
-export const tableEditing = [activeCell, toolbar, tablePaste, typeUnder];
+export const tableEditing = [activeCell, typedRow, toolbar, tablePaste, typeUnder];

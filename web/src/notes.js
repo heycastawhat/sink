@@ -1432,7 +1432,7 @@ function findLinked(target) {
   );
 }
 
-async function openLink(target, { external } = {}) {
+async function openLink(target, { external, path } = {}) {
   if (external) return window.open(target, '_blank', 'noopener');
   const name = target.split('#')[0].replace(/\.md$/i, '').trim();
   // [[#Heading]]: further up or down this note.
@@ -1446,7 +1446,7 @@ async function openLink(target, { external } = {}) {
   // Before the list is in, every link looks like one to a note that doesn't exist yet.
   if (!state.loaded) await loadNotes();
   if (!state.loaded) return;
-  const hit = findLinked(target);
+  const hit = state.notes.find((n) => n.path === path) ?? findLinked(target);
   await flush();
   if (hit) return navigate(noteHash(hit.path));
   // Like Obsidian: following a link to a note that doesn't exist creates it.

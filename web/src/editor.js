@@ -2,7 +2,7 @@
 // CodeMirror edits the raw text (files are the truth, and Obsidian edits them too), with Obsidian-style live preview:
 // markup hides on lines the cursor isn't on, checkboxes tick, `![[images]]` show, `[[links]]` open.
 
-import { EditorSelection, EditorState, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state';
+import { EditorSelection, EditorState, Prec, RangeSetBuilder, StateEffect, StateField, Text, Transaction } from '@codemirror/state';
 import {
   EditorView,
   Decoration,
@@ -13,7 +13,7 @@ import {
 } from '@codemirror/view';
 import { defaultKeymap, history, historyField, historyKeymap, indentLess, indentMore, indentWithTab, redo, undo } from '@codemirror/commands';
 import { syntaxTree, syntaxHighlighting, HighlightStyle, indentOnInput, indentUnit } from '@codemirror/language';
-import { markdown, markdownLanguage, markdownKeymap } from '@codemirror/lang-markdown';
+import { insertNewlineContinueMarkupCommand, markdown, markdownLanguage, markdownKeymap } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
 import { search, searchKeymap, highlightSelectionMatches, openSearchPanel } from '@codemirror/search';
 import { autocompletion, closeBrackets, closeBracketsKeymap, acceptCompletion } from '@codemirror/autocomplete';
@@ -21,9 +21,9 @@ import { tags as t } from '@lezer/highlight';
 import './editor.css';
 import { buzz } from './haptics.js';
 import { pasteHtmlImage } from './paste-image.js';
-import { inlineHtml, tableCells } from './util.js';
+import { inlineHtml, noteLink, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
-import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode, unfinished } from './table-edit.js';
+import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode, typedRow, unfinished } from './table-edit.js';
 
 const highlight = HighlightStyle.define([
   { tag: t.heading1, class: 'cm-h1' },
@@ -378,7 +378,7 @@ function tablesDeco(state) {
       if (state.sliceDoc(from, node.from).trim()) return false;
       const to = state.doc.lineAt(node.to).to;
       const active = sel.some((r) => r.head >= from && r.head <= to) && state.field(activeCell);
-      const typing = sel.some((r) => r.head === to) && unfinished(state, to);
+      const typing = sel.some((r) => r.head === to) && (state.field(typedRow) != null || unfinished(state, to));
       if (active || !(typing || sel.some((r) => r.to >= from && r.from < to))) {
         // At the very end of the note an empty line stays under it: without one the caret has nowhere to be, and what's
         // typed is lost.
@@ -505,6 +505,7 @@ class NoteEmbedWidget extends WidgetType {
         embedCache: cache,
         embedDepth: depth + 1,
         embedTrail: [...trail, note.path],
+        path: note.path,
       });
       view.requestMeasure();
     });
@@ -793,6 +794,13 @@ function livePreview(opts) {
       labels ??= new Set([...state.doc.toString().matchAll(/^ {0,3}\[([^\]\n]+)\]:/gm)].map((m) => m[1].trim().toLowerCase()));
       return labels.has(label.trim().toLowerCase());
     };
+    const plainBrackets = (link) => {
+      if (link.getChild('URL') || state.sliceDoc(link.from - 1, link.from) === '[') return false;
+      const ref = link.getChild('LinkLabel');
+      const [open, close] = link.getChildren('LinkMark');
+      const label = ref && ref.to - ref.from > 2 ? state.sliceDoc(ref.from + 1, ref.to - 1) : state.sliceDoc(open.to, close.from);
+      return !/^!\w+$/.test(label) && !defined(label);
+    };
 
     // YAML frontmatter isn't markdown (its closing --- would read as a heading underline): show it as quiet properties.
     const fmEnd = frontmatterEnd(state);
@@ -861,6 +869,10 @@ function livePreview(opts) {
             }
             return;
           }
+          if (name === 'Link' && plainBrackets(node.node)) {
+            add(node.from, node.to, Decoration.mark({ class: 'cm-not-link' }));
+            return;
+          }
           if (onActive) return;
           if (name === 'HorizontalRule') {
             add(node.from, node.to, Decoration.replace({ widget: new RuleWidget() }));
@@ -891,14 +903,12 @@ function livePreview(opts) {
             // [text](url): keep the text, hide the brackets and url.
             const marks = [];
             let url = null;
-            let label = '';
             const c = node.node.cursor();
             if (c.firstChild()) {
               do {
                 if (c.name === 'LinkMark') marks.push([c.from, c.to]);
                 // `<…>` around an address (one with spaces, say) isn't part of it.
                 if (c.name === 'URL') url = state.sliceDoc(c.from, c.to).replace(/^<(.*)>$/, '$1');
-                if (c.name === 'LinkLabel') label = state.sliceDoc(c.from + 1, c.to - 1);
               } while (c.nextSibling());
             }
             if (name === 'Image' && url) {
@@ -908,7 +918,6 @@ function livePreview(opts) {
               add(node.from, node.to, Decoration.replace({ widget: new ImageWidget(resolved, '', href) }));
               return false;
             }
-            if (marks.length >= 2 && !url && !defined(label || state.sliceDoc(marks[0][1], marks[1][0]))) return;
             if (marks.length >= 2) {
               add(marks[0][0], marks[0][1], Decoration.replace({}));
               add(marks[1][0], node.to, Decoration.replace({}));
@@ -1048,7 +1057,13 @@ function pasteLink(e, view) {
   if (view.state.selection.ranges.length > 1 || !text || /[\n[\]]/.test(text) || /^\w+:\/\//.test(text)) return false;
   if (inCode(view.state, from) || from < frontmatterEnd(view.state)) return false;
   e.preventDefault();
-  const insert = `[${text}](${url})`;
+  // A bracket without its other half would end the link early, or never.
+  let open = 0;
+  for (const c of url) {
+    if (c === '(') open++;
+    else if (c === ')' && --open < 0) break;
+  }
+  const insert = `[${text}](${open ? url.replace(/\(/g, '%28').replace(/\)/g, '%29') : url})`;
   view.dispatch({
     changes: { from, to, insert },
     selection: { anchor: from + insert.length },
@@ -1062,7 +1077,7 @@ function pasteLink(e, view) {
  * Builds an editor in `parent`.
  *  doc            initial text
  *  onChange(text) every edit
- *  onOpenLink(target, {newTab})  [[wikilink]] or url clicked
+ *  onOpenLink(target, {newTab, path})  [[wikilink]] or url clicked; `path`: the note a relative link points at, if it's there
  *  readOnly                      a page to read (a shared note), not edit
  *  resolveEmbed(name) -> url     for ![[image.png]]; or a Promise of one, the same object for the same name
  *  resolveImage(src) -> url      for ![](relative/path.png); likewise
@@ -1203,7 +1218,10 @@ export function createEditor(opts) {
         EditorView.lineWrapping,
         // Room to keep clear when scrolling the cursor into view (the Android app's toolbar floats over the page bottom).
         EditorView.scrollMargins.of(() => ({ bottom: opts.bottomMargin?.() ?? 0 })),
-        markdown({ base: markdownLanguage, codeLanguages: languages, addKeymap: true }),
+        // One Enter on an empty item leaves the list, as in Obsidian, rather than spacing the list out first.
+        Prec.high(keymap.of([{ key: 'Enter', run: insertNewlineContinueMarkupCommand({ nonTightLists: false }) }])),
+        // Its own paste of an address over text would come before pasteLink.
+        markdown({ base: markdownLanguage, codeLanguages: languages, addKeymap: true, pasteURLAsLink: false }),
         syntaxHighlighting(highlight),
         livePreview(opts),
         properties,
@@ -1270,10 +1288,17 @@ export function createEditor(opts) {
               let node = syntaxTree(view.state).resolveInner(view.posAtDOM(href), 1);
               while (node.parent && node.name !== 'URL') node = node.parent;
               // A `[text][ref]` link has none of its own.
-              const url = href.dataset.href ?? (node.name === 'URL' ? view.state.sliceDoc(node.from, node.to) : '');
+              const url = (href.dataset.href ?? (node.name === 'URL' ? view.state.sliceDoc(node.from, node.to) : '')).replace(/^<(.*)>$/, '$1');
               if (/^(https?:|mailto:)/i.test(url)) {
                 e.preventDefault();
                 opts.onOpenLink?.(url, { external: true });
+                return true;
+              }
+              const note = noteLink(url, opts.path);
+              if (note) {
+                e.preventDefault();
+                buzz('tick');
+                opts.onOpenLink?.(note.target, { newTab: e.shiftKey, path: note.path });
                 return true;
               }
             }
