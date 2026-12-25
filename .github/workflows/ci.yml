@@ -23,7 +23,8 @@ jobs:
         working-directory: web
         run: |
           bun install --frozen-lockfile
-          bun test
+          # Some files mock modules the others use; file order differs between machines.
+          bun test --isolate
           bun run build
       - name: Browser extension
         working-directory: extension
