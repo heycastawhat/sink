@@ -267,3 +267,24 @@ test("undated repeating todos in one note can be ticked one after another from t
     for (const line of [0, 1, 2]) expect((await tick(line)).status).toBe(409);
     expect((await vault.read(path)).content).toBe(all);
   }));
+
+test("undoing a tick puts back the mark an in-progress todo had", () =>
+  todoApi(async (vault, post) => {
+    const path = "Work.md";
+    const raws = ["- [/] Report 📅 2026-12-01", "- [ ] Email", "- [$] Bins 🔁 every week 📅 2026-12-01", "- [x] Old ✅ 2026-01-01"];
+    const before = `${raws.join("\n")}\n`;
+    await vault.write(path, before, null);
+    for (const line of [0, 1, 2]) {
+      const { body } = await post("/todos/toggle", { path, line, raw: raws[line], done: true });
+      expect((await vault.read(path)).content).toContain("- [x]");
+      expect((await post("/todos/toggle", { path, line: body.line, raw: body.raw, done: false, next: body.next })).body.raw).toBe(raws[line]);
+      expect((await vault.read(path)).content).toBe(before);
+    }
+    expect((await post("/todos/toggle", { path, line: 3, raw: raws[3], done: false })).body.raw).toBe("- [ ] Old");
+    // The same words ticked from a blank box later go back to that.
+    await vault.write("B.md", "- [/] Same\n", null);
+    const first = (await post("/todos/toggle", { path: "B.md", line: 0, raw: "- [/] Same", done: true })).body;
+    await vault.write("B.md", "- [ ] Same\n", (await vault.read("B.md")).hash);
+    await post("/todos/toggle", { path: "B.md", line: 0, raw: "- [ ] Same", done: true });
+    expect((await post("/todos/toggle", { path: "B.md", line: 0, raw: first.raw, done: false })).body.raw).toBe("- [ ] Same");
+  }));
