@@ -48,6 +48,17 @@ s.it("a page inside a Notion database row keeps its first paragraph", async () =
   expect(s.sink.read("Notion/Tasks/Report/Calls.md")).toBe("# Calls\n\nReminder: ring the bank\n\nMore\n");
 });
 
+s.it("Notion database rows with the same title each link to their own page", async () => {
+  await notion({
+    [`Log ${id(1)}.csv`]: "Name,Status,Owner\nStandup,Done,\nStandup,Open,Sam\nStandup,Open,\n",
+    [`Log ${id(1)}/Standup ${id(2)}.md`]: "# Standup\n\nStatus: Open\n\nThird\n",
+    [`Log ${id(1)}/Standup ${id(3)}.md`]: "# Standup\n\nStatus: Open\nOwner: Sam\n\nSecond\n",
+    [`Log ${id(1)}/Standup ${id(4)}.md`]: "# Standup\n\nStatus: Done\n\nFirst\n",
+  });
+  const linked = [...s.sink.read("Notion/Log.md")!.matchAll(/\[\[([^\\]+)\\\|/g)].map((m) => s.sink.read(`${m[1]}.md`)!.trim().split("\n").at(-1));
+  expect(linked).toEqual(["First", "Second", "Third"]);
+});
+
 s.it("importing the same Keep export twice skips a long title cut inside an emoji", async () => {
   const { importKeep } = await import("../web/src/keep-import.js");
   const files = [new File([JSON.stringify({ title: `${"a".repeat(59)}🎉 party plans`, textContent: "Cake" })], "note.json")];

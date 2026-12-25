@@ -120,20 +120,35 @@ export function propertiesToFrontmatter(text) {
   return `---\n${front.join('\n')}\n---\n${m[1]}${text.slice(m[0].length)}`;
 }
 
-/** A database's CSV as a note: a markdown table whose first column links to each row's page. */
-export function csvToMarkdown(csv, src, targets) {
+/** A database's CSV as a note: a markdown table whose first column links to each row's page (`read(path)`: its text). */
+export async function csvToMarkdown(csv, src, targets, read) {
   const [head, ...rows] = parseCsv(csv).filter((r) => r.some((c) => c.trim()));
   if (!head) return '';
   // Row pages live in a folder named like the CSV ("Tasks abc123/Write report def456.md").
   const rowsDir = src.replace(/(_all)?\.csv$/i, '/');
   const rowPages = new Map();
   for (const [path, t] of targets) {
-    if (path.startsWith(rowsDir) && !path.slice(rowsDir.length).includes('/')) rowPages.set(cleanName(path.slice(rowsDir.length)), t);
+    if (!path.startsWith(rowsDir) || path.slice(rowsDir.length).includes('/')) continue;
+    const name = cleanName(path.slice(rowsDir.length));
+    rowPages.set(name, [...(rowPages.get(name) ?? []), { ...t, src: path }]);
   }
+  // Rows with the same title are told apart by the properties their pages start with.
+  for (const pages of rowPages.values()) {
+    if (pages.length > 1) for (const p of pages) p.lines = (await read(p.src)).split(/\r?\n/);
+  }
+  const matches = (p, r) =>
+    head.slice(1).filter((key, i) => (r[i + 1] ? p.lines.includes(`${key}: ${r[i + 1]}`) : !p.lines.some((l) => l.startsWith(`${key}: `)))).length;
+  const pageOf = (r) => {
+    const pages = rowPages.get(fileNameFor(r[0] ?? '')) ?? [];
+    if (pages.length < 2) return pages[0];
+    const best = pages.reduce((a, b) => (matches(b, r) > matches(a, r) ? b : a));
+    pages.splice(pages.indexOf(best), 1);
+    return best;
+  };
   const cell = (s) => s.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
   const line = (cells) => `| ${cells.join(' | ')} |`;
   const body = rows.map((r) => {
-    const page = rowPages.get(fileNameFor(r[0] ?? ''));
+    const page = pageOf(r);
     const first = page ? `[[${page.path}\\|${cell(r[0])}]]` : cell(r[0] ?? '');
     return line([first, ...head.slice(1).map((_, i) => cell(r[i + 1] ?? ''))]);
   });
@@ -173,7 +188,7 @@ export async function importNotion(files, progress = () => {}) {
     try {
       const raw = text.decode(await entries.get(src)());
       let content;
-      if (csvSources.has(src)) content = csvToMarkdown(raw, src, targets);
+      if (csvSources.has(src)) content = await csvToMarkdown(raw, src, targets, async (page) => text.decode(await entries.get(page)()));
       else {
         // Upload what the page links to first, so the rewrite below can swap in the embeds.
         for (const m of raw.matchAll(/\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g)) {
