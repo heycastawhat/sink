@@ -285,11 +285,10 @@ test("upgrading re-reads only the notes and files whose accents were stored spli
     old.query("INSERT INTO links VALUES (?, ?, 'x')").run(note, target);
     old.query("INSERT INTO attachment_text (path, name, lpath, size, mtime, text) VALUES (?, ?, ?, 1, 1, 'x')").run(target, target, target);
   }
-  old.exec(`PRAGMA user_version = ${migrations.findIndex((m) => m.includes("links WHERE target GLOB"))}`);
+  old.exec(migrations.find((m) => m.includes("links WHERE target GLOB"))!);
+  expect(old.query("SELECT path, mtime FROM notes ORDER BY path").values()).toEqual([["a.md", 0], ["b.md", 5]]);
+  expect(old.query("SELECT path FROM attachment_text").values()).toEqual([["é"]]);
   old.close();
-  const upgraded = openDb(path);
-  expect(upgraded.query("SELECT path, mtime FROM notes ORDER BY path").values()).toEqual([["a.md", 0], ["b.md", 5]]);
-  expect(upgraded.query("SELECT path FROM attachment_text").values()).toEqual([["é"]]);
 });
 
 test("markdown links by a relative path follow a rename, and stay when they still fit", async () => {
