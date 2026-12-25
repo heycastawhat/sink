@@ -591,3 +591,46 @@ test("a half-typed word finds what the whole one does", async () => {
   expect(found("nothing organiz")).toEqual([]);
   for (const q of ["categorizat", "happine"]) expect(vault.searchDocuments(toFtsQuery(q)!, 5).map((d) => d.path)).toEqual(["Files/Scan.pdf"]);
 });
+
+test("a trashed folder of only pictures is in the trash list, to restore or delete", async () => {
+  const pic = (path: string) => vault.writeFile(path, new Uint8Array(3), null);
+  const listed = async () => (await vault.listTrash()).map((t) => ({ path: t.path, title: t.title, excerpt: t.excerpt, size: t.size, original: t.original }));
+  await pic("Trips/Japan/a.png");
+  await pic("Trips/Japan/more/b.jpg");
+  await vault.trash("Trips/Japan");
+  const japan = { path: "Trips/Japan", title: "Japan", excerpt: "2 files", size: 6, original: "Trips/Japan" };
+  expect(await listed()).toEqual([japan]);
+  await vault.restore("Trips/Japan");
+  expect(existsSync(file("Trips/Japan/more/b.jpg"))).toBe(true);
+  expect(await listed()).toEqual([]);
+
+  // One with a note in it shows as that note, as before.
+  await vault.create("Mixed", "Note", "x");
+  await pic("Mixed/c.png");
+  await vault.trash("Mixed");
+  expect(await listed()).toMatchObject([{ path: "Mixed/Note.md" }]);
+  await vault.emptyTrash();
+
+  // Deleted for good, but not the note trashed into its place since.
+  await vault.trash("Trips/Japan");
+  await vault.create("Trips/Japan", "Later", "keep me");
+  await vault.trash("Trips/Japan/Later.md");
+  expect((await listed()).map((t) => t.path).sort()).toEqual(["Trips/Japan", "Trips/Japan/Later.md"]);
+  await vault.deleteForever("Trips/Japan");
+  expect((await listed()).map((t) => t.path)).toEqual(["Trips/Japan/Later.md"]);
+  expect(existsSync(file(".trash/Trips/Japan/a.png"))).toBe(false);
+  await vault.deleteForever("Trips/Japan/Later.md");
+  expect(existsSync(file(".trash/Trips"))).toBe(false);
+
+  // Assistants don't hear of what only a private note uses, by a folder's name either.
+  await vault.create("", "Diary", "---\nprivate: true\n---\n![](Health/scan.png)");
+  await pic("Health/scan.png");
+  await vault.trash("Health");
+  await vault.create("Secrets", "One", "---\nprivate: true\n---\nx");
+  await pic("Secrets/d.png");
+  await vault.trash("Secrets");
+  expect(await assistantWrites.run(true, listed)).toEqual([]);
+  expect((await listed()).map((t) => t.path).sort()).toEqual(["Health", "Secrets/One.md"]);
+  // Only what Sink trashed as a folder can go that way.
+  await expect(vault.deleteForever("Nope")).rejects.toMatchObject({ status: 400 });
+});

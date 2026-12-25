@@ -3083,7 +3083,7 @@ function renderTrash() {
     .map((t) => {
       const folder = folderOf(t.original);
       return `<article class="trash-row" data-trash="${esc(t.path)}">
-  <span class="trash-icon">${ic(isBoardPath(t.original) ? 'draw' : isPdf(t.original) ? 'picture_as_pdf' : 'description')}</span>
+  <span class="trash-icon">${ic(isBoardPath(t.original) ? 'draw' : isPdf(t.original) ? 'picture_as_pdf' : /\.md$/i.test(t.original) ? 'description' : 'folder')}</span>
   <div class="grow">
     <div class="trash-title">${esc(t.title)}</div>
     ${t.excerpt ? `<div class="muted small trash-excerpt">${esc(t.excerpt.split('\n').slice(0, 2).join(' · '))}</div>` : ''}

@@ -1632,10 +1632,15 @@ export class Vault {
     return cleanPath(raw.trim().replace(/^\/*\.trash\//, ""), "file");
   }
 
-  /** Every note in `.trash/`, newest deletion first. Notes Obsidian trashed are listed too (dated by ctime). */
+  /**
+   * Every note in `.trash/`, newest deletion first. Notes Obsidian trashed are listed too (dated by ctime). A folder
+   * trashed with no notes in it to stand for it (only pictures, say) is an entry of its own.
+   */
   async listTrash(): Promise<TrashedNote[]> {
     const rows = this.trashRows();
     const out: TrashedNote[] = [];
+    const withNotes = new Set<string>();
+    const others = new Map<string, { files: number; size: number; private: boolean }>();
     const walk = async (rel: string) => {
       const entries = await readdir(join(this.dir, TRASH, rel), { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
         if (err.code === "ENOENT") return [];
@@ -1645,8 +1650,18 @@ export class Vault {
         if (e.name.startsWith(".")) continue;
         const path = rel ? `${rel}/${e.name}` : e.name;
         if (e.isDirectory()) await walk(path);
-        if (!e.isFile() || !/\.(md|pdf(?: \d+)?)$/i.test(e.name)) continue;
+        if (!e.isFile()) continue;
         const from = trashOrigin(rows, path);
+        if (!/\.(md|pdf(?: \d+)?)$/i.test(e.name)) {
+          if (!from || from.row === path) continue;
+          const o = others.get(from.row) ?? { files: 0, size: 0, private: false };
+          o.files++;
+          o.size += (await stat(join(this.dir, TRASH, path)).catch(vanished))?.size ?? 0;
+          o.private ||= this.isPrivateFile(from.original);
+          others.set(from.row, o);
+          continue;
+        }
+        if (from) withNotes.add(from.row);
         const original = from?.original ?? path;
         const pdf = /\.pdf$/i.test(original);
         if (!pdf && !/\.md$/i.test(path)) continue;
@@ -1677,6 +1692,11 @@ export class Vault {
       await walk("");
     } catch (err) {
       fsError(err, "trash");
+    }
+    for (const { path, original, at } of rows) {
+      const o = others.get(path);
+      if (!o || withNotes.has(path) || (o.private && limited())) continue;
+      out.push({ path, original, title: basename(original), excerpt: o.files === 1 ? "1 file" : `${o.files} files`, deleted_at: at, size: o.size });
     }
     return out.sort((a, b) => b.deleted_at - a.deleted_at);
   }
@@ -1779,10 +1799,13 @@ export class Vault {
     }
   }
 
-  /** Deletes one trashed note or PDF for good. */
+  /** Deletes one trashed note, PDF or folder for good. */
   async deleteForever(trashPath: string): Promise<void> {
     const rel = this.trashPath(trashPath);
-    const from = trashOrigin(this.trashRows(), rel);
+    const rows = this.trashRows();
+    const from = trashOrigin(rows, rel);
+    if (from?.row === rel && (await stat(await this.abs(`${TRASH}/${rel}`)).catch(() => null))?.isDirectory())
+      return this.removeTrashed(rel, rows.map((r) => r.path).filter((p) => p.startsWith(rel + "/"))).catch((err) => fsError(err, "folder"));
     if (!/\.pdf$/i.test(from?.original ?? rel)) cleanPath(rel, "note");
     try {
       const abs = await this.abs(`${TRASH}/${rel}`);
@@ -1827,21 +1850,26 @@ export class Vault {
           .query<{ path: string }, [number, string, number]>("SELECT path FROM trash WHERE substr(path, 1, ?) = ? AND at >= ?")
           .all(chars(path) + 1, path + "/", cutoff)
           .map((r) => r.path);
-        const abs = await this.abs(`${TRASH}/${path}`);
-        if (await exists(abs)) purged++;
-        if (keep.length) {
-          await this.rmExcept(abs, path, keep);
-          this.db.query("DELETE FROM trash WHERE path = ?").run(path);
-          continue;
-        }
-        await rm(abs, { recursive: true, force: true });
-        this.forget(`${TRASH}/${path}`);
-        await this.tidyTrash(dirname(path), path);
+        if (await exists(await this.abs(`${TRASH}/${path}`))) purged++;
+        await this.removeTrashed(path, keep);
       } catch (err) {
         console.warn(`[notes] couldn't purge .trash/${path}: ${(err as Error).message}`);
       }
     }
     return purged;
+  }
+
+  /** Deletes the trashed `path` and its row, but not the trashed paths in `keep`, which landed inside it later. */
+  private async removeTrashed(path: string, keep: string[]) {
+    const abs = await this.abs(`${TRASH}/${path}`);
+    if (keep.length) {
+      await this.rmExcept(abs, path, keep);
+      this.db.query("DELETE FROM trash WHERE path = ?").run(path);
+      return;
+    }
+    await rm(abs, { recursive: true, force: true });
+    this.forget(`${TRASH}/${path}`);
+    await this.tidyTrash(dirname(path), path);
   }
 
   /**
