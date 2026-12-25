@@ -39,7 +39,8 @@ const saveBody = z.object({
 });
 const createBody = z.object({
   folder: z.string().max(1024).default(""),
-  title: z.string().trim().max(200).default(""),
+  // Cut to a file name's length by the vault. The Android app's conflict copies are titled with the whole old name.
+  title: z.string().trim().max(1000).default(""),
   content: z.string().default(""),
   // For a note written offline: makes one note however often it's sent.
   client_id: z.string().max(100).optional(),

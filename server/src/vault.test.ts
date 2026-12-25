@@ -500,3 +500,37 @@ test.skipIf(process.getuid?.() === 0)("a file or folder Sink may not read is ski
   await vault.scan();
   expect(deleted).toEqual(["Shut/In.md"]);
 });
+
+test("notes with names as long as the disk allows are trashed, restored and copied again and again", async () => {
+  // 252 bytes with letters of two, so a cut in the wrong place shows; and its folder as long.
+  const name = "é".repeat(125);
+  const long = `${name}.md`;
+  for (const [path, folder] of [[long, false], [`${name}/Note.md`, true]] as const) {
+    const top = folder ? name : long;
+    const trashed: string[] = [];
+    for (const n of [1, 2, 3]) {
+      await vault.write(path, `text ${n}`, null);
+      trashed.push((await vault.trash(top)).trashed_to);
+    }
+    expect(new Set(trashed).size).toBe(3);
+    expect((await vault.listTrash()).map((t) => t.original)).toEqual([path, path, path]);
+    for (const t of trashed) await vault.restore(t);
+    const back = vault.manifest().map((n) => n.path);
+    expect(back.map(text).sort()).toEqual(["text 1", "text 2", "text 3"]);
+    expect(back).toContain(path);
+    for (const p of back) {
+      expect(p).not.toContain("\uFFFD");
+      await vault.trash(p.split("/")[0]!);
+    }
+    await vault.emptyTrash();
+  }
+  await vault.write(long, "text", null);
+  const copies = [await vault.duplicate(long), await vault.duplicate(long)].map((m) => m.path);
+  expect(copies[0]).toEndWith(" copy.md");
+  expect(copies[1]).toEndWith(" copy 1.md");
+  const board = `${"b".repeat(240)}.excalidraw.md`;
+  await vault.write(board, "x", null);
+  await vault.trash(board);
+  await vault.write(board, "y", null);
+  expect((await vault.trash(board)).trashed_to).toEndWith(" 1.excalidraw.md");
+});

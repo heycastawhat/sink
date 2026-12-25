@@ -121,12 +121,25 @@ export function fileNameFor(title: string): string {
     .trim()
     .replace(/^\.+/, "");
   // Whole characters (never half an emoji), and few enough bytes that `Name 12.md` still fits a 255-byte file name.
+  // What marks an app's conflict copy, or a board, survives the cut.
+  const end = /(?: \(conflict[^()]{0,40}\))?(?:\.excalidraw)?$/.exec(name)![0];
   let short = "";
-  for (const ch of name) {
-    if (short.length + ch.length > 100 || Buffer.byteLength(short + ch) > 200) break;
+  for (const ch of name.slice(0, name.length - end.length)) {
+    if ((short + ch + end).length > 100 || Buffer.byteLength(short + ch + end) > 200) break;
     short += ch;
   }
-  return short.trim() || "Untitled";
+  return (short.trimEnd() + end).trim() || "Untitled";
+}
+
+/** `stem` (a path) with `end` on it, its last name cut short where the two would pass a file name's 255 bytes. */
+function withEnd(stem: string, end: string): string {
+  const at = stem.lastIndexOf("/") + 1;
+  let name = "";
+  for (const ch of stem.slice(at)) {
+    if (Buffer.byteLength(name + ch + end) > 255) break;
+    name += ch;
+  }
+  return stem.slice(0, at) + name + end;
 }
 
 /** Turns free text into a safe FTS5 query: every word becomes a quoted prefix term. */
@@ -1326,10 +1339,10 @@ export class Vault {
     const { content } = await this.read(path);
     const copy = setFrontmatterKey(setFrontmatterKey(content, "publish", null), "searchable", null);
     const ext = isBoard(path) ? ".excalidraw.md" : ".md";
-    const stem = `${path.slice(0, -ext.length)} copy`;
+    const stem = path.slice(0, -ext.length);
     for (let n = 0; n < 1000; n++) {
       try {
-        return await this.write(`${stem}${n ? ` ${n}` : ""}${ext}`, copy, null);
+        return await this.write(withEnd(stem, ` copy${n ? ` ${n}` : ""}${ext}`), copy, null);
       } catch (err) {
         if (!(err instanceof VaultError && err.status === 409)) throw err;
       }
@@ -1525,7 +1538,7 @@ export class Vault {
       // A numbered copy must still be recognised as a PDF or a board when listing and restoring it.
       const ext = !file ? "" : isBoard(path) ? path.slice(-".excalidraw.md".length) : extname(path);
       for (let n = 1; await exists(join(this.dir, dest)); n++) {
-        dest = `${TRASH}/${path.slice(0, path.length - ext.length)} ${n}${ext}`;
+        dest = withEnd(`${TRASH}/${path.slice(0, path.length - ext.length)}`, ` ${n}${ext}`);
       }
       // Inside the vault even if something in .trash is a symlink (a sync tool or another app could have put one there).
       await this.abs(dirname(dest));
@@ -1633,7 +1646,7 @@ export class Vault {
           if (was.publish || was.searchable) throw new VaultError(403, "not allowed with this token");
         }
       }
-      dest = await this.place(rel, true, (n) => (n ? `${original} ${n}` : original));
+      dest = await this.place(rel, true, (n) => (n ? withEnd(original, ` ${n}`) : original));
       // Notes trashed later into this folder came back with it: their own rows would purge whatever is there next.
       this.db.query("DELETE FROM trash WHERE substr(path, 1, ?) = ?").run(chars(rel) + 1, rel + "/");
       await this.tidyTrash(dirname(rel), from?.row);
@@ -1687,7 +1700,7 @@ export class Vault {
       const original = cleanPath(from?.original ?? rel, pdf ? "file" : "note");
       const ext = pdf ? extname(original) : original.toLowerCase().endsWith(".excalidraw.md") ? ".excalidraw.md" : ".md";
       const stem = original.slice(0, -ext.length);
-      const dest = await this.place(rel, false, (n) => (n ? `${stem} ${n}${ext}` : original));
+      const dest = await this.place(rel, false, (n) => (n ? withEnd(stem, ` ${n}${ext}`) : original));
       await this.tidyTrash(dirname(rel), from?.row);
       if (pdf) {
         this.keepPrivate(original, dest);

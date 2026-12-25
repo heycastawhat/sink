@@ -3209,3 +3209,20 @@ describe("moved_to", () => {
     expect(setup.db.query("SELECT old FROM moves").all()).toEqual([{ old: "B.md" }]);
   });
 });
+
+test("an app's conflict copy of a note with a long name is saved, and still named as one", async () => {
+  // What the Android app sends: the whole name, then the time.
+  for (const [name, end] of [["n".repeat(250), ".md"], ["é".repeat(120), ".excalidraw.md"]] as const) {
+    const title = `${name} (conflict 2026-12-25 19-30)${end.slice(0, -3)}`;
+    const res = await setup.app.request("/api/notes", {
+      method: "POST",
+      headers: { authorization: `Bearer ${await login()}`, "content-type": "application/json" },
+      body: JSON.stringify({ title, content: "mine" }),
+    });
+    expect(res.status).toBe(201);
+    const { path } = (await res.json()) as any;
+    expect(path).toEndWith(` (conflict 2026-12-25 19-30)${end}`);
+    expect(Buffer.byteLength(path)).toBeLessThan(250);
+  }
+  expect(fileNameFor("t".repeat(300))).toBe("t".repeat(100));
+});
