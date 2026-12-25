@@ -353,7 +353,7 @@ describe("reading a page in a worker", () => {
       longest = Math.max(longest, performance.now() - last);
       last = performance.now();
     }, 10);
-    const err = await readPage(SLOW, URL_, false, 1500).catch((e) => e);
+    const err = await readPage(SLOW, URL_, false, 400).catch((e) => e);
     clearInterval(beat);
     expect(err).toMatchObject({ status: 413 });
     expect(longest).toBeLessThan(500);
