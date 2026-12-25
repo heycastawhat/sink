@@ -7,6 +7,7 @@ import { Vault, VaultError } from "./notes";
 import {
   aligned,
   authenticated,
+  EmailIngest,
   handleMessage,
   parseAuthResults,
   senderAllowed,
@@ -153,6 +154,18 @@ describe("email routing", () => {
     expect((await handleMessage(cc, deps)).kind).toBe("todo");
   });
 
+  test("a markdown attachment doesn't get the message rejected", async () => {
+    const out = await handleMessage(mail({ subject: "Docs", attachments: [{ name: "README.md", type: "text/markdown", data: Buffer.from("# Hi") }] }), deps);
+    expect(out).toEqual({ kind: "note", path: "Inbox/Docs.md" });
+    expect((await deps.vault.read("Inbox/Docs.md")).content).toContain("![[README.md.txt]]");
+    expect(readFileSync(join(dir, "attachments/README.md.txt"), "utf8")).toBe("# Hi");
+  });
+
+  test("a line break encoded in the subject stays in the heading", async () => {
+    await handleMessage(mail({ subject: "=?utf-8?Q?One=0A---=0Atwo?=" }), deps);
+    expect((await deps.vault.read("Inbox/One --- two.md")).content).toContain("\n# One --- two\n");
+  });
+
   test("+todo appends to Todo.md, creating it first", async () => {
     expect(await handleMessage(mail({ to: "sink+todo@mail.test", subject: "Renew rego" }), deps)).toEqual({ kind: "todo", path: "Todo.md" });
     expect(readFileSync(join(dir, "Todo.md"), "utf8")).toBe("# Todo\n\n- [ ] Renew rego\n");
@@ -206,5 +219,49 @@ describe("email routing", () => {
       },
     } as unknown as Vault;
     expect((await handleMessage(mail({}), { ...deps, vault })).kind).toBe("retry");
+  });
+});
+
+describe("the mailbox watcher", () => {
+  /** The parts of ImapFlow a drain uses, over messages by uid; an Error is one the server fails to hand over. */
+  const mailbox = (messages: Record<number, string | Error>) => {
+    const moved: Record<string, string> = {};
+    const client = {
+      usable: true,
+      search: async () => Object.keys(messages).map(Number).filter((uid) => !moved[uid]),
+      fetchOne: async (uid: string) => {
+        const m = messages[Number(uid)]!;
+        if (m instanceof Error) throw m;
+        return { source: Buffer.from(m), envelope: { messageId: /^Message-ID: (.+)$/m.exec(m)?.[1]?.trim() } };
+      },
+      messageMove: async (uid: string, folder: string) => ((moved[uid] = folder), true),
+    };
+    return { client, moved };
+  };
+  const setup = () => {
+    const db = openDb(":memory:");
+    const vault = new Vault(db, mkdtempSync(join(tmpdir(), "sink-mail-")));
+    const config = { mailbox: "INBOX", processedFolder: "Done", rejectedFolder: "Rejected" } as any;
+    const ingest = new EmailIngest(config, { vault, allowedFrom: ["sam@example.com"], timeZone: "UTC", maxUploadBytes: 1000 }, db);
+    return { vault, drain: (client: unknown) => (ingest as any).drain(client) as Promise<void> };
+  };
+
+  test("a message the server can't hand over doesn't hold up the rest", async () => {
+    const { vault, drain } = setup();
+    const box = mailbox({ 1: new Error("Internal error"), 2: mail({ subject: "Second" }) });
+    await drain(box.client);
+    expect(box.moved).toEqual({ 2: "Done" });
+    expect((await vault.read("Inbox/Second.md")).content).toContain("Body text");
+  });
+
+  test("mail without a Message-ID isn't taken for another message with the same uid", async () => {
+    const { vault, drain } = setup();
+    const bare = (subject: string) => mail({ subject }).replace(/^Message-ID: .*\r\n/m, "");
+    await drain(mailbox({ 1: bare("First") }).client);
+    // The mailbox was made anew, so its uids start over.
+    await drain(mailbox({ 1: bare("Other") }).client);
+    // The same message again (it couldn't be moved the first time) is still filed once.
+    await drain(mailbox({ 5: bare("First") }).client);
+    expect(vault.list().notes.map((n) => n.path).sort()).toEqual(["Inbox/First.md", "Inbox/Other.md"]);
   });
 });

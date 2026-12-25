@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { ImapFlow } from "imapflow";
 import { simpleParser, type AddressObject, type Attachment, type ParsedMail } from "mailparser";
 import type { Config } from "./config";
@@ -147,7 +148,7 @@ export function plusTag(mail: ParsedMail): string | null {
 
 const firstAddress = (a: AddressObject | AddressObject[] | undefined) => (Array.isArray(a) ? a[0] : a)?.value[0];
 
-export const cleanSubject = (s: string | undefined) => (s ?? "").replace(/^\s*((fwd?|fw|re)\s*:\s*)+/i, "").trim();
+export const cleanSubject = (s: string | undefined) => (s ?? "").replace(/^\s*((fwd?|fw|re)\s*:\s*)+/i, "").replace(/\s+/g, " ").trim();
 
 const FORWARD_MARKER = /^[ \t>]*(-{2,}\s*(Forwarded message|Original Message)\s*-{2,}|Begin forwarded message:)[ \t]*$/im;
 
@@ -235,7 +236,9 @@ export async function handleMessage(source: Buffer | string, deps: HandlerDeps):
     // Anything else (no tag, or +note) becomes a note.
     const embeds: string[] = [];
     for (const a of attachments) {
-      const path = await deps.vault.saveAttachment(a.filename || `attachment${isImage(a) ? "." + a.contentType.split("/")[1] : ""}`, new Uint8Array(a.content));
+      const name = a.filename || `attachment${isImage(a) ? "." + a.contentType.split("/")[1] : ""}`;
+      // The vault takes no notes as attachments, and refusing one would reject the whole message.
+      const path = await deps.vault.saveAttachment(/\.md\s*$/i.test(name) ? `${name.trim()}.txt` : name, new Uint8Array(a.content));
       embeds.push(`![[${path.split("/").pop()}]]`);
     }
     const date = mail.date ?? new Date();
@@ -318,8 +321,8 @@ export class EmailIngest {
         backoff = 5_000;
         client.on("exists", () => this.kick(client));
         await this.kick(client);
-        // Retry anything that failed transiently, without waiting for new mail.
-        const timer = setInterval(() => this.retries.size && this.kick(client), 5 * 60_000);
+        // Retry anything that failed transiently (a message, or the search for them), without waiting for new mail.
+        const timer = setInterval(() => this.kick(client), 5 * 60_000);
         await closed;
         clearInterval(timer);
       } catch (err) {
@@ -351,9 +354,14 @@ export class EmailIngest {
   private async drain(client: ImapFlow) {
     const uids = (await client.search({ seen: false }, { uid: true })) || [];
     for (const uid of uids) {
-      const msg = await client.fetchOne(String(uid), { source: true, envelope: true }, { uid: true });
+      const msg = await client.fetchOne(String(uid), { source: true, envelope: true }, { uid: true }).catch((err) => {
+        // One message the server can't give mustn't hold up the ones after it.
+        if (!client.usable) throw err;
+        console.warn(`[email] couldn't fetch message ${uid}: ${(err as Error).message}`);
+      });
       if (!msg || !msg.source) continue;
-      const messageId = msg.envelope?.messageId ?? `uid:${uid}`;
+      // Without an id, its text: a mailbox made anew hands out the same uids to other messages.
+      const messageId = msg.envelope?.messageId || `sha256:${createHash("sha256").update(msg.source).digest("hex")}`;
       let outcome: Outcome;
       if (this.isDone(messageId)) outcome = { kind: "rejected", reason: "already handled" };
       else {

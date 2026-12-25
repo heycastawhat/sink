@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { mkdtempSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuthEnv } from "./auth";
-import { ClipError, fetchPage } from "./clip";
-import { htmlToMarkdown } from "./html";
+import { ClipError, extractArticle, fetchPage } from "./clip";
+import { htmlToMarkdown, pageText } from "./html";
 import { parseHTML } from "linkedom";
 import { parseTodos } from "./todos";
 import { openDb } from "./db";
@@ -146,7 +148,7 @@ describe("clip safety", () => {
       "http://[::1]/",
       "http://[::ffff:127.0.0.1]/",
       "http://[fd00::1]/",
-      "http://[fe80::1]/",
+      "http://[64:ff9b:1::a00:1]/", "http://[fec0::1]/", "http://[fe80::1]/",
       "http://localhost/",
     ]) {
       await refused(url);
@@ -183,6 +185,41 @@ describe("clip safety", () => {
     expect(closed.message).toBe("couldn't fetch that page");
   });
 
+  test("a server that never answers runs out of time", async () => {
+    const silent = createServer((s) => s.on("error", () => {})).listen(0, "127.0.0.1");
+    await new Promise((r) => silent.once("listening", r));
+    try {
+      const late = await fetchPage(`http://127.0.0.1:${(silent.address() as AddressInfo).port}/`, "127.0.0.1", 200).catch((e) => e);
+      expect(late.message).toBe("the page took too long to load");
+    } finally {
+      silent.close();
+    }
+  });
+
+  test("a page sent compressed without being asked is unpacked, within the size cap", async () => {
+    const pages: Record<string, [string, Uint8Array]> = {
+      "/gzip": ["gzip", gzipSync("<p>Hello</p>")],
+      "/br": ["br", brotliCompressSync("<p>Hello</p>")],
+      "/bomb": ["gzip", gzipSync(Buffer.alloc(20 * 1024 * 1024))],
+    };
+    const packed = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const [encoding, body] = pages[new URL(req.url).pathname]!;
+        return new Response(body, { headers: { "content-type": "text/html", "content-encoding": encoding } });
+      },
+    });
+    const at = (path: string) => fetchPage(`http://127.0.0.1:${packed.port}${path}`, "127.0.0.1");
+    try {
+      expect((await at("/gzip")).html).toBe("<p>Hello</p>");
+      expect((await at("/br")).html).toBe("<p>Hello</p>");
+      expect((await at("/bomb").catch((e) => e)).status).toBe(413);
+    } finally {
+      packed.stop(true);
+    }
+  });
+
   test("is rate limited per account", async () => {
     const fresh = new Hono<AuthEnv>();
     fresh.use("*", (c, next) => (c.set("subject", "me"), next()));
@@ -194,6 +231,29 @@ describe("clip safety", () => {
   test("rejects a bad body", async () => {
     expect((await app.request("/clip", { method: "POST", body: "nope" })).status).toBe(400);
     expect((await clip(`${origin}/article`, { folder: "../x" })).status).toBeGreaterThanOrEqual(400);
+  });
+});
+
+describe("finding the article", () => {
+  test("a page may leave out <html>, <head> and <body>", () => {
+    expect(extractArticle("just text", "https://example.com/a")).toEqual({ title: "example.com", markdown: "just text" });
+    expect(extractArticle("<!doctype html><title>Minimal</title><p>Hi there", "https://example.com/a")).toEqual({ title: "Minimal", markdown: "Hi there" });
+  });
+
+  test("links follow the page's <base>", () => {
+    const page = `<html><head><title>T</title><base href="/docs/"></head><body><p>Read <a href="setup">this</a></p></body></html>`;
+    expect(extractArticle(page, "https://example.com/a/b").markdown).toContain("(https://example.com/docs/setup)");
+  });
+
+  test("markup made to be slow is refused or read quickly", () => {
+    const started = performance.now();
+    expect(() => extractArticle("<div>x".repeat(1000), "https://example.com/")).toThrow("too complicated");
+    for (const tag of ["<article ", "<script >", "<meta ", "<title ", "<body ", "<"]) pageText(tag.repeat(50_000));
+    const md = (html: string) => htmlToMarkdown(parseHTML(`<html><body>${html}</body></html>`).document.body as any, "https://example.com/");
+    md(`<pre>${" ".repeat(100_000)}x</pre>`);
+    md(`<b>x${"<br>".repeat(20_000)}x</b>`);
+    md("<ul><div>".repeat(60) + "x");
+    expect(performance.now() - started).toBeLessThan(4000);
   });
 });
 
@@ -221,6 +281,29 @@ describe("page text as markdown", () => {
       String.raw`\- \[ \] not a todo` + "\n\n" + String.raw`\# not a heading` + "\n\n" + String.raw`1\. not a list` + "\n\nsnake_case",
     );
     expect(parseTodos(md("<p>- [ ] not a todo</p>"), "UTC")).toEqual([]);
+  });
+
+  test("markup in a page's text stays text wherever a line starts", () => {
+    expect(md("<p>Use the &lt;details&gt; tag</p>")).toBe(String.raw`Use the \<details> tag`);
+    expect(md("<p>~~~ wave</p><div># one</div><p>a<br># two<br>---</p>")).toBe(String.raw`\~~~ wave` + "\n\n" + String.raw`\# one` + "\n\na\n" + String.raw`\# two` + "\n" + String.raw`\---`);
+  });
+
+  test("bold around blocks or inside bold leaves no stray asterisks, and an empty heading no #", () => {
+    expect(md("<b><h2>Head</h2><p>text</p></b>")).toBe("## Head\n\ntext");
+    expect(md("<p><strong><b>x</b></strong> <em><b>y</b></em></p>")).toBe("**x** ***y***");
+    expect(md("<h2></h2><p>a</p>")).toBe("a");
+  });
+
+  test("lists keep their numbering and items in wrappers; tables their caption and columns", () => {
+    expect(md('<ol start="5"><li>a</li><li>b</li></ol>')).toBe("5. a\n6. b");
+    expect(md("<ul><div><li>a</li></div><li>b</li></ul>")).toBe("- a\n- b");
+    expect(md("<table><caption>Ages</caption><tr><th colspan=2>Name</th><th>Age</th></tr><tr><td>A</td><td>B</td><td>3</td></tr></table>")).toBe(
+      "Ages\n\n| Name |  | Age |\n| --- | --- | --- |\n| A | B | 3 |",
+    );
+  });
+
+  test("an image with a placeholder uses its real address", () => {
+    expect(md('<img src="data:image/gif;base64,AA" data-src="/r.png" alt="x">')).toBe("![x](https://example.com/r.png)");
   });
 
   test("anchors without an address stay text, and a list nested without its <li> is kept", () => {

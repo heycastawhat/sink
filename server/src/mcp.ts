@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { COLORS, parseLinks } from "./notes";
-import type { McpToolDef, McpToolHandler } from "./plugins";
+import { messageOf, type McpToolDef, type McpToolHandler } from "./plugins";
 import { localTime } from "./time";
 
 /** Calls Sink's own REST API as the MCP caller, so tools share its auth, filters and validation. */
@@ -33,6 +33,14 @@ async function json<T>(res: Response): Promise<T> {
 }
 
 const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
+
+// Checked here, where the assistant is told what's wrong: the API's own answer is "invalid body", a filter by a day that
+// doesn't exist would match everything, and a todo's reminder at 25:00 would never come.
+const realDay = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((d) => !Number.isNaN(Date.parse(d)) && new Date(d).toISOString().startsWith(d), "no such day");
+const clockTime = z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/);
 
 type PluginTool = { name: string; def: McpToolDef; handler: McpToolHandler };
 
@@ -100,8 +108,8 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
         query: z.string().max(200).optional(),
         folder: z.string().max(1024).optional().describe('Only notes in this folder and below, e.g. "Projects"'),
         tag: z.string().max(200).optional().describe('Only notes with this tag or one nested in it ("work" matches "work/sink")'),
-        modified_after: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD: modified on or after this day"),
-        modified_before: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD: modified before this day"),
+        modified_after: realDay.optional().describe("YYYY-MM-DD: modified on or after this day"),
+        modified_before: realDay.optional().describe("YYYY-MM-DD: modified before this day"),
         sort: z.enum(["relevance", "modified"]).optional().describe("With a query; default relevance"),
         limit: z.number().int().min(1).max(100).optional().describe("Default 20"),
       },
@@ -126,7 +134,7 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
         // Not to a query of only punctuation, which finds nothing: on their own they'd find everything.
         if (/[\p{L}\p{N}]/u.test(query)) for (const f of [base && !base.includes('"') && `in:"${base}"`, want && /^[\p{L}\p{N}_/-]+$/u.test(want) && `#${want}`])
           if (f && q.length + f.length < 200) q += ` ${f}`;
-        const { items } = await json<{ items: NoteMeta[] }>(await api(`/api/notes?q=${encodeURIComponent(q)}&limit=100`));
+        const { items } = await json<{ items: NoteMeta[] }>(await api(`/api/notes?q=${encodeURIComponent(q)}&limit=1000`));
         const results = items.filter(keep);
         if (sort === "modified") results.sort(newest);
         return text({ results: results.slice(0, limit ?? 20).map(noteBrief) });
@@ -358,13 +366,14 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
       description: "Add a todo to Todo.md (or another note by path), with an optional due date and reminder time in the user's time zone.",
       inputSchema: {
         text: z.string().min(1).max(2000),
-        due: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD"),
-        time: z.string().regex(/^\d{1,2}:\d{2}$/).optional().describe("HH:mm reminder time on the due date"),
+        due: realDay.optional().describe("YYYY-MM-DD"),
+        time: clockTime.optional().describe("HH:mm reminder time on the due date"),
         path: z.string().max(1024).optional().describe("Note to add it to; default Todo.md"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     safe(async (args) => {
+      if (args.time && !args.due) throw new ToolError("A reminder time needs a due date: give due too");
       const added = await json<{ path: string; raw: string }>(
         await api("/api/todos", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args) }),
       );
@@ -412,12 +421,13 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
         line: z.number().int().min(0),
         raw: z.string().max(4000),
         text: z.string().min(1).max(2000).optional(),
-        due: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional().describe("YYYY-MM-DD, or null for no date"),
-        time: z.string().regex(/^\d{1,2}:\d{2}$/).nullable().optional().describe("HH:mm reminder on the due date, or null"),
+        due: realDay.nullable().optional().describe("YYYY-MM-DD, or null for no date"),
+        time: clockTime.nullable().optional().describe("HH:mm reminder on the due date, or null"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     safe(async (args) => {
+      if (args.time && !(args.due === undefined ? /\d{4}-\d{2}-\d{2}/.test(args.raw) : args.due)) throw new ToolError("A reminder time needs a due date: give due too");
       const out = await json<{ raw: string }>(
         await api("/api/todos/edit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args) }),
       );
@@ -573,23 +583,28 @@ function buildServer(api: ApiFetch, timeZone: string, extra: PluginTool[], origi
 
   // Tools added by plugins. Their errors go back to the model as text, like ours.
   for (const tool of extra) {
-    server.registerTool(
-      tool.name,
-      {
-        title: tool.def.title ?? tool.name,
-        description: tool.def.description,
-        inputSchema: tool.def.inputSchema,
-        annotations: { readOnlyHint: tool.def.readOnly ?? false },
-      },
-      async (args: unknown) => {
-        try {
-          const out = await tool.handler(args);
-          return { content: [{ type: "text" as const, text: typeof out === "string" ? out : JSON.stringify(out, null, 2) }] };
-        } catch (err) {
-          return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
-        }
-      },
-    );
+    try {
+      server.registerTool(
+        tool.name,
+        {
+          title: tool.def.title ?? tool.name,
+          description: tool.def.description,
+          inputSchema: tool.def.inputSchema,
+          annotations: { readOnlyHint: tool.def.readOnly ?? false },
+        },
+        async (args: unknown) => {
+          try {
+            const out = await tool.handler(args);
+            return { content: [{ type: "text" as const, text: typeof out === "string" ? out : (JSON.stringify(out, null, 2) ?? "done") }] };
+          } catch (err) {
+            return { content: [{ type: "text" as const, text: messageOf(err) }], isError: true };
+          }
+        },
+      );
+    } catch (err) {
+      // A name already taken or a schema that isn't one: leave out that tool, not every tool there is.
+      console.warn(`[plugins] tool ${tool.name} left out: ${messageOf(err)}`);
+    }
   }
 
   return server;

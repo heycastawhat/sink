@@ -560,6 +560,33 @@ describe("mcp", () => {
     const old = await call(token, "note_history", { path: "Budget", version: history.data.versions[0].version });
     expect(old.result.content[1].text).toBe("# Budget\n\ncompost costs\n#money\n");
   });
+
+  test("what a tool can't do is said, not dropped", async () => {
+    const token = await login();
+    const failed = async (name: string, args: unknown) => {
+      const { result } = await call(token, name, args);
+      expect(result.isError).toBe(true);
+      return result.content[0].text as string;
+    };
+    expect(await failed("add_todo", { text: "Call mum", time: "18:00" })).toContain("needs a due date");
+    expect(await failed("add_todo", { text: "Call mum", due: "2026-12-30", time: "25:00" })).toContain("time");
+    expect(await failed("add_todo", { text: "Call mum", due: "2026-02-31" })).toContain("no such day");
+    // A filter by a day that doesn't exist used to match every note.
+    expect(await failed("search_notes", { modified_after: "2026-13-45" })).toContain("no such day");
+    const { data: added } = await call(token, "add_todo", { text: "Call mum" });
+    const todo = { path: added.path, line: 2, raw: added.added };
+    expect(await failed("update_todo", { ...todo, time: "18:00" })).toContain("needs a due date");
+    expect((await call(token, "update_todo", { ...todo, due: "2026-12-30", time: "18:00" })).data.updated).toContain("(@2026-12-30 18:00)");
+  });
+
+  test("the newest matches come first however many there are", async () => {
+    const token = await login();
+    for (let i = 0; i < 105; i++) await setup.vault.write(`Zebra ${i}.md`, "# Zebra\n\nzebra zebra", null);
+    await setup.vault.write("Newest.md", "# Trip\n\nA long day out that ended with one zebra by the gate, far from everything else we saw.", null);
+    setup.db.query("UPDATE notes SET mtime = mtime + 60000 WHERE path = 'Newest.md'").run();
+    const { data } = await call(token, "search_notes", { query: "zebra", sort: "modified", limit: 1 });
+    expect(data.results[0].path).toBe("Newest.md");
+  });
 });
 
 describe("oauth for mcp connectors", () => {

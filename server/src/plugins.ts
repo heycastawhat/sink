@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
-import type { z } from "zod";
+import { z } from "zod";
 import type { AuthEnv } from "./auth";
 import type { Vault, VaultEvent } from "./notes";
 
@@ -35,6 +35,9 @@ export type McpToolDef = {
   readOnly?: boolean;
 };
 
+/** For what a plugin threw, which needn't be an Error. */
+export const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
 /** Text back to the assistant; throw an Error to report a failure it can act on. */
 export type McpToolHandler = (args: any) => Promise<string | object>;
 
@@ -50,6 +53,8 @@ export type PluginContext = {
   on(handler: (event: VaultEvent) => void | Promise<void>): void;
   /** Routes under /api/plugins/<id>/, signed in like the rest of the API. */
   routes: Hono<AuthEnv>;
+  /** zod, for a tool's inputSchema: a plugin's folder has no node_modules to import it from. */
+  z: typeof z;
   /** A tool AI assistants get over MCP, named "<id>_<name>" unless the name already starts with the id. */
   mcpTool(name: string, def: McpToolDef, handler: McpToolHandler): void;
   /** Runs fn every `ms` (and not twice at once); stopped on shutdown. */
@@ -65,6 +70,9 @@ export type BuiltinPlugin = PluginManifest & {
 };
 
 type Loaded = PluginManifest & { dir?: string; builtin: boolean; bundledClient: boolean };
+
+/** The longest a timer waits; setInterval takes anything longer as 1ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -114,7 +122,7 @@ export class PluginHost {
         }
         await this.start({ ...manifest, name: manifest.name ?? manifest.id, dir: pluginDir, builtin: false, bundledClient: false }, setup);
       } catch (err) {
-        console.warn(`[plugins] skipped ${name}: ${(err as Error).message}`);
+        console.warn(`[plugins] skipped ${name}: ${messageOf(err)}`);
       }
     }
   }
@@ -122,6 +130,8 @@ export class PluginHost {
   private async start(plugin: Loaded, setup?: BuiltinPlugin["setup"]) {
     const routes = new Hono<AuthEnv>();
     const log = (...args: unknown[]) => console.log(`[plugin:${plugin.id}]`, ...args);
+    // What setup added, taken back if it fails: a skipped plugin mustn't be left half running.
+    const undo: (() => void)[] = [];
     const ctx: PluginContext = {
       id: plugin.id,
       env: this.envOf(plugin.id),
@@ -129,36 +139,49 @@ export class PluginHost {
       timeZone: this.opts.timeZone,
       vault: this.vault,
       on: (handler) => {
-        this.vault.events.on("event", (event: VaultEvent) => {
+        const listener = (event: VaultEvent) => {
           // One plugin's mistake mustn't break saving a note.
           Promise.resolve()
             .then(() => handler(event))
-            .catch((err) => log(`error handling ${event.type}:`, (err as Error).message));
-        });
+            .catch((err) => log(`error handling ${event.type}:`, messageOf(err)));
+        };
+        this.vault.events.on("event", listener);
+        undo.push(() => this.vault.events.off("event", listener));
       },
       routes,
+      z,
       mcpTool: (name, def, handler) => {
         const full = name.startsWith(plugin.id.replace(/-/g, "_")) ? name : `${plugin.id.replace(/-/g, "_")}_${name}`;
-        this.tools.push({ name: full, def, handler });
+        const tool = { name: full, def, handler };
+        this.tools.push(tool);
+        undo.push(() => this.tools.splice(this.tools.indexOf(tool), 1));
       },
       every: (ms, fn) => {
         let running = false;
-        this.timers.push(
-          setInterval(async () => {
-            if (running) return;
-            running = true;
-            try {
-              await fn();
-            } catch (err) {
-              log("scheduled job failed:", (err as Error).message);
-            } finally {
-              running = false;
-            }
-          }, Math.max(1000, ms)),
-        );
+        const period = Math.max(1000, ms);
+        const parts = Math.ceil(period / MAX_TIMER_MS);
+        let part = 0;
+        const timer = setInterval(async () => {
+          if (++part % parts || running) return;
+          running = true;
+          try {
+            await fn();
+          } catch (err) {
+            log("scheduled job failed:", messageOf(err));
+          } finally {
+            running = false;
+          }
+        }, period / parts);
+        this.timers.push(timer);
+        undo.push(() => clearInterval(timer));
       },
     };
-    if (setup) await setup(ctx);
+    try {
+      await setup?.(ctx);
+    } catch (err) {
+      for (const fn of undo) fn();
+      throw err;
+    }
     this.routes.route(`/${plugin.id}`, routes);
     this.plugins.push(plugin);
     console.log(`[plugins] loaded ${plugin.id}${plugin.builtin ? " (built in)" : ""}`);
