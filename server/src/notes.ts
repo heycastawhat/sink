@@ -1325,12 +1325,25 @@ export class Vault {
     throw new VaultError(409, "too many copies of that note");
   }
 
+  /**
+   * Refuses a new name no `[[link]]` could reach (`#` starts a heading, `]` ends it), as Obsidian does. Only for names
+   * people pick: names already in `from`, and folders already there, came from elsewhere and still have to work.
+   */
+  private linkable(path: string, from = "") {
+    const had = from.split("/");
+    path.split("/").forEach((name, i, parts) => {
+      if (/[#^[\]]/.test(name) && !had.includes(name) && !this.folders.has(parts.slice(0, i + 1).join("/")))
+        throw new VaultError(400, "names can't contain # ^ [ ] because links to them wouldn't work");
+    });
+  }
+
   /** Renames a note or a whole folder. Never overwrites. Links to it are not rewritten (yet). */
   async move(from: string, to: string): Promise<void> {
     from = cleanPath(from, "file");
     to = cleanPath(to, "file");
     this.hide(from);
     if (to === from) return;
+    this.linkable(to, from);
     // Embeds by path aren't rewritten, so a moved folder's files could stop counting as a private note's.
     if (limited())
       for (const f of [...this.files.values()].flat())
@@ -1815,6 +1828,7 @@ export class Vault {
 
   async createFolder(path: string): Promise<string> {
     path = cleanPath(path, "folder");
+    this.linkable(path);
     try {
       await mkdir(await this.abs(path), { recursive: true });
     } catch (err) {

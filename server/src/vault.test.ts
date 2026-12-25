@@ -444,3 +444,23 @@ test("a private note's file stays hidden from assistants when its folder is rena
   await vault.restore("Medical 1/scan.pdf");
   await expect(asked("Medical 1/scan 1.pdf")).rejects.toMatchObject({ status: 404 });
 });
+
+test("a new name can't have what breaks links, but names already there keep working", async () => {
+  await vault.create("", "Plan", "x");
+  await vault.create("", "Links", "[[Plan]]");
+  for (const name of ["C# plan", "Plan [old]", "Plan ^2"]) {
+    await expect(vault.move("Plan.md", `${name}.md`)).rejects.toMatchObject({ status: 400, message: expect.stringContaining("# ^ [ ]") });
+    await expect(vault.createFolder(name)).rejects.toMatchObject({ status: 400 });
+  }
+  expect(text("Links.md")).toBe("[[Plan]]");
+  expect(vault.backlinks("Plan.md")).toHaveLength(1);
+  mkdirSync(file("C#"));
+  writeFileSync(file("C#/Tips [1].md"), "x");
+  await vault.scan();
+  await vault.createFolder("C#/Old");
+  await vault.move("C#/Tips [1].md", "C#/Old/Tips [1].md");
+  await vault.move("Plan.md", "C#/Plan.md");
+  await vault.move("C#", "Code");
+  expect((await vault.read("Code/Old/Tips [1].md")).content).toBe("x");
+  expect((await vault.create("", "Fix [bug] #3", "x")).path).toBe("Fix bug 3.md");
+});

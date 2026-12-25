@@ -776,7 +776,7 @@ async function newFolder(parent) {
     await loadNotes();
     navigate(folderHash(path));
   } catch (err) {
-    toast(err.status === 400 ? 'Folder names can’t start with a dot or contain \\ : * ? " < > |' : err.message);
+    toast(err.status === 400 ? 'Folder names can’t start with a dot or contain # ^ [ ] \\ : * ? " < > |' : err.message);
   }
 }
 
@@ -2922,7 +2922,7 @@ function wireScreen() {
       opened.rename(from, path);
       relocate(from, path);
     } catch (err) {
-      toast(err.status === 409 ? `There's already a note called “${name}” here` : err.status === 400 ? 'Names can’t start with a dot or contain \\ : * ? " < > |' : err.message);
+      toast(err.status === 409 ? `There's already a note called “${name}” here` : err.status === 400 ? 'Names can’t start with a dot or contain # ^ [ ] \\ : * ? " < > |' : err.message);
     }
   });
 
