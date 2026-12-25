@@ -566,3 +566,42 @@ s.it("text typed after the network dropped, before the page noticed, survives a 
   expect(count(s.sink.read("Dead air.md"), "after")).toBe(1);
   expect(s.sink.files().filter((f) => f.startsWith("Dead air"))).toEqual(["Dead air.md"]);
 });
+
+s.it("a note closed on a dead connection still closes, and its edit follows a rename made meanwhile", async () => {
+  await s.sink.note("Asleep/Note.md", "# N\n\nStart");
+  const context = await s.browser.profile();
+  await context.addInitScript(() => {
+    const Real = EventSource;
+    window.EventSource = class extends Real {
+      constructor(url: string) {
+        super(url);
+        Object.assign(window, { changes: this });
+      }
+    };
+  });
+  let dead = false;
+  await context.route("**/api/**", (route) => (dead ? route.abort() : route.continue()));
+  // The live socket stays open and says nothing, as when the Wi-Fi goes.
+  await context.routeWebSocket(/\/api\/live/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((m) => void (dead || server.send(m)));
+    server.onMessage((m) => void (dead || ws.send(m)));
+  });
+  const page = await s.browser.page(context);
+  await page.goto(`${s.sink.url}/#/n/Asleep/Note.md`);
+  await page.locator("#note-status", { hasText: "Saved" }).waitFor();
+  dead = true;
+  await page.evaluate(() => (window as unknown as { changes: EventSource }).changes.close());
+  await append(page, " MORE");
+  await page.evaluate(() => void (location.hash = "#/notes"));
+  await page.locator("#note-screen").waitFor({ state: "hidden", timeout: 15_000 });
+  await s.sink.api("/notes/move", { method: "POST", json: { from: "Asleep", to: "Awake" } });
+  dead = false;
+  // Back online: what's waiting is sent at once, and the change stream takes a few seconds to return.
+  await page.evaluate(() => {
+    (window as unknown as { changes: EventSource }).changes.dispatchEvent(new Event("error"));
+    window.dispatchEvent(new Event("online"));
+  });
+  await eventually(() => expect(s.sink.read("Awake/Note.md")).toBe("# N\n\nStart MORE"), 15_000);
+  expect(texts("Asleep")).toEqual([]);
+}, 60_000);

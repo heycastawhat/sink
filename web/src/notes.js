@@ -1797,6 +1797,8 @@ const sendDraft = (owner, path) =>
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 409)) throw err;
       const current = err.body?.current;
+      // Not there: maybe renamed, which the change stream says once it's back (or just did, and the draft has moved).
+      if (!current && (missingChanges || rawUnsaved(path, owner) !== raw)) return false;
       // What this tab had sent before its connection dropped, and nothing else: no conflict.
       if (current && normalizeLineEndings(current.content) === draft.sent) await api.saveNote(path, draft.text, current.hash, init);
       else if (!current || normalizeLineEndings(current.content) !== normalizeLineEndings(draft.text)) {
@@ -2464,6 +2466,8 @@ function startPolling() {
 let changeTimer;
 let changes = null;
 let lastChange = '';
+// The stream was up and dropped: renames made since aren't known yet.
+let missingChanges = false;
 /** Starts listening, once signed in (a signed-out stream is refused and the browser gives up on it). */
 export function listenForChanges(again = false) {
   if ((changes && !again) || typeof EventSource === 'undefined') return;
@@ -2471,6 +2475,7 @@ export function listenForChanges(again = false) {
   const source = (changes = new EventSource(`/api/events${lastChange && `?since=${lastChange}`}`));
   const status = (state) => document.dispatchEvent(new CustomEvent('sink:sync', { detail: state }));
   source.addEventListener('error', () => {
+    missingChanges = !!lastChange;
     status('reconnecting');
     // The browser retries a dropped connection, but not one that got an error (a proxy's 502 while Sink restarts).
     if (source.readyState === 2) setTimeout(listenForChanges, 5000, true);
@@ -2512,6 +2517,7 @@ export function listenForChanges(again = false) {
   let connected = again;
   source.addEventListener('ready', (e) => {
     lastChange = e.lastEventId;
+    missingChanges = false;
     status('online');
     retryPendingMeta();
     replayOutbox();
