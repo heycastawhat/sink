@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach, afterEach, setSystemTime } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Y from "yjs";
@@ -967,6 +967,20 @@ describe("live editing", () => {
     await s.vault.trash("Old.md");
     expect((await get("/api/live?path=Old.md", { authorization: `Bearer ${s.token}` })).status).toBe(404);
     expect((await get(`/api/public/share/${id}`)).status).toBe(404);
+  });
+
+  test("a note read as it's renamed and another takes its name isn't listed as that one", async () => {
+    const at = (path: string) => join(s.vaultDir, path);
+    // Reading a pipe waits for whoever writes it.
+    Bun.spawnSync(["mkfifo", at("Old.md")]);
+    const read = s.vault.read("Old.md");
+    await Bun.sleep(50);
+    renameSync(at("Old.md"), at("New.md"));
+    writeFileSync(at("Old.md"), "another\n");
+    await Bun.write(at("New.md"), "first\n");
+    const note = await read;
+    expect(note.content).toBe("another\n");
+    expect(s.db.query("SELECT hash FROM notes WHERE path = 'Old.md'").get()).toEqual({ hash: note.hash });
   });
 
   test("a live save that waits for a room as it closes isn't told the note was deleted", async () => {

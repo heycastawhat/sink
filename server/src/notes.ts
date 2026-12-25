@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter } from "node:events";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
@@ -1144,7 +1144,7 @@ export class Vault {
     }
   }
 
-  async read(path: string): Promise<Note> {
+  async read(path: string, again = true): Promise<Note> {
     path = cleanPath(path, "note");
     try {
       const abs = await this.abs(path);
@@ -1153,8 +1153,11 @@ export class Vault {
       const content = await readFile(abs, "utf8");
       const hash = sha256(content);
       const row = this.db.query<{ hash: string }, [string]>("SELECT hash FROM notes WHERE path = ?").get(path);
-      // Renamed as it was read: indexing it here again would forget where it went.
-      if (!row && !existsSync(abs)) throw new VaultError(404, "note not found");
+      // Renamed or replaced as it was read: indexing that here would forget where the note went, or list the wrong text.
+      if (row?.hash !== hash) {
+        const now = statSync(abs);
+        if (again && (now.mtimeMs !== st.mtimeMs || now.size !== st.size)) return this.read(path, false);
+      }
       // Edited outside Sink since the last scan.
       const m = row?.hash === hash ? meta(this.row(path)!) : this.index(path, content, st.size, Math.floor(st.mtimeMs), hash);
       // The next scan will find it indexed already, so this is the only chance to tell anyone. (A save under way here
