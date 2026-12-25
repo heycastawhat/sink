@@ -20,6 +20,7 @@ import { autocompletion, closeBrackets, closeBracketsKeymap, acceptCompletion } 
 import { tags as t } from '@lezer/highlight';
 import './editor.css';
 import { buzz } from './haptics.js';
+import { manyLinks } from './links-parser.js';
 import { pasteHtmlImage } from './paste-image.js';
 import { inlineHtml, noteLink, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
@@ -1221,7 +1222,7 @@ export function createEditor(opts) {
         // One Enter on an empty item leaves the list, as in Obsidian, rather than spacing the list out first.
         Prec.high(keymap.of([{ key: 'Enter', run: insertNewlineContinueMarkupCommand({ nonTightLists: false }) }])),
         // Its own paste of an address over text would come before pasteLink.
-        markdown({ base: markdownLanguage, codeLanguages: languages, addKeymap: true, pasteURLAsLink: false }),
+        markdown({ base: markdownLanguage, extensions: manyLinks, codeLanguages: languages, addKeymap: true, pasteURLAsLink: false }),
         syntaxHighlighting(highlight),
         livePreview(opts),
         properties,
