@@ -2,6 +2,7 @@ package nz.joshp.sink.data
 
 import okio.ByteString.Companion.encodeUtf8
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -112,5 +113,16 @@ class NoteStoreTest {
         while (writer.isAlive) (null as Api?).cachedAttachment(files.root, "Photo.jpg")?.let { seen += it.first.length() to it.second }
         writer.join()
         assertEquals(emptyList<Pair<Long, String>>(), seen.filter { it != bytes.size.toLong() to "image/jpeg" })
+    }
+
+    @Test fun `a note renamed elsewhere keeps its unsent edit and its offline copy`() {
+        val store = NoteStore(files.root)
+        val edit = PendingEdit("Old/A.md", "Old/A.md", baseHash = "h", text = "Typed", at = 1, conflictCopy = true)
+        store.saveNote(Note("Old/A.md", hash = "h", content = "Text"))
+        store.putPending(edit)
+        store.follow("Old/A.md", "New/A.md")
+        assertEquals(listOf(edit.copy(key = "New/A.md", path = "New/A.md", conflictCopy = false)), store.allPending())
+        assertEquals("Text", store.note("New/A.md")?.content)
+        assertNull(store.note("Old/A.md"))
     }
 }

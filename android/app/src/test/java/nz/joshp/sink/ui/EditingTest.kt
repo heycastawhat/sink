@@ -199,5 +199,9 @@ class EditingTest {
         assertEquals("Archive/$path", editor.pendingEdit()!!.path)
         assertEquals("Archive", editor.folder)
         assertFalse(offlineEditor("Typed").follow(path, "Archive/$path"))
+        val moved = edit.copy(key = "Archive/$path", path = "Archive/$path")
+        val queued = offlineEditor("Typed")
+        assertTrue(queued.follow(path, "Archive/$path", moved))
+        assertEquals(moved, queued.queued)
     }
 }

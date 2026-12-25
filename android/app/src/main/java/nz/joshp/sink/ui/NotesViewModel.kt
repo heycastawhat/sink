@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -39,6 +40,7 @@ import nz.joshp.sink.data.ApiException
 import nz.joshp.sink.data.NoteMeta
 import nz.joshp.sink.data.NoteSaver
 import nz.joshp.sink.data.NoteStore
+import nz.joshp.sink.data.NoteSync
 import nz.joshp.sink.data.Todo
 import nz.joshp.sink.data.addTodo
 import nz.joshp.sink.data.createFolder
@@ -122,10 +124,21 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
     /** Changes from the server's live stream, for an open note to pick up (see [listen]). */
     val changes = MutableSharedFlow<Change>(extraBufferCapacity = 32)
 
+    /** The last event heard, so a new stream can tell of the renames since: the app hears nothing in the background. */
+    private var lastEvent: String? = null
+
     suspend fun listen() = listenForNotesUpdates(
-        events = { api()?.liveEvents() },
+        events = { api()?.liveEvents(lastEvent)?.onEach { lastEvent = it.id } },
         completed = NoteSaver.completed,
-        onChange = { changes.emit(it) },
+        onChange = {
+            if (it.type == "note.moved" && it.from != null) {
+                NoteSaver.follow(store, it.from, it.path)
+                // A sync already going looks for the edit under its old name.
+                if (store.pending(it.path) != null) NoteSync.enqueue(getApplication())
+                if (it.from in opened.value) renameOpened(it.from, it.path)
+            }
+            changes.emit(it)
+        },
         refresh = { change ->
             refresh()
             if (_todos.value.loaded || change?.type?.startsWith("todo.") == true) loadTodos() else loadTodoBadge()

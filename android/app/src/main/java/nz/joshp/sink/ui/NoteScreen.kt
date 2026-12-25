@@ -993,11 +993,15 @@ fun NoteScreen(
         vm.changes.collect { c ->
             // Moved elsewhere (the web, another phone): follow it, or the next save would hit the old path.
             if (c.type == "note.moved" && c.from != null && c.from == ed.path) saveLock.withLock {
-                if (store.pending(c.from) == null && ed.follow(c.from, c.path)) {
-                    store.note(c.from)?.let { store.saveNote(it.copy(path = c.path)) }
-                    store.forget(c.from)
-                    vm.renameOpened(c.from, c.path)
+                if (store.pending(c.from) == null && ed.follow(c.from, c.path, store.pending(c.path))) {
+                    live.retiredBase = live.retiredBase?.let { if (it.first == c.from) it.copy(first = c.path) else it }
                     shownPath = c.path
+                    // Back from a dropped connection, the live session can look at the old path, and call it deleted, before
+                    // this. refreshOpen picks it up again; what was typed since goes as an ordinary save.
+                    if (ed.deletedLiveNote && (ed.dirty || ed.queued != null || !live.canResume)) {
+                        ed.deletedLiveNote = false
+                        status = if (ed.dirty) "Editing…" else "Saved"
+                    }
                 }
             }
             if (c.path == ed.path || c.from == ed.path) refreshOpen()
