@@ -88,8 +88,10 @@ data class TodosState(
     val refreshing: Boolean = false,
     val error: String? = null,
 ) {
-    /** [t] shown as ticked or not while the server is asked. */
-    fun ticked(t: Todo, done: Boolean) = copy(open = open.map { if (it === t) it.copy(status = if (done) "done" else "open") else it })
+    /** [t] shown as ticked or not while the server is asked. That changes its note, so the others in it lose their time. */
+    fun ticked(t: Todo, done: Boolean) = copy(open = open.map {
+        if (it === t) it.copy(status = if (done) "done" else "open") else if (it.path == t.path) it.copy(mtime = null) else it
+    })
 
     /** Back to [t] as it was, after a [ticked] that didn't reach the server. */
     fun untick(t: Todo) = copy(open = open.map { if (it.path == t.path && it.line == t.line && it.raw == t.raw) t else it })
