@@ -368,6 +368,9 @@ fun Api.pdfThumbnailBytes(path: String): Pair<String, ByteArray>? {
     }
 }
 
+private const val STALE_ATTACHMENT_MS = 60 * 60 * 1000L
+private val refreshing: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
 /**
  * Blocking: an attachment from the on-disk cache in [dir], fetched (and kept) first if it isn't there yet. The file
  * and its content type, or null if it can't be had.
@@ -376,15 +379,27 @@ fun Api?.cachedAttachment(dir: File, ref: String, fetch: Api.() -> Pair<String, 
     val id = java.security.MessageDigest.getInstance("SHA-1").digest(ref.toByteArray()).joinToString("") { "%02x".format(it) }
     val file = File(dir, id)
     val typeFile = File(dir, "$id.type")
-    if (!file.isFile) {
-        val (type, bytes) = runCatching { this?.fetch() }.getOrNull() ?: return null
+    // The cache can be cleared, or the phone be full, at any point.
+    fun load() = runCatching {
+        val (type, bytes) = this?.fetch() ?: return@runCatching false
+        dir.mkdirs()
         typeFile.writeText(type)
         // Whole or not there: a download cut short, or still being written for another view, would show as a broken image.
         val part = File.createTempFile(id, ".part", dir)
         part.writeBytes(bytes)
         part.renameTo(file)
+    }.getOrDefault(false)
+    if (!file.isFile) {
+        if (!load()) return null
+    } else if (this != null && !ref.startsWith("pdf:") && System.currentTimeMillis() - file.lastModified() > STALE_ATTACHMENT_MS && refreshing.add(file.path)) {
+        // The file may have been replaced on the server under the same name: this view gets what's here, the next the new one.
+        NoteSaver.scope.launch {
+            // Offline or a slow server: not asked again by every view.
+            if (!load()) file.setLastModified(System.currentTimeMillis())
+            refreshing.remove(file.path)
+        }
     }
-    return file to (typeFile.takeIf { it.isFile }?.readText()?.substringBefore(';') ?: "application/octet-stream")
+    return file to (typeFile.takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() }?.substringBefore(';') ?: "application/octet-stream")
 }
 
 /** The server's enabled plugins, as the JSON array the editor page takes (GET /api/plugins -> "plugins"). */
@@ -616,7 +631,7 @@ class NoteStore internal constructor(private val filesDir: File) {
     }
 
     /** A note was moved or renamed elsewhere: what the phone has of it follows, an edit still to send too. */
-    internal fun follow(from: String, to: String) {
+    internal fun follow(from: String, to: String) = synchronized(LOCK) {
         note(from)?.let {
             if (note(to) == null) saveNote(it.copy(path = to))
             forget(from)
@@ -643,7 +658,7 @@ class NoteStore internal constructor(private val filesDir: File) {
         runCatching { json.decodeFromString<PendingEdit>(File(pendingDir, id(key)).readText()) }.getOrNull()
 
     fun allPending(): List<PendingEdit> =
-        pendingDir.listFiles().orEmpty().mapNotNull { f -> runCatching { json.decodeFromString<PendingEdit>(f.readText()) }.getOrNull() }
+        pendingDir.listFiles().orEmpty().filterNot { it.name.endsWith(".tmp") }.mapNotNull { f -> runCatching { json.decodeFromString<PendingEdit>(f.readText()) }.getOrNull() }
 
     /** Number of edits waiting for a network connection or conflict resolution; one only just kept is still being sent. */
     fun pendingCount(now: Long = System.currentTimeMillis()): Int =
@@ -657,21 +672,32 @@ class NoteStore internal constructor(private val filesDir: File) {
     /** Where the draft [key] was saved; null if it hasn't been. */
     fun created(key: String): String? = File(createdDir, id(key)).takeIf { it.isFile }?.readText()
 
+    /** Puts [edit] in the queue, unless something newer was kept meanwhile. False if so. */
+    internal fun keepPending(edit: PendingEdit): Boolean = synchronized(LOCK) {
+        ((pending(edit.key)?.at ?: 0) <= edit.at).also { if (it) putPending(edit) }
+    }
+
     fun putPending(p: PendingEdit) = atomic(File(pendingDir, id(p.key)), json.encodeToString(PendingEdit.serializer(), p))
     fun clearPending(key: String) {
         File(pendingDir, id(key)).delete()
     }
 
     /** [edit] is on the server. Text kept since by the same note stays; a new note's goes, as its next save has a path. */
-    internal fun clearSaved(edit: PendingEdit) {
+    internal fun clearSaved(edit: PendingEdit) = synchronized(LOCK) {
         val now = pending(edit.key)
         if (edit.path == null || now == null || now.at <= edit.at || now.text == edit.text) clearPending(edit.key)
     }
 
-    private fun atomic(file: File, text: String) {
+    private fun atomic(file: File, text: String) = synchronized(LOCK) {
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.writeText(text)
         tmp.renameTo(file)
+        Unit
+    }
+
+    private companion object {
+        /** A screen keeps text without waiting for a save on its way, which reads and clears the same files. */
+        val LOCK = Any()
     }
 }
 
@@ -838,7 +864,7 @@ object NoteSaver {
     internal suspend fun saveLocked(store: NoteStore, api: Api, edit: PendingEdit, requeue: (() -> Unit)?): SaveResult {
         // Whatever stopped it, the text stays on the phone: the screen it was typed in may already be gone.
         fun keep() {
-            if ((store.pending(edit.key)?.at ?: 0) <= edit.at) store.putPending(edit)
+            store.keepPending(edit)
             requeue?.invoke()
         }
         fun offline() = SaveResult.Offline.also { keep() }

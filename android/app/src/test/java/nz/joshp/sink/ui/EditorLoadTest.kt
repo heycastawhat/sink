@@ -13,6 +13,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EditorLoadTest {
+    @Test fun `a note whose editor died while leaving opens without waiting`() = kotlinx.coroutines.runBlocking {
+        val ed = Editing("Dead.md", "draft", "")
+        Leaving.begin("Dead.md")
+        ed.leaving += "Dead.md"
+        Leaving.endAll(ed)
+        assertEquals(Unit, kotlinx.coroutines.withTimeoutOrNull(1_000) { Leaving.settle("Dead.md") })
+    }
+
     private val original = "---\ncolor: green\n---\n# Phone note\n"
     private val cachedNote = Note("Phone note.md", "Phone note", "h1", original)
     private val freshNote = Note("Phone note.md", "Phone note", "h2", original + "From desktop\n")

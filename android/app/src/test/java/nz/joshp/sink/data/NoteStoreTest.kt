@@ -136,6 +136,49 @@ class NoteStoreTest {
         assertEquals(emptyList<Pair<Long, String>>(), seen.filter { it != bytes.size.toLong() to "image/jpeg" })
     }
 
+    @Test fun `text kept while a save of the last is on its way is neither lost nor half written`() {
+        val store = NoteStore(files.root)
+        repeat(200) { i ->
+            val old = edit("Note.md").copy(text = "old", at = 2L * i + 1)
+            val new = old.copy(text = "new".repeat(5_000), at = 2L * i + 2)
+            store.putPending(old)
+            val screen = thread { store.putPending(new) }
+            // The save finishes or fails meanwhile.
+            if (i % 2 == 0) store.clearSaved(old) else store.keepPending(old)
+            screen.join()
+            assertEquals(new, store.pending("Note.md"))
+            assertEquals(listOf(new), store.allPending())
+        }
+    }
+
+    @Test fun `an image can be shown after the cache was cleared`() {
+        val api: Api? = Api(Session("http://127.0.0.1:1", "t"))
+        val cache = File(files.root, "attachments")
+        assertEquals("image/png", api.cachedAttachment(cache, "Photo.png") { "image/png" to ByteArray(3) }?.second)
+        assertTrue(cache.deleteRecursively())
+        assertEquals(3L, api.cachedAttachment(cache, "Photo.png") { "image/png" to ByteArray(3) }?.first?.length())
+        // Nowhere to put it (a full phone): no image, not a crash.
+        val file = File(files.root, "file").apply { writeText("") }
+        assertNull(api.cachedAttachment(file, "Photo.png") { "image/png" to ByteArray(3) })
+    }
+
+    @Test fun `an image replaced on the server is fetched again after a while, and kept if that fails`() {
+        val api: Api? = Api(Session("http://127.0.0.1:1", "t"))
+        fun show(fetch: () -> Pair<String, ByteArray>?) = api.cachedAttachment(files.root, "Photo.png") { fetch() }!!.first
+        val file = show { "image/png" to ByteArray(3) }
+        assertEquals(3L, show { error("asked again at once") }.length())
+        fun waitFor(done: () -> Boolean) { repeat(200) { if (!done()) Thread.sleep(10) }; assertTrue(done()) }
+
+        file.setLastModified(1_000)
+        show { null }
+        waitFor { file.lastModified() > 1_000 }
+        assertEquals(3L, file.length())
+
+        file.setLastModified(1_000)
+        // The last look may still be letting go.
+        waitFor { show { "image/png" to ByteArray(5) }.length() == 5L }
+    }
+
     @Test fun `a note renamed elsewhere keeps its unsent edit and its offline copy`() {
         val store = NoteStore(files.root)
         val edit = PendingEdit("Old/A.md", "Old/A.md", baseHash = "h", text = "Typed", at = 1, conflictCopy = true)

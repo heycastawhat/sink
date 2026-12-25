@@ -34,6 +34,8 @@ internal class Editing(var path: String?, val draftKey: String, var folder: Stri
     /** Flushes still reading the page, and whether the screen has gone: the page is destroyed after the last. */
     var flushing = 0
     var closed = false
+    /** Keys this screen has in [Leaving], to let go of if its page dies before answering. */
+    val leaving = mutableListOf<String>()
 
     fun needsLiveFallback(state: LiveState): Boolean = liveMode && state.pending
 

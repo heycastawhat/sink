@@ -730,6 +730,7 @@ fun NoteScreen(
         destroyPage(w)
         if (ed.unsentLive(live.state)) ed.liveMode = false
         saveInBackground()
+        Leaving.endAll(ed)
         Toast.makeText(context, "The editor stopped, so the note was closed. Open it again to carry on.", Toast.LENGTH_LONG).show()
         if (!ed.closed) onBack()
     }
@@ -745,8 +746,9 @@ fun NoteScreen(
         ed.flushing++
         val key = ed.key
         Leaving.begin(key)
+        ed.leaving += key
         val done = {
-            Leaving.end(key)
+            if (ed.leaving.remove(key)) Leaving.end(key)
             if (--ed.flushing == 0 && ed.closed) destroyPage(w)
             then()
         }
@@ -1772,10 +1774,11 @@ private fun editorWebView(context: Context, vm: NotesViewModel, bridge: Bridge, 
             }
 
             private fun attachment(ref: String): WebResourceResponse {
-                val (file, type) = kotlinx.coroutines.runBlocking { vm.api() }.cachedAttachment(cache, ref)
+                val (image, type) = kotlinx.coroutines.runBlocking { vm.api() }.cachedAttachment(cache, ref)
+                    ?.let { (file, type) -> runCatching { file.inputStream() }.getOrNull()?.to(type) }
                     ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                 // Boards fetch() images (to hand Excalidraw data URLs), which needs CORS from this "other origin".
-                return WebResourceResponse(type, null, 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), file.inputStream())
+                return WebResourceResponse(type, null, 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), image)
             }
 
             // The page never navigates; links go through the bridge.

@@ -16,6 +16,12 @@ internal object Leaving {
     fun begin(key: String) = keys.update { it + key }
     fun end(key: String) = keys.update { it - key }
 
+    /** [ed]'s page is gone and won't answer: what there was of its text has been kept. */
+    fun endAll(ed: Editing) {
+        ed.leaving.forEach(::end)
+        ed.leaving.clear()
+    }
+
     /** Not forever: a dead page never answers. Longer than a live flush takes to give up. */
     suspend fun settle(key: String) {
         withTimeoutOrNull(4_000) { keys.first { key !in it } }
