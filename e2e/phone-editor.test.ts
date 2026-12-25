@@ -106,6 +106,20 @@ s.it("an image added from a table cell, or right under a table, leaves the table
   expect(await text(under)).toBe(`${TABLE}\n\n![[x.png]]\n`);
 });
 
+s.it("brackets, equals signs and arrows in ordinary text show as they were typed", async () => {
+  const page = await phone("m[i][j] == arr[0] and a == b, 🔼 up, see [docs][d] and ==this==\n\n- [ ] ship 🔼\n\n[d]: https://example.com\n\nend");
+  const all = await shown(page);
+  expect(all).toContain("m[i][j] == arr[0] and a == b, 🔼 up, see docs and this");
+  expect(all).toContain("ship Medium");
+});
+
+s.it("a link's text shows its formatting, or its picture", async () => {
+  const page = await phone("[**bold** `code`](https://example.com)\n\n[![badge](https://example.com/a.png)](https://example.com/b)\n\nend");
+  expect((await shown(page)).split("\n")[0]).toBe("bold code");
+  expect(await shown(page)).not.toContain("badge");
+  expect(await page.locator('.cm-embed[data-href="https://example.com/b"] img').count()).toBe(1);
+});
+
 s.it("a dropped image still lands when the note is edited while it uploads", async () => {
   const page = await phone("One line\n\nTwo lines here");
   await page.evaluate(() => {
@@ -122,4 +136,23 @@ s.it("a dropped image still lands when the note is edited while it uploads", asy
   await page.evaluate(() => (window as any).sink.uploaded(1, "![[a.png]]"));
   await page.waitForTimeout(200);
   expect(await text(page)).toBe("\n\nTwo lines here\n![[a.png]]\n");
+});
+
+s.it("properties show list items at the key's own indent, and keys with spaces", async () => {
+  const page = await phone("---\ntags:\n- red\n- blue\ndue date: May\n---\nbody");
+  expect(await page.locator(".cm-prop").allInnerTexts()).toEqual(["tags\nred\nblue", "due date\nMay"]);
+});
+
+s.it("a maths block in a list renders all its lines, and /math starts on a line of its own", async () => {
+  const plugins = [{ id: "math", bundled_client: true }];
+  const page = await phone("- item\n\n  ```math\n  a = 1 \\\\\n  b = 2\n  ```\n\nend", { plugins });
+  await page.locator(".cm-plugin-math .katex").waitFor();
+  expect(await page.locator(".cm-plugin-math annotation").textContent()).toBe("a = 1 \\\\\nb = 2");
+
+  await caret(page);
+  await page.keyboard.type(" /math");
+  await page.locator(".cm-tooltip-autocomplete li").first().waitFor();
+  await page.waitForTimeout(150);
+  await page.keyboard.press("Enter");
+  expect(await text(page)).toContain("\nend \n```math\n");
 });
