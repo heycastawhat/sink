@@ -1466,7 +1466,8 @@ function startLive({ expectedGuid, restored, resume } = {}) {
       renderPeople($('note-people'), []);
       setStatus('Deleted elsewhere', 'error');
       // If this was a rejected restore probe, wait for the next change or poll before trying again.
-      if (session.guid) refreshOpenNote();
+      if (session.guid && dirty()) api.note(screen.path).catch(followMoved(screen.path));
+      else if (session.guid) refreshOpenNote();
     },
     onUnavailable: () => {
       if (screen.live !== session) return;
@@ -1823,8 +1824,9 @@ async function postNewNote(owner, id) {
 }
 
 /** Without locks (plain http) there's no telling whether a tab has the note open: its draft waits for the next open. */
-const sendDraft = (owner, path) =>
-  navigator.locks?.request(noteLock(path), { ifAvailable: true }, async (lock) => {
+async function sendDraft(owner, path) {
+  let movedTo;
+  const sent = await navigator.locks?.request(noteLock(path), { ifAvailable: true }, async (lock) => {
     const raw = rawUnsaved(path, owner);
     const draft = parseUnsaved(raw);
     if (!lock || !draft) return false;
@@ -1835,6 +1837,9 @@ const sendDraft = (owner, path) =>
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 409)) throw err;
       const current = err.body?.current;
+      // Where it went, if the server knows.
+      movedTo = !current && err.body?.moved_to;
+      if (movedTo) return false;
       // Not there: maybe renamed, which the change stream says once it's back (or just did, and the draft has moved).
       if (!current && (missingChanges || rawUnsaved(path, owner) !== raw)) return false;
       const now = current && normalizeLineEndings(current.content);
@@ -1851,6 +1856,10 @@ const sendDraft = (owner, path) =>
     if (rawUnsaved(path, owner) === raw) clearUnsaved(path, owner);
     return true;
   });
+  if (!movedTo || owner !== draftOwner) return sent;
+  moveUnsaved(path, movedTo);
+  return sendDraft(owner, movedTo);
+}
 
 function applyLook() {
   const el = $('note-screen');
@@ -2085,6 +2094,14 @@ export async function openNote(path, { line } = {}) {
   } catch (err) {
     if (err instanceof Unauthorized) throw err;
     if (seq !== openSeq) return;
+    if (err.status === 404 && err.body?.moved_to) {
+      // An old link, or a draft's old path.
+      const to = err.body.moved_to;
+      moveUnsaved(path, to);
+      opened.rename(path, to);
+      if (location.hash.split('?')[0] === noteHash(path)) history.replaceState(history.state, '', noteHash(to, line));
+      return await openNote(to, { line });
+    }
     if (switching && screen.editor) {
       // A failed read hasn't displaced the previous tab.
       history.replaceState(history.state, '', screen.path ? noteHash(screen.path) : draftHash(screen.folder, screen.draftId));
@@ -2413,6 +2430,11 @@ async function doSave() {
     if (!screen.path && (err instanceof Unauthorized || unreachable(err))) queueNewDraft();
     if (err instanceof Unauthorized) throw err;
     if (err instanceof ApiError && err.status === 409 && err.body?.current) return resolveConflict(text, err.body.current);
+    if (err instanceof ApiError && err.status === 409 && err.body?.moved_to && screen.path) {
+      follow(screen.path, err.body.moved_to);
+      screen.timer = setTimeout(save);
+      return;
+    }
     if (err instanceof ApiError && err.status === 409 && screen.path) return resolveConflict(text, null);
     // NAS down or offline: keep the text locally and keep trying.
     screen.failures++;
@@ -2506,7 +2528,9 @@ async function refreshOpenNote() {
     if (editor.getText() !== content) editor.setText(content);
     applyLook();
     setStatus(`Updated ${relative(note.mtime)}`);
-  } catch {}
+  } catch (err) {
+    followMoved(path)(err);
+  }
 }
 
 function startPolling() {
@@ -2543,6 +2567,11 @@ function follow(from, path) {
     screen.editor.view.dispatch({ effects: liveExtension.reconfigure(screen.live.extension) });
   }
 }
+
+/** The server said the open note isn't at `path`, and maybe where it went. */
+const followMoved = (path) => (err) => {
+  if (err.body?.moved_to && screen.editor && screen.path === path) follow(path, err.body.moved_to);
+};
 
 /** A move heard of late: by now the old name can be a newer note's, and what's unsent there made on that one. */
 async function followLate(from, path) {

@@ -240,3 +240,62 @@ s.it("a conflict copy whose reply was lost isn't made twice while the note stays
   await Bun.sleep(1500);
   expect(texts("Lost")).toEqual(["start mine too", "theirs"]);
 });
+
+/** What a server that knows where a note went says (`moved_to`), whatever this one does. */
+async function tellsOfMoves(context: Awaited<ReturnType<typeof profile>>["context"], from: string, to: string) {
+  await context.route(/\/api\/notes\/file/, async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get("path") !== from) return route.fallback();
+    const response = await route.fetch();
+    if (response.ok()) return route.fulfill({ response });
+    return route.fulfill({ response, json: { ...((await response.json()) as object), moved_to: to } });
+  });
+}
+
+s.it("a draft follows its note to where it was moved, and so does an old link", async () => {
+  await s.sink.note("Went/From.md", "start");
+  const base = await hashOf("Went/From.md");
+  await s.sink.api("/notes/move", { method: "POST", json: { from: "Went/From.md", to: "Went/To.md" } });
+  const mine = await profile();
+  await tellsOfMoves(mine.context, "Went/From.md", "Went/To.md");
+  const page = await mine.open("#/todos");
+  await page.locator("#todo-text").waitFor();
+  await put(page, "Went/From.md", { base, text: "start edited", at: 5 });
+  await page.reload();
+  await eventually(() => expect(texts("Went")).toEqual(["start edited"]));
+  await page.evaluate(() => void (location.hash = "#/n/Went/From.md"));
+  await page.locator(editor, { hasText: "start edited" }).waitFor();
+  expect(await page.evaluate(() => location.hash)).toBe("#/n/Went/To.md");
+  await saved(page);
+  await append(page, " more");
+  await eventually(() => expect(texts("Went")).toEqual(["start edited more"]));
+});
+
+for (const rest of [false, true]) s.it(`an open note edited while offline follows a move the change stream never told of${rest ? ", without live editing" : ""}`, async () => {
+  const folder = `Open ${rest}`;
+  await s.sink.note(`${folder}/From.md`, "start");
+  const mine = await profile();
+  await mine.context.addInitScript(() => {
+    window.EventSource = class extends EventTarget {} as unknown as typeof EventSource;
+  });
+  await tellsOfMoves(mine.context, `${folder}/From.md`, `${folder}/To.md`);
+  const sockets: { close(): Promise<void> }[] = [];
+  await mine.context.routeWebSocket(/\/api\/live/, (ws) => {
+    if (mine.link.cut || rest) return void ws.close();
+    ws.connectToServer();
+    sockets.push(ws);
+  });
+  if (rest) await mine.context.route(/\/api\/live/, (route) => (mine.link.cut ? route.abort() : route.fulfill({ status: 403, body: "" })));
+  const page = await mine.open(`#/n/${folder}/From.md`);
+  await page.locator("#note-status", { hasText: rest ? "Edited" : "Saved" }).waitFor();
+  await Bun.sleep(500);
+  mine.link.cut = true;
+  for (const ws of sockets) await ws.close();
+  await append(page, " more");
+  await s.sink.api("/notes/move", { method: "POST", json: { from: `${folder}/From.md`, to: `${folder}/To.md` } });
+  mine.link.cut = false;
+  await page.locator("#note-status", { hasText: /Deleted|Saved|Can't|Offline/ }).waitFor({ timeout: 15_000 });
+  await page.keyboard.type("!");
+  await eventually(() => expect(texts(folder)).toEqual(["start more!"]), 15_000);
+  expect(await page.evaluate(() => location.hash)).toBe(`#/n/${encodeURIComponent(folder)}/To.md`);
+}, 45_000);
