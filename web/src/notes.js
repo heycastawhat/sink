@@ -2408,7 +2408,10 @@ export function listenForChanges(again = false) {
       return;
     }
     if (change.type === 'note.deleted') recentRevisions.delete(change.path);
-    if (change.type === 'note.moved') repathRevision(change.from, change.path);
+    if (change.type === 'note.moved') {
+      repathRevision(change.from, change.path);
+      moveUnsaved(change.from, change.path);
+    }
     // Moved elsewhere (another tab, the phone, Obsidian): follow it, or the next save would hit the old path.
     if (screen.path && change.type === 'note.moved' && change.from === screen.path) {
       opened.rename(screen.path, change.path);

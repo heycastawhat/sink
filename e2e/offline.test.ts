@@ -377,3 +377,25 @@ s.it("an edit from a tab closed offline survives the note being typed in where i
   const texts = () => s.sink.files().filter((f) => f.startsWith("Left/")).map((f) => s.sink.read(f)).sort();
   await eventually(() => expect(texts()).toEqual(["# N\n\nStart from A", "# N\n\nStart from B"]));
 });
+
+for (const open of [true, false]) {
+  s.it(`edits made offline follow a folder another device renamed meanwhile (note ${open ? "open" : "closed"})`, async () => {
+    const [from, to] = [`Moving ${open}`, `Moved ${open}`];
+    await s.sink.note(`${from}/Note.md`, "# Note\n\nStart");
+    const p = await profile();
+    const page = await p.open(`#/n/${from}/Note.md`);
+    await page.locator("#note-status", { hasText: /Edited|Saved/ }).waitFor();
+    await p.cut();
+    await page.locator(editor).click();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.type(" MORE");
+    if (!open) await home(page);
+    await s.sink.api("/notes/move", { method: "POST", json: { from, to } });
+    await p.restore(page);
+    await eventually(() => expect(s.sink.read(`${to}/Note.md`)).toBe("# Note\n\nStart MORE"), 15_000);
+    if (open) await eventually(async () => expect(await page.locator("#note-status").innerText()).toBe("Saved"));
+    await page.reload();
+    await Bun.sleep(2500);
+    expect(s.sink.files().filter((f) => f.startsWith("Mov") && f.includes(` ${open}/`))).toEqual([`${to}/Note.md`]);
+  }, 45_000);
+}
