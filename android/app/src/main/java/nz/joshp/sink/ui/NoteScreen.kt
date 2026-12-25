@@ -138,6 +138,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -825,11 +826,13 @@ fun NoteScreen(
             for (f in sharedFiles) {
                 // Gone already: the screen was rebuilt after uploading it.
                 if (!f.isFile) continue
-                runCatching {
+                val uploaded = runCatching {
                     val bytes = withContext(Dispatchers.IO) { f.readBytes() }
                     api()!!.attach(f.name, SharedFiles.mimeOf(f), bytes)
-                }.onSuccess { embeds += it.embed }.onFailure { failed += f.name }
-                SharedFiles.discard(f)
+                }
+                // Cut off by a rotation: the files have to be there for the rebuilt screen to upload.
+                ensureActive()
+                uploaded.onSuccess { embeds += it.embed }.onFailure { failed += f.name }
             }
             status = ""
             if (failed.isNotEmpty()) {
@@ -840,6 +843,7 @@ fun NoteScreen(
                 .let { if (it.isEmpty()) it else it + "\n" }
             ed.loaded = true
             ed.current = start
+            sharedFiles.forEach(SharedFiles::discard)
             loadedNote = start
             if (start.isNotBlank()) scheduleSave()
             return@LaunchedEffect
