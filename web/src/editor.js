@@ -23,7 +23,7 @@ import { buzz } from './haptics.js';
 import { pasteHtmlImage } from './paste-image.js';
 import { inlineHtml, tableCells } from './util.js';
 import { registry } from './plugin-api.js';
-import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode, unfinished } from './table-edit.js';
+import { activeCell, bindTable, nextCell, prevCell, tableEditing, tableEnter, tableNode, typedRow, unfinished } from './table-edit.js';
 
 const highlight = HighlightStyle.define([
   { tag: t.heading1, class: 'cm-h1' },
@@ -378,7 +378,7 @@ function tablesDeco(state) {
       if (state.sliceDoc(from, node.from).trim()) return false;
       const to = state.doc.lineAt(node.to).to;
       const active = sel.some((r) => r.head >= from && r.head <= to) && state.field(activeCell);
-      const typing = sel.some((r) => r.head === to) && unfinished(state, to);
+      const typing = sel.some((r) => r.head === to) && (state.field(typedRow) != null || unfinished(state, to));
       if (active || !(typing || sel.some((r) => r.to >= from && r.from < to))) {
         // At the very end of the note an empty line stays under it: without one the caret has nowhere to be, and what's
         // typed is lost.
