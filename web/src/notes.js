@@ -2929,8 +2929,9 @@ function wireScreen() {
   window.addEventListener('pagehide', () => {
     if (!dirty() || !screen.path) return;
     if (live()) {
-      if (screen.live.connected) return screen.live.sendNow();
-      return stashUnsaved(true);
+      // Changes go out as they're made, but a connection can be dead for a while before the page is told.
+      if (!screen.live.connected || screen.live.unconfirmed) stashUnsaved(true);
+      return;
     }
     stashUnsaved(true);
     if (screen.deletedGuid) return;

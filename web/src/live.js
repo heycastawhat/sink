@@ -604,6 +604,10 @@ export function liveSession(opts) {
     get connected() {
       return connected;
     },
+    /** Something typed that the server hasn't said it got. */
+    get unconfirmed() {
+      return unconfirmed();
+    },
     get unavailable() {
       return unavailable;
     },
@@ -637,8 +641,6 @@ export function liveSession(opts) {
       await waitFor(() => saves > before || !connected, Math.max(0, end - Date.now()));
       return !pending();
     },
-    /** Updates go out as they're made, so there's nothing left to send when the page goes. */
-    sendNow() {},
     destroy,
   };
 }
