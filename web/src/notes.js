@@ -1275,6 +1275,7 @@ const screen = {
   live: null, // the live co-editing session (live.js), while the note is open on the server for it
   deletedGuid: null,
   retainedDraft: null, // the stash of a conflict copy that failed on opening, kept while live saves clear the rest
+  conflictId: null, // the conflict copy being made, until it's known to be
   stashed: null, // the draft kept for this note, as this editor last wrote or restored it
   restoredLiveDraft: undefined, // after a restore, only clear drafts this session wrote
 };
@@ -1649,7 +1650,7 @@ function stashUnsaved(closing = false) {
       queue(draftOwner, newId(), { kind: 'note', folder: screen.folder, title: conflictTitle(screen.path), text: other.closed ? other.text : text });
       if (!other.closed) return;
     }
-    const draft = { base, text, sent: live()?.sent, at: Date.now(), tab: tabId, closed: closing || undefined };
+    const draft = { base, text, sent: live()?.sent, at: Date.now(), tab: tabId, closed: closing || undefined, conflict: screen.conflictId ?? undefined };
     const doc = closing ? live()?.snapshot() : live()?.draft();
     const keep = (value) => {
       const raw = JSON.stringify(value);
@@ -1804,12 +1805,18 @@ async function sendNewNote(owner, { id }) {
   return navigator.locks.request(noteLock(id), { ifAvailable: true }, (lock) => !!lock && postNewNote(owner, id));
 }
 
+/** Makes a note once however often it's sent, with the text as it is now. */
+async function createOnce(note, init) {
+  const made = await api.createNote(note, init);
+  // An earlier try had got through: `content` is what it saved.
+  if (made.content == null || normalizeLineEndings(made.content) === normalizeLineEndings(note.content)) return made;
+  return { ...made, ...(await api.saveNote(made.path, note.content, made.hash, init)) };
+}
+
 async function postNewNote(owner, id) {
   const item = waiting(owner).find((it) => it.id === id);
   if (!item) return false;
-  const made = await api.createNote({ folder: item.folder, title: item.title ?? draftTitle(item.text), content: item.text, client_id: item.id });
-  // An earlier try had got through: `content` is what it saved.
-  if (made.content != null && normalizeLineEndings(made.content) !== item.text) await api.saveNote(made.path, item.text, made.hash);
+  await createOnce({ folder: item.folder, title: item.title ?? draftTitle(item.text), content: item.text, client_id: item.id });
   unqueue(owner, item.id, item);
   if (readNewDraft(item.id)?.text === item.text) sessionStorage.removeItem(newDraftKey(item.id));
   return true;
@@ -1837,7 +1844,7 @@ const sendDraft = (owner, path) =>
       // What this tab had sent before its connection dropped, and nothing else: no conflict.
       else if (current && now === draft.sent) await api.saveNote(path, draft.text, current.hash, init, { live: draft.live });
       else {
-        const copy = await api.createNote({ folder: folderOf(path), title: conflictTitle(path), content: draft.text, client_id: `conflict-${draft.at}` }, init);
+        const copy = await createOnce({ folder: folderOf(path), title: conflictTitle(path), content: draft.text, client_id: draft.conflict ?? `conflict-${draft.at}` }, init);
         toast(`${fileName(path)} changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
       }
     }
@@ -2004,7 +2011,7 @@ export async function openNote(path, { line } = {}) {
       if (seq !== openSeq) return;
     }
     const content = normalizeLineEndings(note.content);
-    Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, stashed: null });
+    Object.assign(screen, { path: note.path, folder: folderOf(note.path), hash: note.hash, saved: content, pinned: note.pinned, private: note.private, color: note.color, fresh: false, conflictId: null, stashed: null });
     adoptLegacyDraft({ path: note.path, hash: note.hash, content });
     const liveDraft = recentRevisions.get(note.path)?.liveDraft;
     rememberRevision(note.mtime);
@@ -2034,7 +2041,7 @@ export async function openNote(path, { line } = {}) {
         // The note changed elsewhere since: keep them as a sibling note, like a conflict.
         // If that fails too (still offline), the stash stays for next time and the note opens anyway.
         try {
-          const copy = await api.createNote({ folder: folderOf(note.path), title: conflictTitle(note.path), content: stash.text, client_id: `conflict-${stash.at}` });
+          const copy = await createOnce({ folder: folderOf(note.path), title: conflictTitle(note.path), content: stash.text, client_id: stash.conflict ?? `conflict-${stash.at}` });
           clearUnsaved(note.path);
           toast(`Changed somewhere else. Your unsaved version was saved as “${fileName(copy.path)}”.`, { duration: 8000 });
           loadNotes();
@@ -2280,7 +2287,7 @@ export async function openDraft({ text = draftText, folder = state.folder, id } 
   holdNote(id);
   // Clean shared text out of the address once it's in the draft.
   history.replaceState(history.state, '', draftHash(folder, id));
-  Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true, stashed: null });
+  Object.assign(screen, { path: null, draftId: id, folder, hash: null, saved: '', pinned: false, private: false, color: null, fresh: true, conflictId: null, stashed: null });
   const show = () => {
     showScreen();
     mountEditor(text);
@@ -2440,7 +2447,7 @@ function conflictTitle(path) {
 async function resolveConflict(mine, current) {
   if (current) current.content = normalizeLineEndings(current.content);
   if (current && current.content === mine) {
-    Object.assign(screen, { hash: current.hash, saved: mine });
+    Object.assign(screen, { hash: current.hash, saved: mine, conflictId: null });
     rememberRevision(current.mtime);
     return afterSave();
   }
@@ -2449,7 +2456,9 @@ async function resolveConflict(mine, current) {
     // What's in the editor now, including anything typed while the save was out.
     mine = screen.editor.getText();
     const path = screen.path;
-    const copy = await api.createNote({ folder: screen.folder, title: conflictTitle(path), content: mine });
+    screen.conflictId ??= `conflict-${newId()}`;
+    const copy = await createOnce({ folder: screen.folder, title: conflictTitle(path), content: mine, client_id: screen.conflictId });
+    screen.conflictId = null;
     clearUnsaved(path);
     if (current && screen.editor.getText() === mine) {
       Object.assign(screen, { hash: current.hash, saved: current.content, pinned: current.pinned, private: current.private, color: current.color });
@@ -2468,6 +2477,7 @@ async function resolveConflict(mine, current) {
     loadNotes();
   } catch (err) {
     setStatus("Can't save", 'error');
+    stashUnsaved();
     toast(`Conflict, and couldn't save a copy: ${err.message}`);
   }
 }

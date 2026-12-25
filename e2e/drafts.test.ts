@@ -210,3 +210,33 @@ s.it("a rename heard of late leaves the draft of a newer note with the old name 
   await page.locator("#sync-retry").click();
   await eventually(() => expect(texts("Late")).toEqual(["new edited", "old", "other"]));
 }, 40_000);
+
+s.it("a conflict copy whose reply was lost isn't made twice while the note stays open", async () => {
+  await s.sink.note("Lost/Note.md", "start");
+  const mine = await profile();
+  // Saved over REST, as where live editing can't be had.
+  await mine.context.routeWebSocket(/\/api\/live/, (ws) => ws.close());
+  await mine.context.route(/\/api\/live/, (route) => route.fulfill({ status: 403, body: "" }));
+  let lose = true;
+  await mine.context.route(/\/api\/notes$/, async (route) => {
+    if (route.request().method() !== "POST" || !lose) return route.fallback();
+    lose = false;
+    await route.fetch();
+    await route.abort();
+  });
+  const page = await mine.open("#/n/Lost/Note.md");
+  await page.locator("#note-status", { hasText: "Edited" }).waitFor();
+  await Bun.sleep(500);
+  const base_hash = await hashOf("Lost/Note.md");
+  await mine.context.route(/\/api\/notes\/file/, async (route) => {
+    if (route.request().method() === "PUT" && lose) await s.sink.api("/notes/file?path=Lost/Note.md", { method: "PUT", json: { content: "theirs", base_hash } }).catch(() => {});
+    return route.fallback();
+  });
+  await append(page, " mine");
+  await eventually(() => expect(lose).toBe(false));
+  await page.locator("#note-status", { hasText: "Can't save" }).waitFor();
+  await page.keyboard.type(" too");
+  await eventually(() => expect(texts("Lost")).toEqual(["start mine too", "theirs"]));
+  await Bun.sleep(1500);
+  expect(texts("Lost")).toEqual(["start mine too", "theirs"]);
+});
