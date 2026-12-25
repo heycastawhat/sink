@@ -107,6 +107,7 @@ import nz.joshp.sink.capture.SharedFiles
 import nz.joshp.sink.data.Api
 import nz.joshp.sink.data.Update
 import nz.joshp.sink.data.Updates
+import nz.joshp.sink.data.NoteSaver
 import nz.joshp.sink.data.NoteSync
 import nz.joshp.sink.data.Session
 import nz.joshp.sink.data.clipUrl
@@ -123,8 +124,8 @@ private val TABS = listOf(
 
 /**
  * A note to open (or a new draft when [path] is null, optionally starting with [text] and with [files] from the
- * app's cache to attach). [opened] tells two otherwise identical new drafts apart. [from] is the card it was opened
- * from, which it grows out of (see [CardMorph]).
+ * app's cache to attach). [draft] is a new note's id until it has a file, the same however often its screen is rebuilt.
+ * [from] is the card it was opened from, which it grows out of (see [CardMorph]).
  */
 data class NoteTarget(
     val path: String?,
@@ -132,21 +133,22 @@ data class NoteTarget(
     val folder: String = "",
     val text: String = "",
     val files: List<File> = emptyList(),
-    val opened: Long = System.nanoTime(),
+    val draft: String = NoteSaver.newDraftKey(),
     val from: String? = null,
 ) {
+    /** Without [text], which can be too long for one (see [SharedFiles.text]). */
     val route get() =
-        "note?path=${path?.let(Uri::encode) ?: ""}&line=${line ?: -1}&folder=${Uri.encode(folder)}&text=${Uri.encode(text)}" +
+        "note?path=${Uri.encode(path ?: draft)}&line=${line ?: -1}&folder=${Uri.encode(folder)}" +
             "&files=${Uri.encode(files.joinToString("\n") { it.path })}&from=${Uri.encode(from.orEmpty())}"
 }
 
 private val NoteTargetSaver = listSaver<NoteTarget?, String>(
-    save = { t -> if (t == null) emptyList() else listOf(t.path ?: "\u0000", "${t.line ?: -1}", t.folder, t.text, t.files.joinToString("\n") { it.path }, "${t.opened}", t.from.orEmpty()) },
+    save = { t -> if (t == null) emptyList() else listOf(t.path ?: "\u0000", "${t.line ?: -1}", t.folder, "", t.files.joinToString("\n") { it.path }, t.draft, t.from.orEmpty()) },
     restore = { v ->
         if (v.isEmpty()) null
         else NoteTarget(
             v[0].takeIf { it != "\u0000" }, v[1].toInt().takeIf { it >= 0 }, v[2], v[3],
-            v[4].split('\n').filter { it.isNotEmpty() }.map(::File), v[5].toLong(), v.getOrNull(6)?.ifEmpty { null },
+            v[4].split('\n').filter { it.isNotEmpty() }.map(::File), v[5], v.getOrNull(6)?.ifEmpty { null },
         )
     },
 )
@@ -417,9 +419,15 @@ class MainActivity : ComponentActivity() {
         val config = androidx.compose.ui.platform.LocalConfiguration.current
         val wide = config.screenWidthDp >= 840 && config.screenHeightDp >= 480
         var beside by rememberSaveable(stateSaver = NoteTargetSaver) { mutableStateOf<NoteTarget?>(null) }
+        // Where it is now: a new one gets a file, and any can be renamed or moved.
+        var besidePath by rememberSaveable { mutableStateOf<String?>(null) }
         // The note beside the list saves before another takes its place.
         val flusher = remember { NoteFlusher() }
         val open = { t: NoteTarget ->
+            if (t.text.isNotEmpty()) SharedFiles.text(this, t.draft).run {
+                parentFile!!.mkdirs()
+                writeText(t.text)
+            }
             // A PDF has its own viewer, full screen even when wide: the pane beside the list is the note editor.
             if (t.path?.endsWith(".pdf", ignoreCase = true) == true) nav.navigate("pdf?path=${Uri.encode(t.path)}")
             else if (wide) flusher.flush {
@@ -436,7 +444,7 @@ class MainActivity : ComponentActivity() {
             val t = beside
             if (!wide && t != null) {
                 beside = null
-                nav.navigate(t.route)
+                nav.navigate(t.copy(path = besidePath ?: t.path).route)
             }
         }
         val loggedOut by notesVm.loggedOut.collectAsState()
@@ -603,7 +611,7 @@ class MainActivity : ComponentActivity() {
                         Box(Modifier.weight(0.58f).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainerLowest)) {
                             val t = beside
                             if (t == null) EmptyState("No note open", "Pick one from the list, or start a new one.", Icons.Outlined.EditNote)
-                            else key(t) {
+                            else key(t.draft) {
                                 NoteScreen(
                                     notesVm,
                                     path = t.path,
@@ -612,9 +620,10 @@ class MainActivity : ComponentActivity() {
                                     onBack = { beside = null },
                                     onOpenNote = { openNoteAt(it, null) },
                                     onSwitch = { switching.value = true },
-                                    initialText = t.text,
+                                    draftKey = t.draft,
                                     sharedFiles = t.files,
                                     flusher = flusher,
+                                    onPath = { besidePath = it },
                                 )
                             }
                         }
@@ -633,17 +642,18 @@ class MainActivity : ComponentActivity() {
                         navArgument("from") { type = NavType.StringType; defaultValue = "" },
                     ),
                 ) { e ->
-                    val path = e.arguments?.getString("path").orEmpty().ifEmpty { null }
+                    // Its path, or a new note's draft id.
+                    val at = e.arguments?.getString("path").orEmpty()
                     CompositionLocalProvider(LocalNavScope provides this) {
                     NoteScreen(
                         notesVm,
-                        path = path,
+                        path = at.takeIf { it.endsWith(".md", ignoreCase = true) },
                         line = e.arguments?.getInt("line")?.takeIf { it >= 0 },
                         folder = e.arguments?.getString("folder").orEmpty(),
                         onBack = { backFrom(e) },
                         onOpenNote = { openNoteAt(it, null) },
                         onSwitch = { switching.value = true },
-                        initialText = e.arguments?.getString("text").orEmpty(),
+                        draftKey = at,
                         sharedFiles = e.arguments?.getString("files").orEmpty().split('\n').filter { it.isNotEmpty() }.map(::File),
                         morphKey = e.arguments?.getString("from").orEmpty().ifEmpty { null },
                         navBack = true,

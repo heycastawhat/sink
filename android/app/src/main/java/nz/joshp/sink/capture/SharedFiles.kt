@@ -45,6 +45,9 @@ object SharedFiles {
         }
     }
 
+    /** Text to start the new note [draft] with, kept like the files: the screens' saved state has no room for a long one. */
+    fun text(context: Context, draft: String): File = File(context.cacheDir, "$DIR/$draft/text")
+
     fun mimeOf(file: File): String =
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
 
