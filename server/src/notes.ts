@@ -131,6 +131,9 @@ export function fileNameFor(title: string): string {
   return (short.trimEnd() + end).trim() || "Untitled";
 }
 
+/** What a `[[link]]` can't have in its target: `#` starts a heading, `]` ends it. */
+const UNLINKABLE = /[#^[\]]/;
+
 /** `stem` (a path) with `end` on it, its last name cut short where the two would pass a file name's 255 bytes. */
 function withEnd(stem: string, end: string): string {
   const at = stem.lastIndexOf("/") + 1;
@@ -392,7 +395,7 @@ export function findMentions(content: string, terms: string[]): Mention[] {
   return found.sort((a, b) => a.start - b.start);
 }
 
-type Renamed = { oldFull: string; oldName: string; newFull: string; newName: string; byName: boolean; others?: string[] };
+type Renamed = { oldFull: string; oldName: string; newFull: string; newName: string; wikiFull?: string; byName: boolean; others?: string[] };
 
 /**
  * Rewrites links to a note that moved (see Vault.relink), but not in code. `oldFull`/`oldName` are lower case and
@@ -417,7 +420,7 @@ function rewriteProse(content: string, m: Renamed): string {
   const wiki = content.replace(/(!?\[\[)(?!\[)([^\]|#\\]{1,1100})((?:#[^\]|\\]{0,1100})?(?:\\?\|[^\]]{0,1100})?\]\])/g, (all, open: string, t: string, rest: string) => {
     const n = norm(t);
     const ext = /\.md\s*$/i.test(t) ? ".md" : "";
-    if (t.includes("/")) return ours(n) ? `${open}${m.newFull}${ext}${rest}` : all;
+    if (t.includes("/")) return ours(n) ? `${open}${m.wikiFull ?? m.newFull}${ext}${rest}` : all;
     return m.byName && n === m.oldName ? `${open}${m.newName}${ext}${rest}` : all;
   });
   return wiki.replace(/\]\((?:<([^>\n]{1,1100}?\.md)(#[^>\n]{0,1100})?>|([^)>\s]{1,1100}\.md)(#[^)>]{0,1100})?)\)/gi, (all, angled?: string, angledAnchor?: string, bare?: string, bareAnchor?: string) => {
@@ -1409,13 +1412,13 @@ export class Vault {
   }
 
   /**
-   * Refuses a new name no `[[link]]` could reach (`#` starts a heading, `]` ends it), as Obsidian does. Only for names
+   * Refuses a new name no `[[link]]` could reach, as Obsidian does. Only for names
    * people pick: names already in `from`, and folders already there, came from elsewhere and still have to work.
    */
   private linkable(path: string, from = "") {
     const had = from.split("/");
     path.split("/").forEach((name, i, parts) => {
-      if (/[#^[\]]/.test(name) && !had.includes(name) && !this.folders.has(parts.slice(0, i + 1).join("/")))
+      if (UNLINKABLE.test(name) && !had.includes(name) && !this.folders.has(parts.slice(0, i + 1).join("/")))
         throw new VaultError(400, "names can't contain # ^ [ ] because links to them wouldn't work");
     });
   }
@@ -1557,11 +1560,13 @@ export class Vault {
     const others = notes.filter((n) => n.path !== to).map((n) => n.ref);
     const byName = renamed && !others.some((o) => o.split("/").pop() === oldName);
     // Another note already has the new name: only the path says which one is meant (as in linkMention).
-    const newRef = byName && others.some((o) => o.split("/").pop() === newName.toLowerCase().normalize()) ? newFull : newName;
+    const taken = others.some((o) => o.split("/").pop() === newName.toLowerCase().normalize());
+    const newRef = byName && taken ? newFull : newName;
+    const wikiFull = UNLINKABLE.test(newFull) && !taken ? newName : newFull;
     for (const src of srcs) {
       try {
         const note = await this.read(src);
-        const next = rewriteLinks(note.content, { oldFull, oldName, newFull, newName: newRef, byName, others });
+        const next = rewriteLinks(note.content, { oldFull, oldName, newFull, newName: newRef, wikiFull, byName, others });
         if (next !== note.content) await this.write(src, next, note.hash);
       } catch (err) {
         console.warn(`[notes] couldn't update links to ${from} in ${src}: ${(err as Error).message}`);

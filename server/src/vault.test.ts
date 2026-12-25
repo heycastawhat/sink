@@ -634,3 +634,13 @@ test("a trashed folder of only pictures is in the trash list, to restore or dele
   // Only what Sink trashed as a folder can go that way.
   await expect(vault.deleteForever("Nope")).rejects.toMatchObject({ status: 400 });
 });
+
+test("path links to a note moved into a folder no link can name use the note's name", async () => {
+  await vault.create("Work", "Plan", "x");
+  await vault.create("", "Links", "[[Work/Plan|the plan]] [[Work/Plan#Goals]] [md](Work/Plan.md)");
+  mkdirSync(file("C#"));
+  await vault.scan();
+  await vault.move("Work/Plan.md", "C#/Plan.md");
+  expect(text("Links.md")).toBe("[[Plan|the plan]] [[Plan#Goals]] [md](C%23/Plan.md)");
+  expect(vault.backlinks("C#/Plan.md")).toHaveLength(1);
+});
