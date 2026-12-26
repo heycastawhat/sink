@@ -22,12 +22,21 @@ html {
   -webkit-text-size-adjust: 100%;
 }
 
-/* iPad and wider the app scrolls inside its panes, so the page itself never does (see fitViewport in main.js). */
-@media (min-width: 744px) {
+/* iPad and wider the app scrolls inside its panes, so the page itself never does, except on paper (see fitViewport in main.js). */
+@media screen and (min-width: 744px) {
   html,
   body {
     height: 100%;
     overflow: hidden;
+  }
+
+  /* iPadOS 26 blurs and darkens the strip under the status bar unless what's there is fixed in place; it then draws
+     a solid edge in its colour instead. Pinned, the app's own top bar is that, and stays crisp. */
+  .shell {
+    position: fixed;
+    top: 0;
+    right: 0;
+    left: 0;
   }
 }
 
@@ -1366,7 +1375,7 @@ body.note-open {
 }
 
 /* Above the keyboard, not under it (--app-h, set on iPads). */
-@media (min-width: 744px) {
+@media screen and (min-width: 744px) {
   .note-screen {
     bottom: auto;
     height: var(--app-h, 100%);
