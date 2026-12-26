@@ -3890,8 +3890,11 @@ body.note-open .shell[data-layout='keep']:has(> .note-screen:not(.expanded, .boa
   overflow-clip-margin: 1px;
 }
 
+/* A real width, not only a flex basis: Safari sizes the strip from its items' widths (max-content, from .top-tab)
+   and ignores the basis, so the strip came out icon-wide and clipped Home's tab down to a sliver beside the icon. */
 #top-home {
-  flex: 0 0 52px;
+  flex: none;
+  width: 52px;
   min-width: 0;
   margin-top: 2px;
   padding: 0 0 2px;
