@@ -1228,6 +1228,24 @@ const markScrolled = () => document.querySelector('.main-head').classList.toggle
 $('main').addEventListener('scroll', markScrolled, { passive: true });
 addEventListener('scroll', markScrolled, { passive: true });
 
+// iPad and wider: the app fills the screen and scrolls inside, never the page. A keyboard (or a hardware keyboard's
+// shortcut bar) shrinks what's visible but not the page, so Safari scrolls the whole app up to show the caret: you
+// could drag the app out of its window, and iPadOS blurred the top bar sliding under the status bar. Instead the app
+// is sized to what's visible (--app-h) and the page kept at the top. Phones scroll the page itself, so not there.
+const wide = matchMedia('(min-width: 744px)');
+const fitViewport = () => {
+  const vv = window.visualViewport;
+  // Pinch-zoomed in, the visible area is meant to be smaller than the page; leave it alone.
+  const zoomed = vv && vv.scale > 1.01;
+  document.documentElement.style.setProperty('--app-h', wide.matches && vv && !zoomed ? `${Math.round(vv.height)}px` : '');
+  if (wide.matches && !zoomed && (scrollY || scrollX)) scrollTo(0, 0);
+};
+window.visualViewport?.addEventListener('resize', fitViewport);
+window.visualViewport?.addEventListener('scroll', fitViewport);
+addEventListener('scroll', fitViewport, { passive: true });
+wide.addEventListener('change', fitViewport);
+fitViewport();
+
 notes.initNotes({ toast, navigate: (hash) => (location.hash = hash) });
 notes.wireNotes();
 initLayout({
