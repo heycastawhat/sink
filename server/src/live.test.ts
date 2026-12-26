@@ -868,20 +868,47 @@ describe("live editing", () => {
     test(`a write that landed though indexing it failed isn't taken for someone else's${edited ? ", nor when edited since" : ""}`, async () => {
       await put("Landed.md", "abc\n");
       const owner = await open("Landed.md");
-      const room = liveFor(s.vault).room("Landed.md")!;
       const recover = failIndexing();
       owner.insert(0, "one ");
       await until(() => owner.text === "one abc\n" && file("Landed.md") === "one abc\n", "written");
-      // Again, with more typed: this one can't land, and mustn't hide that the first did.
+      // Again, with more typed: it mustn't forget that the first got there.
+      await owner.next("status");
       owner.insert(4, "two ");
-      await until(() => (room as any).tried.length === 2, "tried again", 4000);
+      await owner.next("status", 6000);
+      expect(file("Landed.md")).toBe("one abc\n");
       if (edited) writeFileSync(join(s.vaultDir, "Landed.md"), "one abc\nadded\n");
       recover();
       await save(owner);
       const text = `one two abc\n${edited ? "added\n" : ""}`;
       await until(() => owner.text === text, "one copy");
       expect(file("Landed.md")).toBe(text);
-    });
+    }, 10_000);
+
+  test("storage that's gone for a while doesn't pile up copies of the note, and gets all of it once it's back", async () => {
+    await put("Gone.md", "abc\n");
+    const owner = await open("Gone.md");
+    const room = liveFor(s.vault).room("Gone.md")!;
+    const { read, write } = s.vault;
+    let writes = 0;
+    s.vault.write = async () => {
+      writes++;
+      throw new VaultError(503, "notes storage unavailable");
+    };
+    s.vault.read = async () => {
+      throw new VaultError(503, "notes storage unavailable");
+    };
+    for (let i = 0; i < 5; i++) {
+      owner.insert(i, String(i));
+      await until(() => owner.text.length === room.doc.getText("t").length, "there");
+      await room.save();
+    }
+    expect(writes).toBe(1);
+    expect((room as any).tried.text).toBe("0abc\n");
+    Object.assign(s.vault, { read, write });
+    await save(owner);
+    expect(file("Gone.md")).toBe("01234abc\n");
+    expect((room as any).tried).toBeNull();
+  });
 
   test("a crash with the database failing doesn't double what was typed", async () => {
     await put("Crash.md", "abc\n");

@@ -278,8 +278,8 @@ export class Room {
   /** Changes not passed on yet, and the last one kept in the database (see publish). */
   private outgoing: { view: LiveView; update: Uint8Array; origin: unknown }[] = [];
   private logged = 0;
-  /** Texts the file may have by now though writing them failed, and the documents they're from. */
-  private tried: { text: string; state: Uint8Array }[] = [];
+  /** A text the file may have by now though writing it failed, and the document it's from. */
+  private tried: { text: string; state: Uint8Array } | null = null;
   /** The file's text was taken in but couldn't be kept: nothing is passed on until it is. */
   private unkept = false;
   /** Whose changes haven't been confirmed yet, one entry each, and whether cursors are to follow them. */
@@ -814,15 +814,23 @@ export class Room {
     }
   }
 
-  /** Writes the file, remembering the text if it may be there though the write failed (it couldn't be indexed, say). */
+  /**
+   * Writes the file, remembering the text if it may be there though the write failed (it couldn't be indexed, say). The
+   * next write finds out first, so there's never more than one to remember.
+   */
   private async writeFile(path: string, content: string, state: Uint8Array, baseHash: string, keepVersion?: boolean) {
-    const text = normalize(content);
+    if (this.tried) {
+      const current = await this.hub.vault.read(path).catch((err: unknown) => {
+        if (err instanceof VaultError && err.status === 404) return null; // for the write to say
+        throw err;
+      });
+      if (current && current.hash !== baseHash) throw new VaultError(409, "note changed since it was read", current);
+      this.tried = null;
+    }
     try {
-      const saved = await this.hub.vault.write(path, content, baseHash, { keepVersion });
-      this.tried = [];
-      return saved;
+      return await this.hub.vault.write(path, content, baseHash, { keepVersion });
     } catch (err) {
-      if ((!(err instanceof VaultError) || err.status >= 500) && !this.tried.some((t) => t.text === text)) this.tried.push({ text, state });
+      if (!(err instanceof VaultError) || err.status >= 500) this.tried = { text: normalize(content), state };
       throw err;
     }
   }
@@ -864,10 +872,10 @@ export class Room {
   private absorb(current: { content: string; hash: string }) {
     const theirs = normalize(current.content);
     let base = { text: this.savedText, state: this.savedState };
-    if (this.tried.length) {
+    if (this.tried) {
       // A write of ours may have got there after all, and been edited since: the one closest to what's there now.
       const changed = (from: string) => diffDelta(from, theirs).reduce((n, step) => n + ("insert" in step ? step.insert.length : "delete" in step ? step.delete : 0), 0);
-      base = [base, ...this.tried].map((b) => ({ ...b, by: changed(b.text) })).reduce((a, b) => (b.by < a.by ? b : a));
+      if (changed(this.tried.text) < changed(base.text)) base = this.tried;
     }
     if (theirs !== this.savedText) {
       const fork = new Y.Doc({ guid: this.doc.guid });
@@ -881,7 +889,7 @@ export class Room {
       const at = this.str.length - added.length;
       if (added && at && this.str.endsWith(added) && this.str[at - 1] !== "\n") this.doc.transact(() => textOf(this.doc).insert(at, "\n"), FILE);
     }
-    this.tried = [];
+    this.tried = null;
     this.savedText = theirs;
     this.savedHash = current.hash;
     this.savedHidden = this.measureSaved();
