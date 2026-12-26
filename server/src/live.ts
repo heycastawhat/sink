@@ -278,6 +278,10 @@ export class Room {
   /** Changes not passed on yet, and the last one kept in the database (see publish). */
   private outgoing: { view: LiveView; update: Uint8Array; origin: unknown }[] = [];
   private logged = 0;
+  /** Texts the file may have by now though writing them failed, and the documents they're from. */
+  private tried: { text: string; state: Uint8Array }[] = [];
+  /** The file's text was taken in but couldn't be kept: nothing is passed on until it is. */
+  private unkept = false;
   /** Whose changes haven't been confirmed yet, one entry each, and whether cursors are to follow them. */
   private unconfirmed: Peer[] = [];
   private presenceDue = false;
@@ -400,7 +404,8 @@ export class Room {
       if (this.dirty) this.logged = this.hub.log(this.doc.guid, this.unsaved(), null);
     } catch (err) {
       this.body = null;
-      throw err;
+      console.warn(`[live] couldn't open a share link's document: ${(err as Error).message}`);
+      throw new LiveError(503, "can't save right now, try again");
     }
     textOf(body).observe((e, tr) => this.bodyChanged(e.delta as Delta, tr.origin));
     body.on("update", (update: Uint8Array, origin: unknown) => this.relay("body", update, origin));
@@ -437,13 +442,14 @@ export class Room {
     if (this.closed) throw new LiveError(503, "the note closed, try again");
     // Visitors only: a busy share link mustn't keep the note's owner out of it.
     if (init.view === "body" && this.peers.size >= MAX_PEERS) throw new LiveError(503, "too many people in this note");
+    // First, as it can fail: a peer nobody hears of would never leave.
+    const doc = this.docOf(init.view);
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
     const peer: Peer = { ...init, conn: random(), color: COLORS[this.colorIndex++ % COLORS.length]!, cursor: null, budget: { start: Date.now(), count: 0 } };
     this.peers.set(peer.conn, peer);
     // Who comes and goes, so "I can't see them" can be answered from the logs. Names only, never the text.
     console.log(`[live] ${peer.name} (${peer.view === "full" ? "signed in" : peer.editor ? "share link, editing" : "share link, reading"}) joined a note; ${this.peers.size} there`);
-    const doc = this.docOf(peer.view);
     peer.send(JSON.stringify({ t: "hello", guid: doc.guid, conn: peer.conn, hash: this.savedHash, dirty: this.dirty, color: peer.color, editor: peer.editor }));
     peer.send(frame(SYNC_STEP1, Y.encodeStateVector(doc)));
     this.sendPresence();
@@ -482,7 +488,7 @@ export class Room {
       if (data[0] === SYNC_STEP1) {
         this.publish();
         // Couldn't be kept yet, so not to be handed out: the client comes back for it.
-        if (this.outgoing.length) return peer.close();
+        if (this.unkept || this.outgoing.length) return peer.close();
         peer.send(frame(SYNC_STEP2, Y.encodeStateAsUpdate(doc, data.subarray(1))));
       } else if (data[0] === SYNC_STEP2 || data[0] === UPDATE) {
         // A reader's copy has nothing of its own to give; anything it sends is ignored.
@@ -601,14 +607,16 @@ export class Room {
     if (this.publishTimer) clearTimeout(this.publishTimer);
     this.publishTimer = null;
     const out = this.outgoing;
-    if (this.body && out.length) {
+    if (this.unkept || (this.body && out.length)) {
       const started = performance.now();
       const of = (view: LiveView) => {
         const updates = out.filter((u) => u.view === view).map((u) => u.update);
         return updates.length ? Y.mergeUpdates(updates) : null;
       };
       try {
-        this.logged = this.hub.log(this.doc.guid, of("full"), of("body"));
+        if (this.unkept) this.store();
+        this.unkept = false;
+        if (this.body && out.length) this.logged = this.hub.log(this.doc.guid, of("full"), of("body"));
       } catch (err) {
         // Not passed on or confirmed until it's kept: whoever made it still has it to send again.
         console.warn(`[live] couldn't keep a change, retrying: ${(err as Error).message}`);
@@ -654,7 +662,7 @@ export class Room {
   /** Who is here and where their cursors are, to everyone (each in their own view). */
   sendPresence() {
     // A cursor can be in text the others haven't been sent yet.
-    this.presenceDue = this.outgoing.length > 0;
+    this.presenceDue = this.unkept || this.outgoing.length > 0;
     if (this.presenceDue) return;
     for (const peer of this.peers.values()) {
       const people = [...this.peers.values()]
@@ -746,29 +754,26 @@ export class Room {
     } finally {
       fork.destroy();
     }
-    const saved = await this.hub.vault.write(path, content, baseHash, { keepVersion });
+    const saved = await this.writeFile(path, content, state, baseHash, keepVersion);
     this.savedText = normalize(content);
     this.savedHash = saved.hash;
     this.savedState = state;
     Y.applyUpdate(this.doc, state, FILE);
     this.savedHidden = this.measureSaved();
     this.dirty = this.str !== this.savedText;
-    if (this.dirty) this.store();
-    else this.storeAll();
-    if (this.dirty) this.scheduleSave(SAVE_DELAY_MS);
-    this.sendSaved();
+    this.settle();
     return saved;
   }
 
   private async write(): Promise<void> {
     this.publish();
-    // Known before the file has it, or a crash in between makes the file's text an edit from elsewhere: there twice.
+    // Kept before the file has it, or a crash in between makes the file's text an edit from elsewhere: there twice.
+    if (this.unkept || this.outgoing.length) return this.retry();
     if (!this.body && this.str !== this.savedText) {
       try {
         this.logged = this.hub.log(this.doc.guid, this.unsaved(), null);
       } catch (err) {
-        // The file matters more.
-        console.warn(`[live] couldn't keep a change: ${(err as Error).message}`);
+        return this.retry(err);
       }
     }
     const written = this.logged;
@@ -782,7 +787,7 @@ export class Room {
     const fresh = [...this.editors].some((e) => !this.lastEditors.has(e) && (this.lastEditors.size > 0 || e.startsWith("share:")));
     try {
       if (text !== this.savedText) {
-        const saved = await this.hub.vault.write(path, text, this.savedHash, { keepVersion: this.keepVersion || fresh });
+        const saved = await this.writeFile(path, text, state, this.savedHash, this.keepVersion || fresh);
         this.savedText = text;
         this.savedHash = saved.hash;
         if (this.editors.size) this.lastEditors = this.editors;
@@ -797,7 +802,6 @@ export class Room {
       this.failures = 0;
       this.sendSaved();
     } catch (err) {
-      if (!(err instanceof VaultError)) console.warn(`[live] couldn't save: ${(err as Error).message}`);
       const status = err instanceof VaultError ? err.status : 503;
       if (err instanceof VaultError && status === 409 && err.current && "content" in err.current) {
         // Changed elsewhere since the room last wrote it: take that in, then write again on top of it. As part of this
@@ -806,12 +810,45 @@ export class Room {
         return this.write();
       } else if (this.path !== path) this.scheduleSave(0);
       else if (status === 404 || status === 409) this.gone();
-      else {
-        this.failures++;
-        for (const peer of this.peers.values()) peer.send(status === 400 ? JSON.stringify({ t: "status", error: (err as Error).message }) : CANT_SAVE);
-        this.scheduleSave(Math.min(30_000, 2000 * 2 ** Math.min(this.failures, 4)));
-      }
+      else this.retry(err);
     }
+  }
+
+  /** Writes the file, remembering the text if it may be there though the write failed (it couldn't be indexed, say). */
+  private async writeFile(path: string, content: string, state: Uint8Array, baseHash: string, keepVersion?: boolean) {
+    const text = normalize(content);
+    try {
+      const saved = await this.hub.vault.write(path, content, baseHash, { keepVersion });
+      this.tried = [];
+      return saved;
+    } catch (err) {
+      if ((!(err instanceof VaultError) || err.status >= 500) && !this.tried.some((t) => t.text === text)) this.tried.push({ text, state });
+      throw err;
+    }
+  }
+
+  /** Something couldn't be saved or kept: again in a while. */
+  private retry(err?: unknown) {
+    if (this.closed) return;
+    if (err && !(err instanceof VaultError)) console.warn(`[live] couldn't save: ${(err as Error).message}`);
+    this.failures++;
+    const told = err instanceof VaultError && err.status === 400 ? JSON.stringify({ t: "status", error: err.message }) : CANT_SAVE;
+    for (const peer of this.peers.values()) peer.send(told);
+    this.scheduleSave(Math.min(30_000, 2000 * 2 ** Math.min(this.failures, 4)));
+  }
+
+  /** Keeps the documents that go with the file as it's now known to be. */
+  private settle() {
+    try {
+      if (this.dirty) this.store();
+      else this.storeAll();
+      this.unkept = false;
+    } catch (err) {
+      this.unkept = this.dirty = true;
+      return this.retry(err);
+    }
+    if (this.dirty) this.scheduleSave(SAVE_DELAY_MS);
+    this.sendSaved();
   }
 
   private sendSaved() {
@@ -826,28 +863,30 @@ export class Room {
    */
   private absorb(current: { content: string; hash: string }) {
     const theirs = normalize(current.content);
+    let base = { text: this.savedText, state: this.savedState };
+    if (this.tried.length) {
+      // A write of ours may have got there after all, and been edited since: the one closest to what's there now.
+      const changed = (from: string) => diffDelta(from, theirs).reduce((n, step) => n + ("insert" in step ? step.insert.length : "delete" in step ? step.delete : 0), 0);
+      base = [base, ...this.tried].map((b) => ({ ...b, by: changed(b.text) })).reduce((a, b) => (b.by < a.by ? b : a));
+    }
     if (theirs !== this.savedText) {
       const fork = new Y.Doc({ guid: this.doc.guid });
-      Y.applyUpdate(fork, this.savedState);
-      const before = Y.encodeStateVector(fork);
-      fork.transact(() => textOf(fork).applyDelta(diffDelta(this.savedText, theirs)));
-      const update = Y.encodeStateAsUpdate(fork, before);
+      Y.applyUpdate(fork, base.state);
+      fork.transact(() => textOf(fork).applyDelta(diffDelta(base.text, theirs)));
       this.savedState = Y.encodeStateAsUpdate(fork);
       fork.destroy();
-      Y.applyUpdate(this.doc, update, FILE);
+      Y.applyUpdate(this.doc, this.savedState, FILE);
       // Lines added at the end (a todo, a daily note's entry) can land right after words typed there meanwhile.
-      const added = /(^|\n)$/.test(this.savedText) && theirs.startsWith(this.savedText) ? theirs.slice(this.savedText.length) : "";
+      const added = /(^|\n)$/.test(base.text) && theirs.startsWith(base.text) ? theirs.slice(base.text.length) : "";
       const at = this.str.length - added.length;
       if (added && at && this.str.endsWith(added) && this.str[at - 1] !== "\n") this.doc.transact(() => textOf(this.doc).insert(at, "\n"), FILE);
     }
+    this.tried = [];
     this.savedText = theirs;
     this.savedHash = current.hash;
     this.savedHidden = this.measureSaved();
     this.dirty = this.str !== theirs;
-    if (this.dirty) this.store();
-    else this.storeAll();
-    if (this.dirty) this.scheduleSave(SAVE_DELAY_MS);
-    this.sendSaved();
+    this.settle();
   }
 
   /** After an outside change to the file (a scan, another device, an assistant): merge it in if it's new. */

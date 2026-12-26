@@ -798,7 +798,7 @@ describe("live editing", () => {
     expect(writes).toBeLessThan(25);
   });
 
-  test("a change that can't be kept is neither passed on nor confirmed until it is, and files are written meanwhile", async () => {
+  test("a change that can't be kept is neither passed on nor confirmed nor written until it is", async () => {
     await put("Full.md", "abc\n");
     await put("Alone.md", "abc\n");
     const { id } = await share("Full.md");
@@ -813,8 +813,9 @@ describe("live editing", () => {
     kim.insert(0, "one ");
     kim.insert(4, "two ");
     alone.insert(0, "mine ");
-    await until(() => file("Alone.md") === "mine abc\n", "the note that isn't shared");
+    await until(() => alone.messages.some((m) => m.t === "status" && m.error), "told it can't be saved");
     expect([kim.acks, owner.text]).toEqual([acks, "abc\n"]);
+    expect([file("Alone.md"), file("Full.md")]).toEqual(["abc\n", "abc\n"]);
     expect(kim.messages.some((m) => m.t === "status" && m.error)).toBe(true);
     // Someone who comes in now isn't given it either.
     const lee = new Client().connect(`${s.ws}/api/public/share/${id}/live?name=Lee`);
@@ -824,7 +825,114 @@ describe("live editing", () => {
     hub.log = log;
     await until(() => owner.text === "one two abc\n" && kim.acks === acks + 2, "passed on once it's kept", 4000);
     await save(kim);
-    expect(file("Full.md")).toBe("one two abc\n");
+    await save(alone);
+    expect([file("Alone.md"), file("Full.md")]).toEqual(["mine abc\n", "one two abc\n"]);
+  });
+
+  /** The database fails to index notes (and to keep live documents, with `all`), though files can be written. */
+  const failIndexing = (all = false) => {
+    const { vault } = s;
+    const hub = liveFor(vault);
+    const { index } = vault as any;
+    const { store, log } = hub;
+    const full = () => {
+      throw new Error("attempt to write a readonly database");
+    };
+    (vault as any).index = full;
+    if (all) hub.store = hub.log = full;
+    return () => {
+      (vault as any).index = index;
+      Object.assign(hub, { store, log });
+    };
+  };
+
+  for (const shared of [true, false])
+    test(`a database that can't be written for a while doubles nothing (${shared ? "shared" : "not shared"})`, async () => {
+      await put("Readonly.md", "abc\n");
+      const owner = await open("Readonly.md");
+      const typist = shared ? await openShare((await share("Readonly.md")).id, "Kim") : owner;
+      s.db.exec("PRAGMA query_only = ON");
+      typist.insert(0, "one ");
+      await until(() => typist.messages.some((m) => m.t === "status" && m.error), "can't save");
+      owner.send({ t: "save" });
+      await owner.next("saved");
+      typist.insert(4, "two ");
+      expect(file("Readonly.md")).toBe("abc\n");
+      s.db.exec("PRAGMA query_only = OFF");
+      await until(() => owner.text === "one two abc\n", "passed on", 4000);
+      await save(owner);
+      expect([file("Readonly.md"), owner.text, typist.text]).toEqual(Array(3).fill("one two abc\n"));
+    });
+
+  for (const edited of [false, true])
+    test(`a write that landed though indexing it failed isn't taken for someone else's${edited ? ", nor when edited since" : ""}`, async () => {
+      await put("Landed.md", "abc\n");
+      const owner = await open("Landed.md");
+      const room = liveFor(s.vault).room("Landed.md")!;
+      const recover = failIndexing();
+      owner.insert(0, "one ");
+      await until(() => owner.text === "one abc\n" && file("Landed.md") === "one abc\n", "written");
+      // Again, with more typed: this one can't land, and mustn't hide that the first did.
+      owner.insert(4, "two ");
+      await until(() => (room as any).tried.length === 2, "tried again", 4000);
+      if (edited) writeFileSync(join(s.vaultDir, "Landed.md"), "one abc\nadded\n");
+      recover();
+      await save(owner);
+      const text = `one two abc\n${edited ? "added\n" : ""}`;
+      await until(() => owner.text === text, "one copy");
+      expect(file("Landed.md")).toBe(text);
+    });
+
+  test("a crash with the database failing doesn't double what was typed", async () => {
+    await put("Crash.md", "abc\n");
+    const owner = await open("Crash.md");
+    const recover = failIndexing(true);
+    owner.insert(0, "one ");
+    await until(() => owner.messages.some((m) => m.t === "status" && m.error), "can't save");
+    recover();
+    // Another server on the same files, as after a crash: the first one's room never gets to write.
+    const vault = new Vault(s.db, s.vaultDir);
+    const room = await liveFor(vault).open("Crash.md");
+    Y.applyUpdate(room.doc, Y.encodeStateAsUpdate(owner.doc));
+    expect(room.doc.getText("t").toString()).toBe("one abc\n");
+  });
+
+  test("an outside edit that couldn't be kept is tried again by itself", async () => {
+    await put("Outside.md", "abc\n");
+    const owner = await open("Outside.md");
+    const hub = liveFor(s.vault);
+    const { store } = hub;
+    hub.store = () => {
+      throw new Error("database or disk is full");
+    };
+    owner.insert(0, "one ");
+    writeFileSync(join(s.vaultDir, "Outside.md"), "abc\nadded\n");
+    await until(() => owner.messages.some((m) => m.t === "status" && m.error), "can't save");
+    expect(owner.text).toBe("one abc\n");
+    hub.store = store;
+    // Nobody types or asks for a save: the room's own retry has to do it.
+    await until(() => file("Outside.md") === "one abc\nadded\n" && !hub.room("Outside.md")!.dirty, "written", 12_000);
+    expect(owner.text).toBe("one abc\nadded\n");
+  }, 20_000);
+
+  test("visitors who couldn't be let in don't take up a share link's places", async () => {
+    await put("Doors.md", "abc\n");
+    const { id } = await share("Doors.md");
+    const owner = await open("Doors.md");
+    const hub = liveFor(s.vault);
+    const { store } = hub;
+    hub.store = () => {
+      throw new Error("database or disk is full");
+    };
+    const refused = Array.from({ length: 60 }, () => new Client().connect(`${s.ws}/api/public/share/${id}/live?name=Kim`));
+    clients.push(...refused);
+    await until(() => refused.every((c) => c.closed), "all sent away", 5000);
+    expect(refused[0]!.messages[0]).toMatchObject({ t: "refused", status: 503 });
+    expect(hub.room("Doors.md")!.peers.size).toBe(1);
+    hub.store = store;
+    const kim = await openShare(id, "Kim");
+    kim.insert(0, "hi ");
+    await until(() => owner.text === "hi abc\n", "let in");
   });
 
   test("a write that couldn't be noted is, later", async () => {

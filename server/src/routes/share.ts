@@ -296,8 +296,10 @@ export function publicShareRoutes(spaces: () => Space[]) {
       // Who edited last, for the owner's share dialog (as a PUT records it), at most once a minute.
       onEdit: () => {
         if (now() - recorded < 60_000) return;
-        recorded = now();
-        db.query("UPDATE shares SET edited_by = ?, edited_at = ? WHERE id = ?").run(name, recorded, id);
+        try {
+          db.query("UPDATE shares SET edited_by = ?, edited_at = ? WHERE id = ?").run(name, now(), id);
+          recorded = now();
+        } catch {} // the edit matters more; their next one tries again
       },
     });
   });
