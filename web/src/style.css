@@ -22,7 +22,7 @@ html {
   -webkit-text-size-adjust: 100%;
 }
 
-/* iPad and wider the app scrolls inside its panes, so the page itself never does, except on paper (see fitViewport in main.js). */
+/* iPad and wider the app scrolls inside its panes, so the page itself never does, except on paper (see viewport.js). */
 @media screen and (min-width: 744px) {
   html,
   body {
@@ -37,6 +37,12 @@ html {
     top: 0;
     right: 0;
     left: 0;
+  }
+
+  /* Reaching the end of a pane doesn't carry on into the page. */
+  .main,
+  .note-scroll {
+    overscroll-behavior-y: contain;
   }
 }
 

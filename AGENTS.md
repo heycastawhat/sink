@@ -71,6 +71,8 @@ database loses nothing a rescan can't rebuild.
   Below 1024px it's always Classic (the phone layout). Layout CSS is the last section of `style.css`.
 - `main.js` shell: routing (hash routes `#/notes/<folder>`, `#/n/<path>`, `#/todos`, `#/trash`, `#/settings`),
   settings page, New menu, keyboard shortcuts (Cmd/Ctrl+K switcher, `n`, `/`).
+- `viewport.js` keeps the app in its window on iPads: sized to what's visible above a keyboard, and scrolls Safari
+  would pan the whole page with go to the pane under them instead.
 - `notes.js` grid, cards (formatted excerpts), Recent row, folders/tree/tags sidebar, search (`#tag` filters
   locally), note screen (editor, autosave, conflicts, history, share, archive, backlinks), todos, trash, live changes.
 - `outbox.js` todos and new notes the server hasn't got yet (localStorage, per account); `replayOutbox` in `notes.js`
