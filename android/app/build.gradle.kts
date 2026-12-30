@@ -53,9 +53,6 @@ android {
         // BuildConfig.DEBUG gates the emulator sign-in shortcut.
         buildConfig = true
     }
-
-    // Robolectric starts the real SinkApp, which needs the merged manifest (WorkManager is set up from it).
-    testOptions.unitTests.isIncludeAndroidResources = true
 }
 
 /**
