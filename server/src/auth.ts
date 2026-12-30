@@ -10,7 +10,9 @@ import { passkeyRoutes, type Passkeys, type SignedIn } from "./passkeys";
 import { clientIp, rateLimit } from "./ratelimit";
 
 export const SESSION_COOKIE = "sink_session";
-const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
+// A web session ends this long after it was last used, in the browser and here, so a stolen cookie doesn't work for ever.
+export const SESSION_TTL_MS = 90 * 24 * 60 * 60_000;
+const SESSION_RENEW_MS = 24 * 60 * 60_000;
 
 // Pending logins: OIDC round-trips (state) and app hand-back codes (Android, Obsidian) both expire quickly.
 const PENDING_TTL_MS = 10 * 60 * 1000;
@@ -41,7 +43,7 @@ export class Auth {
     return this.db.query<{ id: string }, []>("SELECT id FROM server").get()!.id;
   }
 
-  /** A new token; with `ttlMs` it stops working after that long (OAuth access tokens), else it lasts until revoked. */
+  /** A new token; with `ttlMs` it stops working after that long (OAuth access tokens, web sessions), else it lasts until revoked. */
   issueToken(deviceName: string, subject: string, scope: Scope = "full", ttlMs?: number): string {
     const token = "sink_" + randomString();
     this.db
@@ -54,15 +56,20 @@ export class Auth {
    * The token's id, scope and account, or null if it isn't one of ours. Calendar-feed tokens never match: they sit in a
    * URL that calendar apps and proxies keep, so they must not work anywhere else (API, MCP, OAuth).
    */
-  check(token: string): { id: string; scope: Scope; subject: string } | null {
+  check(token: string): { id: string; scope: Scope; subject: string; expires_at: number | null } | null {
     const row = this.db
-      .query<{ id: string; scope: Scope; subject: string; last_used_at: number | null }, [string, number]>(
-        "SELECT id, scope, COALESCE(subject, '') AS subject, last_used_at FROM tokens WHERE token_hash = ? AND scope != 'calendar' AND (expires_at IS NULL OR expires_at > ?)",
+      .query<{ id: string; scope: Scope; subject: string; last_used_at: number | null; expires_at: number | null }, [string, number]>(
+        "SELECT id, scope, COALESCE(subject, '') AS subject, last_used_at, expires_at FROM tokens WHERE token_hash = ? AND scope != 'calendar' AND (expires_at IS NULL OR expires_at > ?)",
       )
       .get(sha256(token), now());
     if (!row) return null;
     this.used(row);
     return row;
+  }
+
+  /** Gives a web session its full time again. False if it has been revoked. */
+  renewSession(tokenId: string): boolean {
+    return this.db.query("UPDATE tokens SET expires_at = ? WHERE id = ? AND scope = 'full'").run(now() + SESSION_TTL_MS, tokenId).changes > 0;
   }
 
   /** For Settings, which shows it to the minute: written on every request, each would wait for the disk. */
@@ -127,10 +134,13 @@ export class Auth {
     );
   }
 
+  /** Without ended web sessions. A connector's expired access token stays: its refresh token may still work. */
   listTokens(subject: string) {
     return this.db
-      .query("SELECT id, name, subject, scope, created_at, last_used_at FROM tokens WHERE subject = ? ORDER BY created_at DESC")
-      .all(subject);
+      .query(
+        "SELECT id, name, subject, scope, created_at, last_used_at FROM tokens WHERE subject = ? AND (scope != 'full' OR expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC",
+      )
+      .all(subject, now());
   }
 }
 
@@ -139,11 +149,30 @@ export type AuthEnv = { Variables: { tokenId: string; scope: Scope; subject: str
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
+type CookieOptions = { secureCookies: boolean; publicUrls: string[] };
+
+/** The address the browser used if it's a listed one, else the main one: never an arbitrary Host header. */
+function listedOrigin(c: Context, publicUrls: string[]): string {
+  const origin = requestOrigin(c);
+  return publicUrls.includes(origin) ? origin : publicUrls[0]!;
+}
+
+function setSessionCookie(c: Context, token: string, opts: CookieOptions, origin = listedOrigin(c, opts.publicUrls)) {
+  setCookie(c, SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: opts.secureCookies || origin.startsWith("https://"),
+    // Lax so the cookie survives the redirect back from the sign-in provider.
+    sameSite: "Lax",
+    path: "/",
+    maxAge: SESSION_TTL_MS / 1000,
+  });
+}
+
 /**
  * Bearer token or the web session cookie. A cookie-carrying request that changes something must come from Sink's own
  * page: SameSite=Lax still lets sibling subdomains (same site, different origin) post as the user.
  */
-export function requireAuth(auth: Auth, publicUrls: string[]): MiddlewareHandler<AuthEnv> {
+export function requireAuth(auth: Auth, opts: CookieOptions): MiddlewareHandler<AuthEnv> {
   return async (c, next) => {
     const header = c.req.header("authorization");
     const bearer = header?.startsWith("Bearer ") ? header.slice(7) : null;
@@ -153,12 +182,17 @@ export function requireAuth(auth: Auth, publicUrls: string[]): MiddlewareHandler
     if (!bearer && !SAFE_METHODS.has(c.req.method)) {
       const origin = c.req.header("origin");
       const sameOrigin = c.req.header("sec-fetch-site") === "same-origin";
-      if (!sameOrigin && !(origin && publicUrls.includes(origin))) return c.json({ error: "cross-origin request refused" }, 403);
+      if (!sameOrigin && !(origin && opts.publicUrls.includes(origin))) return c.json({ error: "cross-origin request refused" }, 403);
     }
     c.set("tokenId", found.id);
     c.set("scope", found.scope);
     c.set("subject", found.subject);
     await next();
+    // At most once a day, as each renewal waits for the disk. Not on a WebSocket's reply, which may not carry the cookie.
+    if (bearer || found.scope !== "full" || c.req.header("upgrade")) return;
+    if (found.expires_at !== null && found.expires_at - now() > SESSION_TTL_MS - SESSION_RENEW_MS) return;
+    // The request itself may have signed this session out.
+    if (auth.renewSession(found.id)) setSessionCookie(c, token!, opts);
   };
 }
 
@@ -229,13 +263,9 @@ export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolea
       while (map.size > MAX_PENDING) map.delete(map.keys().next().value!);
     }
   };
-  const authed = requireAuth(auth, opts.publicUrls);
+  const authed = requireAuth(auth, opts);
 
-  // Only redirect back to origins we were told about, never to an arbitrary Host header.
-  const allowedOrigin = (c: Context) => {
-    const origin = requestOrigin(c);
-    return opts.publicUrls.includes(origin) ? origin : opts.publicUrls[0]!;
-  };
+  const allowedOrigin = (c: Context) => listedOrigin(c, opts.publicUrls);
 
   /**
    * Signs `subject` in: a session cookie for the web, or a one-time code handed back to an app. The browser extension's
@@ -256,14 +286,7 @@ export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolea
   };
 
   const setSession = (c: Context, origin: string, device: string, subject: string) =>
-    setCookie(c, SESSION_COOKIE, auth.issueToken(device, subject), {
-      httpOnly: true,
-      secure: opts.secureCookies || origin.startsWith("https://"),
-      // Lax so the cookie survives the redirect back from the sign-in provider.
-      sameSite: "Lax",
-      path: "/",
-      maxAge: COOKIE_MAX_AGE,
-    });
+    setSessionCookie(c, auth.issueToken(device, subject, "full", SESSION_TTL_MS), opts, origin);
 
   if (opts.users && opts.passkeys) {
     app.route("/passkey", passkeyRoutes({ passkeys: opts.passkeys, users: opts.users, oidc, publicUrls: opts.publicUrls, finish }));

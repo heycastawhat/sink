@@ -352,6 +352,81 @@ describe("auth", () => {
     expect((await setup.app.request("/api/notes", { headers: { cookie: session } })).status).toBe(200);
   });
 
+  test("a web session ends 90 days after its last use, and using it renews it", async () => {
+    const DAY = 24 * 60 * 60_000;
+    const { callback } = await signIn();
+    const cookie = callback.headers.get("set-cookie")!.split(";")[0]!;
+    expect(callback.headers.get("set-cookie")).toContain(`Max-Age=${90 * 86400}`);
+    const token = cookie.split("=")[1]!;
+    const id = setup.auth.verify(token)!;
+    const left = () => setup.db.query<{ t: number }, [string]>("SELECT expires_at AS t FROM tokens WHERE id = ?").get(id)!.t - Date.now();
+    const expireIn = (ms: number | null) => setup.db.query("UPDATE tokens SET expires_at = ? WHERE id = ?").run(ms === null ? null : Date.now() + ms, id);
+    const use = (path = "/api/notes", init: RequestInit = {}) => setup.app.request(path, { ...init, headers: { cookie, origin: PUBLIC } });
+    expect(left()).toBeGreaterThan(89 * DAY);
+
+    // Used again the same day: nothing to renew.
+    expect((await use()).headers.get("set-cookie")).toBeNull();
+
+    // Later, or from before sessions ended: the full time again, for the same cookie with the same protections.
+    for (const old of [10 * DAY, null]) {
+      expireIn(old);
+      const renewed = (await use()).headers.get("set-cookie")!;
+      expect(renewed).toStartWith(`${cookie};`);
+      for (const part of ["HttpOnly", "Secure", "SameSite=Lax", `Max-Age=${90 * 86400}`]) expect(renewed).toContain(part);
+      expect(left()).toBeGreaterThan(89 * DAY);
+    }
+
+    // As a bearer token it isn't a browser's, so it isn't renewed.
+    expireIn(10 * DAY);
+    expect((await get(token, "/api/notes")).headers.get("set-cookie")).toBeNull();
+    expect(left()).toBeLessThan(11 * DAY);
+
+    // Signing out with a renewal due doesn't hand the cookie back.
+    const out = await use("/api/auth/logout", { method: "POST" });
+    expect(out.status).toBe(200);
+    expect(out.headers.getSetCookie().some((l) => l.includes(token))).toBe(false);
+    expect((await use()).status).toBe(401);
+  });
+
+  test("web sessions from before they ended get 90 days; apps and assistants keep theirs", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "sink-db-")), "sink.db");
+    const at = migrations.findIndex((m) => m.includes("name IN ('Web', 'Phone browser')"));
+    const old = new Database(path, { create: true, strict: true });
+    for (const m of migrations.slice(0, at)) old.exec(m);
+    old.exec(`PRAGMA user_version = ${at}`);
+    const add = (id: string, name: string, scope: string) =>
+      old.query("INSERT INTO tokens (id, name, token_hash, created_at, subject, scope) VALUES (?, ?, ?, 0, 'me', ?)").run(id, name, id, scope);
+    add("web", "Web", "full");
+    add("qr", "Phone browser", "full");
+    add("app", "Android", "full");
+    add("mcp", "Web", "mcp");
+    old.close();
+    const db = openDb(path);
+    const ends = Object.fromEntries(db.query<{ id: string; t: number | null }, []>("SELECT id, expires_at AS t FROM tokens").all().map((r) => [r.id, r.t]));
+    db.close();
+    for (const id of ["web", "qr"]) expect(Math.abs(ends[id]! - Date.now() - 90 * 24 * 60 * 60_000)).toBeLessThan(60_000);
+    expect([ends.app, ends.mcp]).toEqual([null, null]);
+  });
+
+  test("an ended web session is refused and not listed", async () => {
+    const { callback } = await signIn();
+    const cookie = callback.headers.get("set-cookie")!.split(";")[0]!;
+    const id = setup.auth.verify(cookie.split("=")[1]!)!;
+    setup.db.query("UPDATE tokens SET expires_at = ? WHERE id = ?").run(Date.now() - 1, id);
+    const res = await setup.app.request("/api/notes", { headers: { cookie } });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect((setup.auth.listTokens("abc123") as { id: string }[]).some((t) => t.id === id)).toBe(false);
+  });
+
+  test("an assistant's token in the cookie is never renewed", async () => {
+    const mcp = setup.auth.issueToken("Test (MCP)", "abc123", "mcp", 60_000);
+    const res = await setup.app.request("/api/notes", { headers: { cookie: `sink_session=${mcp}` } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(setup.auth.check(mcp)!.expires_at! - Date.now()).toBeLessThanOrEqual(60_000);
+  });
+
   test("revoked token stops working", async () => {
     const token = await login();
     await setup.app.request("/api/auth/logout", { method: "POST", headers: { authorization: `Bearer ${token}` } });

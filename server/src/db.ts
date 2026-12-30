@@ -514,6 +514,12 @@ export const migrations: string[] = [
   `
   ALTER TABLE live_docs ADD COLUMN hidden INTEGER;
   `,
+  // Web sessions used to last until revoked. These are the names browsers sign in with; one called anything else gets
+  // its end the next time its cookie is used (auth.ts).
+  `
+  UPDATE tokens SET expires_at = (unixepoch() + 90 * 86400) * 1000
+    WHERE scope = 'full' AND expires_at IS NULL AND name IN ('Web', 'Phone browser');
+  `,
 ];
 
 export function openDb(path: string): Database {

@@ -48,7 +48,7 @@ database loses nothing a rescan can't rebuild.
   edits (scan, REST, another device) are made as an edit on the document as of the room's last write and merged in,
   never a conflict. Share clients get a body-only document bridged to the full one both ways; their changes are checked
   and undone if refused. `todos.ts` todo parsing and
-  routes. `auth.ts` tokens (scopes `full`/`mcp`, optional expiry), cookie + bearer, CSRF origin check. `oidc.ts`
+  routes. `auth.ts` tokens (scopes `full`/`mcp`, optional expiry; web sessions end 90 days after their last use), cookie + bearer, CSRF origin check. `oidc.ts`
   sign-in (`client=web|android|obsidian|extension`; the apps get a hand-back code redirected to their own scheme, or for the
   browser extension to `/api/auth/extension` on the server, swapped with a PKCE verifier at `/oidc/exchange`; the extension's token has
   the `extension` scope, limited like an assistant's); or a signed-in browser shows a one-time `/?login=` QR code from Settings, which the app scans (its own CameraX + ZXing scanner, `QrScanner.kt`; the app has no Google Play services dependency, keep it that way) or a phone's browser opens, swapped at `/qr/exchange`). `oauth.ts` OAuth for MCP connectors (dynamic registration, PKCE, refresh rotation). `mcp.ts` MCP tools

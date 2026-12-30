@@ -200,6 +200,9 @@ accepted; everything else is moved to a "Rejected" folder.
   not the API or MCP; anyone holding the link can read your dated todos until you revoke or replace it in Settings.
 - Tokens for AI assistants can read and write notes and todos but can't see or create other sign-ins. Revoke them
   in Settings.
+- A browser stays signed in for 90 days after you last used it. Apps stay signed in until you revoke them in Settings.
+- Give Sink a hostname of its own. Browsers send cookies to every port on a host, so another app on the same one would
+  get your Sink session.
 - Sink won't follow symlinks out of the notes folder, so a link synced into it can't expose the server's files.
 - Email in needs `SINK_IMAP_AUTHSERV_ID` (your mail provider's name in `Authentication-Results`, e.g. `mx.google.com`), so only its verdict on a message is trusted. Sink won't start email in without it.
 

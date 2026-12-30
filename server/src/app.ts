@@ -148,7 +148,7 @@ export function createApp(deps: {
   app.route("/api/auth", authRoutes(auth, oidc, { secureCookies: config.secureCookies, publicUrls: config.publicUrls, users, passkeys }));
 
   const api = new Hono<AuthEnv>();
-  api.use("*", requireAuth(auth, config.publicUrls));
+  api.use("*", requireAuth(auth, config));
   api.use("*", async (c, next) => {
     if (c.get("scope") === "full") return next();
     if (!LIMITED_ROUTES.some(([method, path]) => method === c.req.method && path.test(c.req.path)))
@@ -191,7 +191,7 @@ export function createApp(deps: {
   app.route("/api", api);
 
   // A plugin's client script, styles and assets. Signed in like the API: they're the owner's code, not public.
-  app.get("/plugins/:id/*", requireAuth(auth, config.publicUrls), requireFullScope, async (c) => {
+  app.get("/plugins/:id/*", requireAuth(auth, config), requireFullScope, async (c) => {
     if (!isOwner(c.get("subject"))) return c.json({ error: "not found" }, 404);
     let rel: string;
     try {
