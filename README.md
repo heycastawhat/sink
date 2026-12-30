@@ -200,6 +200,8 @@ accepted; everything else is moved to a "Rejected" folder.
   not the API or MCP; anyone holding the link can read your dated todos until you revoke or replace it in Settings.
 - Tokens for AI assistants can read and write notes and todos but can't see or create other sign-ins. Revoke them
   in Settings.
+- Clipped pages, emails and shared notes can hold text meant to steer an assistant. Sink tells assistants not to act on
+  it, but that isn't a guarantee: be careful with an assistant that can also send messages or reach other accounts.
 - A browser stays signed in for 90 days after you last used it. Apps stay signed in until you revoke them in Settings.
 - Give Sink a hostname of its own. Browsers send cookies to every port on a host, so another app on the same one would
   get your Sink session.
