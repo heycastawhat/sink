@@ -179,6 +179,11 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
         _opened.value = store.opened()
     }
 
+    /** Todos still on the phone, for the list to show. */
+    private val _queuedTodos = MutableStateFlow(store.todos())
+    val queuedTodos: StateFlow<List<QueuedTodo>> = _queuedTodos.asStateFlow()
+
+    // The launch below runs up to its first delay right here, so whatever it reads has to be declared above this.
     init {
         store.list()?.let { cached -> _state.update { it.copy(notes = cached.notes, files = cached.files, folders = cached.folders, loaded = true) } }
         refresh()
@@ -604,10 +609,6 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The last todo that failed or was taken back, and its id: trying it again mustn't add it twice if only the answer was lost. */
     private var unsentTodo: Pair<Triple<String, String?, String?>, String>? = null
-
-    /** Todos still on the phone, for the list to show. */
-    private val _queuedTodos = MutableStateFlow(store.todos())
-    val queuedTodos: StateFlow<List<QueuedTodo>> = _queuedTodos.asStateFlow()
 
     /** Puts a waiting todo back in the add field, to change or drop. */
     fun takeBackTodo(t: QueuedTodo) {

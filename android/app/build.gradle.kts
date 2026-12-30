@@ -53,6 +53,9 @@ android {
         // BuildConfig.DEBUG gates the emulator sign-in shortcut.
         buildConfig = true
     }
+
+    // Robolectric starts the real SinkApp, which needs the merged manifest (WorkManager is set up from it).
+    testOptions.unitTests.isIncludeAndroidResources = true
 }
 
 /**
@@ -139,6 +142,7 @@ dependencies {
     implementation(libs.zxing.core)
 
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.7.0")
