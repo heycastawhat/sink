@@ -1,6 +1,7 @@
 package nz.joshp.sink
 
 import android.app.Application
+import io.github.ingoau.errata.Errata
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,6 +20,7 @@ class SinkApp : Application() {
         super.onCreate()
         Reminders.createChannels(this)
         ReminderSync.schedulePeriodic(this)
+        Errata.configure(this, commit = BuildConfig.GIT_COMMIT.ifEmpty { null })
         appScope.launch(Dispatchers.IO) { settings.migrateToken() }
     }
 }

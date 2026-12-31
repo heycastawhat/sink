@@ -10,6 +10,10 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // Only for Errata's SDK, which is built from its git repository.
+        maven("https://jitpack.io") {
+            content { includeGroup("com.github.ingoau") }
+        }
     }
 }
 rootProject.name = "Sink"

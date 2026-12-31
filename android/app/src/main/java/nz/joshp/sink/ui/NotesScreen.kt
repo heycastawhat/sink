@@ -56,7 +56,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import nz.joshp.sink.data.NOTE_COLORS
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Check
+import io.github.ingoau.errata.Errata
 import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.Close
@@ -366,6 +368,14 @@ fun NotesScreen(vm: NotesViewModel, onOpen: (String) -> Unit, onNew: (text: Stri
                                 )
                             }
                             HorizontalDivider()
+                            if (Errata.isEnabled(LocalContext.current)) {
+                                val writeErrataNote = LocalErrataNote.current
+                                DropdownMenuItem(
+                                    text = { Text("Note about Sink") },
+                                    leadingIcon = { Icon(Icons.Outlined.BugReport, null) },
+                                    onClick = { menu = false; haptics.tick(); writeErrataNote() },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Settings") },
                                 leadingIcon = { Icon(Icons.Outlined.Settings, null) },

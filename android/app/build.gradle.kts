@@ -6,6 +6,12 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// For Errata's notes. Empty when it isn't built from a git checkout.
+val commit = providers.exec {
+    commandLine("git", "rev-parse", "--short=7", "HEAD")
+    isIgnoreExitValue = true
+}.standardOutput.asText.map { it.trim() }
+
 android {
     namespace = "nz.joshp.sink"
     compileSdk = 37
@@ -18,6 +24,7 @@ android {
         // CI sets these from the release tag (v1.2.3 -> 1.2.3, code from the run number).
         versionCode = providers.environmentVariable("SINK_VERSION_CODE").orNull?.toInt() ?: 1
         versionName = providers.environmentVariable("SINK_VERSION_NAME").orNull ?: "0.1.0-dev"
+        buildConfigField("String", "GIT_COMMIT", "\"${commit.get()}\"")
     }
 
     // Release key from the environment (GitHub Actions secrets). Without it, release builds use the debug key,
@@ -50,7 +57,7 @@ android {
 
     buildFeatures {
         compose = true
-        // BuildConfig.DEBUG gates the emulator sign-in shortcut.
+        // BuildConfig.DEBUG gates the emulator sign-in shortcut; GIT_COMMIT goes with Errata's notes.
         buildConfig = true
     }
 }
@@ -137,6 +144,8 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
     implementation(libs.zxing.core)
+    // Developer notes about Sink (ErrataNote.kt), off until switched on in Settings.
+    implementation(libs.errata)
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

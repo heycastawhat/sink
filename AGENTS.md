@@ -115,6 +115,8 @@ database loses nothing a rescan can't rebuild.
   `CaptureTileService.kt` is the two Quick Settings tiles, `CaptureWidget.kt` the home-screen widget (plain `RemoteViews`,
   `res/layout/widget_capture.xml`; colours in `values*/widget_colors.xml`, Material You on API 31+). `SharedFiles.kt` handles
   shares. A new entry point needs its own `PendingIntent` request code (see `Capture.pending`).
+- `ui/ErrataNote.kt` developer notes about Sink, as `errata.js` on the web: switched on in Settings → Developer, then from
+  the menus or Alt+Shift+F. The SDK comes from JitPack at the commit in `libs.versions.toml`; keep it the same as the web's.
 - The editor page is the web `editor.html` bundled into the APK (`web/dist` is copied in at build time). Boards open
   in the same page (`sink.load({ board: true })` mounts `board.js`); there's no image tool on the phone yet.
   `shouldInterceptRequest` serves `https://sink.server/` (plugin files only, with the token) and

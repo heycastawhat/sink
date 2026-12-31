@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.navigationevent.NavigationEventTransitionState
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
@@ -98,6 +99,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import io.github.ingoau.errata.Errata
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -203,7 +205,9 @@ class MainActivity : ComponentActivity() {
                         LaunchedEffect(addingTodo.value) { addingTodo.value = false }
                         LoginScreen(settings, lastServer, signingIn.value, signInError.value)
                     }
-                    else -> key(s.token) { LoggedIn(s, openSettings) }
+                    else -> key(s.token) {
+                        CompositionLocalProvider(LocalErrataNote provides { writeErrataNote() }) { LoggedIn(s, openSettings) }
+                    }
                 }
             }
         }
@@ -288,12 +292,30 @@ class MainActivity : ComponentActivity() {
     // The quick switcher, open over whatever screen is showing.
     private val switching = mutableStateOf(false)
 
-    /** Ctrl+K (or Ctrl+O, as in Obsidian) with a keyboard attached: the quick switcher, from anywhere, even mid-note. */
+    /** The route and note on show, for Errata's notes. */
+    private var place: () -> Pair<String?, String?> = { null to null }
+
+    private fun writeErrataNote() {
+        val (route, path) = place()
+        writeErrataNote(this, route, path)
+    }
+
+    /**
+     * Ctrl+K (or Ctrl+O, as in Obsidian) with a keyboard attached: the quick switcher, from anywhere, even mid-note.
+     * Alt+Shift+F: Errata's form, as on the web.
+     */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && (event.isCtrlPressed || event.isMetaPressed) &&
             (event.keyCode == KeyEvent.KEYCODE_K || event.keyCode == KeyEvent.KEYCODE_O)
         ) {
             switching.value = true
+            return true
+        }
+        if (event.keyCode == KeyEvent.KEYCODE_F && event.isAltPressed && event.isShiftPressed && !event.isCtrlPressed &&
+            !event.isMetaPressed && Errata.isEnabled(this)
+        ) {
+            // Its release too, or the note being edited gets half a key press.
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) writeErrataNote()
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -446,6 +468,15 @@ class MainActivity : ComponentActivity() {
                 beside = null
                 nav.navigate(t.copy(path = besidePath ?: t.path).route)
             }
+        }
+        DisposableEffect(nav) {
+            place = {
+                val at = nav.currentBackStackEntry
+                val route = at?.destination?.route
+                // On a wide screen the open note is beside the list, not a page of its own.
+                route to (at?.arguments?.getString("path") ?: if (route == "notes") beside?.let { besidePath ?: it.path } else null)
+            }
+            onDispose { place = { null to null } }
         }
         val loggedOut by notesVm.loggedOut.collectAsState()
         // Live changes from the server while the app is on screen; stopped in the background to save battery.

@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.BrightnessAuto
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DarkMode
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import nz.joshp.sink.R
+import io.github.ingoau.errata.Errata
 import kotlinx.coroutines.launch
 import nz.joshp.sink.BuildConfig
 import nz.joshp.sink.data.Settings
@@ -200,6 +202,29 @@ fun SettingsScreen(
                         }
                     },
                 ) { Text(if (checking) "Checking…" else "Check for updates") }
+            }
+
+            Card("Developer") {
+                var errata by remember { mutableStateOf(Errata.isEnabled(context)) }
+                ToggleRow(
+                    Icons.Outlined.BugReport,
+                    "Errata",
+                    "Write notes about bugs and ideas for Sink itself, and send them to your Errata server. This device only.",
+                    errata,
+                ) {
+                    Errata.setEnabled(context, it)
+                    errata = Errata.isEnabled(context)
+                }
+                if (errata) {
+                    val writeErrataNote = LocalErrataNote.current
+                    Text(
+                        "The first time, it asks for a connection code: Add device in your Errata project. \"Note about Sink\" is also in " +
+                            "the menus of Notes and each note, and at the top of Todos. Screenshots and recordings can be shared to Errata.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(onClick = { haptics.tick(); writeErrataNote() }) { Text("Write a note") }
+                }
             }
 
             Card("Account") {

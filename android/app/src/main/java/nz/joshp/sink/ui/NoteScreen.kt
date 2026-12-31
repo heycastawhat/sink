@@ -90,7 +90,9 @@ import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Delete
+import io.github.ingoau.errata.Errata
 import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.History
@@ -1471,6 +1473,7 @@ fun NoteScreen(
       }
     }
 
+    val writeErrataNote = LocalErrataNote.current
     if (menu && !ed.deletedLiveNote) {
         NoteActionsSheet(
             board = board,
@@ -1495,6 +1498,7 @@ fun NoteScreen(
                     NoteAction.Rename -> renaming = true
                     NoteAction.Duplicate -> { haptics.confirm(); duplicate() }
                     NoteAction.Archive -> { haptics.confirm(); archive() }
+                    NoteAction.Errata -> { haptics.tick(); writeErrataNote() }
                     NoteAction.Delete -> { haptics.reject(); trash() }
                 }
             },
@@ -1653,7 +1657,7 @@ private fun FormatBar(onFormat: (String) -> Unit, onImage: () -> Unit, onDone: (
     }
 }
 
-private enum class NoteAction { Image, Template, Share, History, GoTo, Move, Rename, Duplicate, Archive, Delete }
+private enum class NoteAction { Image, Template, Share, History, GoTo, Move, Rename, Duplicate, Archive, Errata, Delete }
 
 /**
  * The note's options in a sheet, bottom up where the thumb is: its colour, then the common actions as big tiles,
@@ -1713,6 +1717,7 @@ private fun NoteActionsSheet(board: Boolean, color: String?, saved: Boolean, arc
             Item(NoteAction.Rename, Icons.Outlined.DriveFileRenameOutline, "Rename")
             if (saved) Item(NoteAction.Duplicate, Icons.Outlined.ContentCopy, "Make a copy")
             if (saved) Item(NoteAction.Archive, if (archived) Icons.Outlined.Unarchive else Icons.Outlined.Archive, if (archived) "Unarchive" else "Archive")
+            if (Errata.isEnabled(LocalContext.current)) Item(NoteAction.Errata, Icons.Outlined.BugReport, "Note about Sink")
             Item(NoteAction.Delete, Icons.Outlined.Delete, "Delete", danger = true)
         }
     }

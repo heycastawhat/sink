@@ -17,6 +17,8 @@ browser = "1.10.0"
 webkit = "1.14.0"
 camera = "1.5.3"
 zxing = "3.5.4"
+# A commit of github.com/ingoau/errata: the same one as web/bun.lock.
+errata = "d81c2e5575"
 junit = "4.13.2"
 robolectric = "4.18.1"
 
@@ -43,6 +45,7 @@ androidx-camera-camera2 = { module = "androidx.camera:camera-camera2", version.r
 androidx-camera-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camera" }
 androidx-camera-view = { module = "androidx.camera:camera-view", version.ref = "camera" }
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
+errata = { module = "com.github.ingoau:errata", version.ref = "errata" }
 junit = { module = "junit:junit", version.ref = "junit" }
 robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 

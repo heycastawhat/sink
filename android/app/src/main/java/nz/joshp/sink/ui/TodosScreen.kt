@@ -14,6 +14,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.delay
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.imePadding
@@ -101,7 +102,9 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Check
+import io.github.ingoau.errata.Errata
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarDuration
@@ -181,6 +184,11 @@ fun TodosScreen(vm: NotesViewModel, onOpenNote: (String, Int) -> Unit) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
             // Done ones are a look back, so the switch for them sits up here out of the way.
             ScreenTitle("Todos") {
+                // There's no menu here to put it in, as on Notes.
+                if (Errata.isEnabled(LocalContext.current)) {
+                    val writeErrataNote = LocalErrataNote.current
+                    IconButton(onClick = { haptics.tick(); writeErrataNote() }) { Icon(Icons.Outlined.BugReport, "Note about Sink") }
+                }
                 FilterChip(
                     selected = state.done != null,
                     onClick = { haptics.tick(); vm.toggleDone() },
