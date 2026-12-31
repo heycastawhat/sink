@@ -149,11 +149,18 @@ const post = (path: string, body: unknown) =>
   s.app.request(path, { method: "POST", headers: { authorization: `Bearer ${s.token}`, "content-type": "application/json" }, body: JSON.stringify(body) });
 
 /** "Save now", as the editor asks before leaving a note. */
+/**
+ * Saves now, and waits for the file to have everything. Taking in an outside change says "saved" too, still dirty,
+ * before the write that puts it all in the file.
+ */
 async function save(c: Client) {
   await Bun.sleep(20);
   c.messages = c.messages.filter((m) => m.t !== "saved");
   c.send({ t: "save" });
-  return c.next("saved");
+  for (;;) {
+    const saved = await c.next("saved");
+    if (!saved.dirty) return saved;
+  }
 }
 
 const file = (path: string) => readFileSync(join(s.vaultDir, path), "utf8");
