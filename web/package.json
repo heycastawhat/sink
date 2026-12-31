@@ -2,6 +2,7 @@
   "name": "sink-web",
   "private": true,
   "type": "module",
+  "trustedDependencies": ["errata-sdk"],
   "scripts": {
     "dev": "vite",
     "build": "rm -rf public/excalidraw && mkdir -p public/excalidraw && cp -R node_modules/@excalidraw/excalidraw/dist/prod/fonts public/excalidraw/ && vite build",
@@ -22,6 +23,7 @@
     "@lezer/highlight": "^1.2.5",
     "@lezer/markdown": "^1.8.3",
     "@m3e/web": "^2.14.1",
+    "errata-sdk": "github:ingoau/errata",
     "fast-diff": "^1.3.0",
     "katex": "0.19.1",
     "lz-string": "^1.5.0",

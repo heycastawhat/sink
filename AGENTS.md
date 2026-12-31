@@ -80,6 +80,9 @@ database loses nothing a rescan can't rebuild.
   the outbox while a live document may still send the same edits; without it they'd land twice. What it creates carries a
   `client_id`, which the server (`once.ts`) answers once. Settings → Sync and conflicts lists what's waiting and merges
   conflict copies.
+- `errata.js` developer notes about Sink sent to an [Errata](https://github.com/ingoau/errata) server: a per-browser switch
+  in Settings → Developer, Alt+Shift+F. The SDK (`errata-sdk`, installed from git and pinned in `bun.lock`) loads only
+  once it's on, and the CSP lets the app (not shared or public pages) reach only `SINK_ERRATA_URL`. Note paths stay out of what everyone in the Errata project sees.
 - `editor.js` CodeMirror live preview (headings, tasks, callouts, tables, wikilinks, images, plugin code blocks,
   properties widget, slash commands incl. `/table`, `/template`, table editing in `table-edit.js` (Tab/Enter between
   cells with padded columns, a row/column toolbar, Enter after `| a | b |` or a spreadsheet paste makes a table), `![[Note]]`/`![[Note#Heading]]` embeds as nested read-only

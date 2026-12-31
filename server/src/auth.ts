@@ -247,7 +247,7 @@ const qrBody = z.object({
   cookie: z.boolean().default(false),
 });
 
-export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolean; publicUrls: string[]; users?: Users; passkeys?: Passkeys }) {
+export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolean; publicUrls: string[]; users?: Users; passkeys?: Passkeys; errata?: boolean }) {
   const app = new Hono<AuthEnv>();
   const pending = new Map<string, Pending>();
   const handbacks = new Map<string, Handback>();
@@ -442,6 +442,8 @@ export function authRoutes(auth: Auth, oidc: Oidc, opts: { secureCookies: boolea
       tokenId: c.get("tokenId"),
       subject: c.get("subject"),
       admin: c.get("scope") === "full" && (opts.users?.isOwner(c.get("subject")) ?? false),
+      // Whether the web app is allowed to reach an Errata server, for Settings → Developer.
+      errata: opts.errata ?? false,
     }),
   );
 

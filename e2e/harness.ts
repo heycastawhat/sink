@@ -19,7 +19,7 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-export async function startSink() {
+export async function startSink(env: Record<string, string> = {}) {
   if (!existsSync(join(webDir, "index.html"))) throw new Error("web/dist is missing: run `bun run build` in web/ first");
   const dir = mkdtempSync(join(tmpdir(), "sink-e2e-"));
   const dataDir = join(dir, "data");
@@ -50,6 +50,7 @@ export async function startSink() {
       SINK_OIDC_ALLOW_ANY_USER: "true",
       SINK_BACKUP_KEEP: "0",
       SINK_TIMEZONE: "UTC",
+      ...env,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -179,11 +180,11 @@ export async function startBrowser(sink: Sink) {
  * The pages tests open stay open until the file's `afterAll` closes the browser. Every test in a file shares the vault,
  * so each uses notes of its own.
  */
-export function suite() {
+export function suite(env?: Record<string, string>) {
   let sink!: Sink;
   let browser!: Awaited<ReturnType<typeof startBrowser>>;
   beforeAll(async () => {
-    sink = await startSink();
+    sink = await startSink(env);
     browser = await startBrowser(sink);
   }, 60_000);
   afterAll(async () => {

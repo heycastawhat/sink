@@ -459,6 +459,23 @@ describe("web app", () => {
     // Fonts are bundled, so pages never load anything from Google.
     expect(page.headers.get("content-security-policy")).toContain("font-src 'self' data:;");
     expect(page.headers.get("content-security-policy")).not.toContain("google");
+    expect(page.headers.get("content-security-policy")).toContain("connect-src 'self';");
+  });
+
+  test("only the app's own pages may reach the Errata server", async () => {
+    const webDir = mkdtempSync(join(tmpdir(), "sink-web-"));
+    for (const page of ["index", "share", "public"]) writeFileSync(join(webDir, `${page}.html`), "<!doctype html>");
+    const app = createApp({
+      db: setup.db,
+      vault: setup.vault,
+      auth: setup.auth,
+      oidc: {} as Oidc,
+      config: { secureCookies: false, maxUploadBytes: 1024, webDir, publicUrls: [PUBLIC], errataUrl: "https://errata.example.com/some/path" },
+    });
+    const csp = async (path: string) => (await app.request(path)).headers.get("content-security-policy");
+    for (const path of ["/", "/index.html", "/shared"]) expect(await csp(path)).toContain("connect-src 'self' https://errata.example.com;");
+    for (const path of ["/s/abc", "/public", "/public/sam", "/share.html", "/public.html"]) expect(await csp(path)).toContain("connect-src 'self';");
+    rmSync(webDir, { recursive: true });
   });
 });
 

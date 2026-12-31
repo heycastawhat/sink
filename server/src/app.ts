@@ -32,24 +32,29 @@ import type { Oidc } from "./oidc";
  * Defence in depth for the web app's pages: scripts only from Sink itself (WebAssembly allowed for Excalidraw's
  * font subsetting), no framing. Images in notes may come from anywhere on https, as in Obsidian.
  */
-const CSP = [
+const csp = (connect = "") => [
   "default-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self' data:",
   "img-src 'self' data: blob: https:",
-  "connect-src 'self'",
+  `connect-src 'self'${connect && ` ${connect}`}`,
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
   "frame-ancestors 'none'",
 ].join("; ");
 
-const appShellCsp: MiddlewareHandler = async (c, next) => {
-  await next();
-  if (!c.req.path.startsWith("/api/") && !c.res.headers.has("content-security-policy")) {
-    c.res.headers.set("content-security-policy", CSP);
-  }
+/** The app itself may also send developer notes to the Errata server (SINK_ERRATA_URL); shared and public pages may not. */
+const appShellCsp = (errataUrl?: string): MiddlewareHandler => {
+  const shared = csp();
+  const app = csp(errataUrl && new URL(errataUrl).origin);
+  return async (c, next) => {
+    await next();
+    if (!c.req.path.startsWith("/api/") && !c.res.headers.has("content-security-policy")) {
+      c.res.headers.set("content-security-policy", /^\/(s|public)(\/|\.html$|$)|^\/share\.html$/.test(c.req.path) ? shared : app);
+    }
+  };
 };
 
 /**
@@ -78,7 +83,7 @@ export function createApp(deps: {
   users?: Users;
   auth: Auth;
   oidc: Oidc;
-  config: Pick<Config, "secureCookies" | "maxUploadBytes" | "webDir" | "publicUrls"> & Partial<Pick<Config, "timeZone" | "trashDays">>;
+  config: Pick<Config, "secureCookies" | "maxUploadBytes" | "webDir" | "publicUrls"> & Partial<Pick<Config, "timeZone" | "trashDays" | "errataUrl">>;
   // Tests only: a host that web clips may reach even though it's a private address.
   clipAllowHost?: string;
 }) {
@@ -145,7 +150,7 @@ export function createApp(deps: {
     return c.json({ ok: true });
   });
 
-  app.route("/api/auth", authRoutes(auth, oidc, { secureCookies: config.secureCookies, publicUrls: config.publicUrls, users, passkeys }));
+  app.route("/api/auth", authRoutes(auth, oidc, { secureCookies: config.secureCookies, publicUrls: config.publicUrls, users, passkeys, errata: !!config.errataUrl }));
 
   const api = new Hono<AuthEnv>();
   api.use("*", requireAuth(auth, config));
@@ -237,7 +242,7 @@ export function createApp(deps: {
   });
 
   if (config.webDir) {
-    app.use("/*", appShellCsp);
+    app.use("/*", appShellCsp(config.errataUrl));
     // Pages always check for a new version (else a browser keeps running the old app after a deploy); the
     // hashed files they load never change, so those can be kept for good.
     app.use("/*", async (c, next) => {

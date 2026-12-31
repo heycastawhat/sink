@@ -25,6 +25,7 @@ import { hapticsEnabled, setHaptics } from './haptics.js';
 import { copyText, decodeLink, esc, fitMenu } from './util.js';
 import { acceptInvite, inviteName, passkeysWork, signInWithPasskey } from './passkey.js';
 import { initViewport } from './viewport.js';
+import { isErrataOn, setErrataOn, startErrata, writeNote } from './errata.js';
 
 // ---------- helpers ----------
 
@@ -684,6 +685,21 @@ async function renderSettings() {
   <div id="server-info" class="facts"></div>
 </section>
 
+<section class="setting-card">
+  <h2>Developer</h2>
+  <div class="setting-row">
+    <div class="grow">
+      <label class="setting-title" for="errata">Errata</label>
+      <div class="muted small">Write notes about bugs and ideas for Sink itself, and send them to your <a href="https://github.com/ingoau/errata" target="_blank" rel="noopener">Errata</a> server. Alt+Shift+F (Option+Shift+F on a Mac) opens the form anywhere. This browser only.</div>
+    </div>
+    <m3e-switch id="errata"${isErrataOn() ? ' checked' : ''}></m3e-switch>
+  </div>
+  <div class="setting-row" id="errata-note-row"${isErrataOn() ? '' : ' hidden'}>
+    <div class="grow muted small" id="errata-hint">The first time, it asks for a connection code: Add device in your Errata project.</div>
+    <m3e-button id="errata-note" variant="tonal">${ic('edit_note', 'icon')}Write a note</m3e-button>
+  </div>
+</section>
+
 <section class="setting-card compact">
   <h2>Sign out</h2>
   <div class="setting-row">
@@ -695,6 +711,11 @@ async function renderSettings() {
   renderPeople();
   renderPublic();
   renderSync();
+  const errataHint = $('errata-hint');
+  api.me().then(({ errata }) => {
+    // Without it the page's security policy blocks the connection, which the form can only call unreachable.
+    if (!errata) errataHint.textContent = 'Notes can’t be sent yet: set SINK_ERRATA_URL to your Errata server’s address on the Sink server, then reload.';
+  }, () => {});
   showImport('keep');
   showImport('notion');
   pushSubscription().then((push) => {
@@ -922,6 +943,17 @@ $('settings').addEventListener('change', (e) => {
       failed(err);
     });
   }
+  if (e.target.id === 'errata') {
+    const on = e.target.checked;
+    setErrataOn(on)
+      .catch((err) => {
+        e.target.checked = !on;
+        failed(err);
+      })
+      .finally(() => {
+        if ($('errata-note-row')) $('errata-note-row').hidden = !isErrataOn();
+      });
+  }
   if (e.target.id === 'hide-foldered') notes.prefs.hideFoldered = e.target.checked;
   if (e.target.id === 'keep-file') runImport('keep', e.target);
   if (e.target.id === 'notion-file') runImport('notion', e.target);
@@ -1139,6 +1171,8 @@ $('settings').addEventListener('click', async (e) => {
     location.href = '/api/notes/export';
   } else if (id === 'keep-import' || id === 'notion-import') {
     $(id.replace('import', 'file')).click();
+  } else if (id === 'errata-note') {
+    writeNote().catch(failed);
   } else if (id === 'open-trash') {
     location.hash = '#/trash';
   } else if (id === 'sync-retry') {
@@ -1230,6 +1264,7 @@ $('main').addEventListener('scroll', markScrolled, { passive: true });
 addEventListener('scroll', markScrolled, { passive: true });
 
 initViewport();
+startErrata(failed);
 
 notes.initNotes({ toast, navigate: (hash) => (location.hash = hash) });
 notes.wireNotes();

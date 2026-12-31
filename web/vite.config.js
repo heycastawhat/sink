@@ -1,10 +1,29 @@
 import { defineConfig } from 'vite';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
+// The Docker build has no .git, so it passes the commit in.
+function commit() {
+  try {
+    return (process.env.SINK_COMMIT || execFileSync('git', ['rev-parse', 'HEAD'], { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'ignore'] }).toString()).trim().slice(0, 7);
+  } catch {
+    return '';
+  }
+}
+
 export default defineConfig({
   plugins: [
+    {
+      // For Errata's notes (src/errata.js). In the page rather than the script: the script's hash is how an open app
+      // knows there's an update (checkForUpdate in main.js), so a commit that only touched the server would announce one.
+      name: 'sink-commit',
+      transformIndexHtml(_, { path }) {
+        const content = path === '/index.html' && commit();
+        return content ? [{ tag: 'meta', attrs: { name: 'sink-commit', content }, injectTo: 'head' }] : [];
+      },
+    },
     {
       name: 'sink-app-shell',
       apply: 'build',

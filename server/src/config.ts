@@ -59,6 +59,9 @@ export const config = {
 
   maxUploadBytes: Number(env("SINK_MAX_UPLOAD_MB", "25")) * 1024 * 1024,
 
+  // The Errata server the web app may send developer notes to (Settings → Developer). Without it the page's CSP blocks them.
+  errataUrl: env("SINK_ERRATA_URL", "")!,
+
   // Email in: a mailbox that forwarded mail goes to. Off while host is empty.
   imap: {
     host: env("SINK_IMAP_HOST") ?? "",

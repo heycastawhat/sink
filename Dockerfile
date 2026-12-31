@@ -11,7 +11,9 @@ WORKDIR /app/web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile
 COPY web/ ./
-RUN bun run build
+# The commit it's built from, for Errata's notes (web/vite.config.js); there's no .git in here to ask.
+ARG SINK_COMMIT=
+RUN SINK_COMMIT="$SINK_COMMIT" bun run build
 
 FROM oven/bun:1.3-slim
 # Search reads text out of PDF and image attachments with these (server/src/extract.ts).
